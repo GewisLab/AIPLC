@@ -26,7 +26,8 @@
 | voltage_1 | HR 2~3 | 读 | 电压V（REAL 双寄存器） |
 | current_1 | HR 4~5 | 读 | 电流A（REAL 双寄存器） |
 
-  - 字节序待第 2 天实测（ABCD / CDAB 二选一）
+  - **字节序实测结论（2026-10-15）**：确认为 **ABCD（高字在前）**。
+  已用已知值验证：12.5f / 25.5f / 220.0f / 3.75f 往返编解码全部准确还原。
 - **指标**：指令下发 ≤100ms、状态回传 ≤200ms、采集 ≥10Hz
 
 ## 二、执行模式约定（零基础操作员）
@@ -68,7 +69,8 @@ D:\ai-robot-competition\
 | --- | --- | --- |
 | Python 3.10+ | ✅ 已就绪 | 项目 .venv = Python 3.13.14，路径 `D:\ai-robot-competition\.venv\Scripts\python.exe` |
 | VS Code | ✅ 已就绪 | 本机已安装 |
-| Modbus Poll / Slave | ⚠️ 部分就绪 | Slave 已装于 `C:\Program Files\Modbus Tools\Modbus Slave\mbslave.exe`；Poll 安装器需人工确认（errorlevel=2），装后应位于同目录结构下 |
+| Modbus Poll / Slave | ✅ 已装 | 均在 `C:\Program Files\Modbus Tools\`（Poll 与 Slave 各一个子目录）。**注意：Slave 试用版只放开保持寄存器** |
+| 自研从站模拟器 | ✅ 已就绪 | `fallback\modbus_slave_simulator.py` + `start_simulator.bat`，全功能码，推荐日常开发用它 |
 | Wireshark | 暂不需要 | 第2天如需抓包验证字节序再装 |
 | fastapi 0.143.1 | ✅ | pip 已装 |
 | uvicorn 0.54.0 | ✅ | |
@@ -110,3 +112,23 @@ D:\ai-robot-competition\
   - bat 排错补充：`%PROGRAMFILES(X86)%` 的括号会破坏 `if exist (...)` 语句；
     路径判断一律用字面量 `C:\Program Files (x86)\...`，或干脆用 goto 扁平化。
   - 遗留：Modbus Poll 待用户手动确认安装；之后需启动 Slave(502/从站ID=1) 跑 test_modbus.bat 实测字节序。
+
+- 【2026-10-15-Step3】**关键实测：Modbus Slave 试用版功能码受限→ 自研从站模拟器完成**
+  - 实测结论（对Modbus Slave 502 端口逐功能码抓包验证）：
+    | 功能码 | 读保持寄存器 FC03 | 写单寄存器 FC06 | 写多寄存器 FC16 | 读线圈 FC01 | 写线圈 FC05 | 写多线圈 FC15 | 读输入寄存器 FC04 |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | Modbus Slave 试用版 | ✅ | ✅ | ✅ | ❌ 异常码1 | ❌ 异常码1 | ❌ 异常码1 | ❌ 异常码1 |
+    | 本项目自研模拟器 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+    - 官网标称支持 FC01~23，但**试用版实际只放开保持寄存器**，属Witte Software 的功能限制，注册与否不影响该限制（注册仅是30 天评估授权）。
+  - 结论：**不依赖商业软件**，自研 `fallback\modbus_slave_simulator.py` 走pymodbus 服务端，全功能码通过，
+    且自带正弦波温度/电压/电流波动（2Hz 刷新），答辩时可作为"自研从站模拟"亮点。
+  - **字节序已实测确定 = ABCD（高字在前）**，12.5/25.5/220.0/3.75 往返验证全部准确。
+  - pymodbus 3.16 踩坑记录（后续开发必读）：
+    1. 客户端参数名是 `device_id=`，不是旧版 `slave=`。
+    2. `ModbusSequentialDataBlock(起始地址, ...)` 起始地址会内部 -1，**想从 0 开始必须传 1**，传 0 报 `0 <= address < 65535`。
+    3. `ModbusSequentialDataBlock` 已弃用，`setValues()` 已移除；存值要访问 `.simdata[0].values`（列表）。
+    4. **服务器启动时对数据区做 deepcopy**，构造后再改原对象无效 → 初值必须在构造时写进列表。
+    5. `StartTcpServer()` 在 3.16 已无 `allow_reuse_address` 参数（报TypeError），只传 `context=` + `address=`。
+    6. 三组REAL 必须**一次 write_registers 写全6 个寄存器**，拆成两次写会导致读数错位。
+  - 新增 `start_simulator.bat`（一键启动自研模拟器）、`test_modbus.bat`（一键自测）。
+  - 遗留：下一步搭 FastAPI 后端骨架（backend/app/device、api、services）+ 前端页面。

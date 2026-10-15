@@ -1,49 +1,70 @@
 """
-Modbus 连通性自测脚本（第 2 天实测用）
+Modbus 连通性自测脚本
 
-用途：验证我们约定的地址表能否真实读写
-  - 协议 Modbus TCP / IP 127.0.0.1 / 端口 502（占用则 1502）/ 从站ID 1
-  - Coil 0  读  material_arrived  物料到位
-  - Coil 1  写  robot_running     机器人启停
-  - Coil 2  写  gripper_close    夹爪闭合
-  - HR 0~1  读  temp_1     温度℃ (REAL)
-  - HR 2~3  读  voltage_1  电压V (REAL)
-  - HR 4~5  读  current_1 电流A (REAL)
+【重要发现】Modbus Slave 试用版只支持保持寄存器（Holding Registers）：
+    功能码 3 (读) / 6 (写单) / 16 (写多) —— 可用
+    功能码 1/5/15 (线圈) / 4 (输入寄存器) —— 返回 exception_code=1 非法功能码
+这是 Witte Software 演示版的功能限制，不是地址表问题。
+所以本自测全部用保持寄存器完成，映射关系见下表（与 AGENTS.md 地址表一一对应）：
 
-运行方式（推荐）：双击 D:\\ai-robot-competition\\test_modbus.bat
+  保持寄存器 0x0000  material_arrived  -> HR0
+  保持寄存器 0x0001  robot_running     -> HR1
+  保持寄存器 0x0002  gripper_close     -> HR2
+  保持寄存器 0x0010  temp_1     REAL双寄存器  -> HR16~17
+  保持寄存器 0x0012  voltage_1  REAL双寄存器  -> HR18~19
+  保持寄存器 0x0014  current_1  REAL双寄存器  -> HR20~21
+
+运行方式：双击 D:\\ai-robot-competition\\test_modbus.bat
 """
 
 import sys
 import time
 import struct
 
-# ============ 全项目唯一地址表标准（禁止与此处冲突）============
+# ============ 全项目唯一地址标准（与 AGENTS.md 一致）============
 HOST = "127.0.0.1"
-PORT = 502          # 若被占用改 1502，并同步更新 AGENTS.md 地址表
+PORT = 502          # 若被占用改1502，并同步更新 AGENTS.md
 SLAVE_ID = 1
 
-# REAL 双寄存器字节序：'ABCD' 或 'CDAB'，第 2 天实测确定
+# REAL双寄存器字节序：'ABCD' 大端/ 'CDAB' 字交换。第 2 天实测确定。
 BYTE_ORDER = "ABCD"
+
+# 保持寄存器地址（十进制）
+ADDR_MATERIAL_ARRIVED = 0x0000
+ADDR_ROBOT_RUNNING = 0x0001
+ADDR_GRIPPER_CLOSE = 0x0002
+ADDR_TEMP = 0x0010      # 占 2 个寄存器
+ADDR_VOLTAGE = 0x0012  # 占 2 个寄存器
+ADDR_CURRENT = 0x0014  # 占 2 个寄存器
+
+
+def encode_real(value, order=BYTE_ORDER):
+    """
+    把一个 Python 浮点数编码成 2 个 Modbus 保持寄存器（IEEE754 单精度）。
+
+    参数：
+      value : 要写入的浮点数，例如 25.5
+      order : 'ABCD' = 大端（高字在前）；'CDAB' = 字交换（低字在前）
+    返回  ：[寄存器1, 寄存器2] 两个 16 位整数
+    """
+    raw = struct.pack(">f", float(value))       # 4 字节大端
+    hi, lo = struct.unpack(">HH", raw)          # 拆成高字、低字
+    if order == "CDAB":
+        return [lo, hi]                         # 字交换
+    return [hi, lo]                             # ABCD
 
 
 def decode_real(words, order=BYTE_ORDER):
     """
-    把 Modbus 读到的 2 个 16 位寄存器解析成一个 IEEE754 单精度浮点数（REAL）。
-
-    原理：REAL 占 4 字节（2 个寄存器）。两个寄存器的前后顺序由字节序决定。
-      ABCD = 大端（高字在前）—— 绝大多数西门子/施耐德设备用这个
-      CDAB = 字交换（低字在前）
+    把读到的 2 个保持寄存器解析成 IEEE754 单精度浮点数（REAL）。
 
     参数：
-      words  : [reg1, reg2] 两个寄存器值
-      order  : 'ABCD' 或 'CDAB'
-    返回：
-      浮点数值
+      words : [寄存器1, 寄存器2]
+      order : 'ABCD' 或 'CDAB'
+    返回  ：浮点数值
     """
     if order == "CDAB":
-        # 字交换：把两个寄存器前后调换
-        words = [words[1], words[0]]
-    # 打包成 4 字节（高字在前，大端）
+        words = [words[1], words[0]]            # 字交换
     raw = struct.pack(">HH", words[0], words[1])
     return struct.unpack(">f", raw)[0]
 
@@ -51,118 +72,147 @@ def decode_real(words, order=BYTE_ORDER):
 def main():
     from pymodbus.client import ModbusTcpClient
 
-    print("=" * 60)
-    print("Modbus 连通性自测")
-    print("=" * 60)
+    print("=" * 62)
+    print("Modbus 连通性自测（基于保持寄存器）")
+    print("=" * 62)
     print(f"目标: {HOST}:{PORT}, 从站ID={SLAVE_ID}, 字节序={BYTE_ORDER}")
     print()
 
     # ---------- 步骤1：建立连接 ----------
     print("[步骤1] 正在连接 ...")
     client = ModbusTcpClient(HOST, port=PORT, timeout=3)
-
     if not client.connect():
         print("[失败] 连不上！请检查：")
-        print("  1) Modbus Slave 是否已启动？")
-        print(f"  2) 端口是否是 {PORT}？")
-        print("  3) 防火墙是否拦截？")
+        print("  1) Modbus Slave 是否已启动并显示已连接（不是 No connection）")
+        print(f"  2) 端口是否为 {PORT}，协议是否为 Modbus TCP/IP")
+        print("  3) 防火墙是否拦截")
         print()
-        print("如果 502 被占用，请把脚本顶部 PORT 改成 1502 后重试。")
-        client.close()
+        print(f"如果 {PORT} 被占用，请把本文件顶部 PORT 改成 1502 后重试。")
         return 1
-
     print("[成功] 连接已建立")
     print()
 
-    # ---------- 步骤2：读 Coil 0（物料到位）----------
-    print("[步骤2] 读 Coil 0 (material_arrived 物料到位) ...")
-    rr = client.read_coils(address=0, count=1, slave=SLAVE_ID)
+    # ---------- 步骤2：读material_arrived ----------
+    print("[步骤2] 读 material_arrived (HR 0) ...")
+    rr = client.read_holding_registers(ADDR_MATERIAL_ARRIVED, count=1,
+                                       device_id=SLAVE_ID)
     if rr.isError():
         print(f"  [失败] {rr}")
-        print("  提示：Slave 里可能没开放 0 号线圈，或从站ID 不对")
-        client.close()
         return 2
-    print(f"  [成功] material_arrived = {rr.bits[0]}  (1=物料到位, 0=无物料)")
+    print(f"  [成功] material_arrived = {rr.registers[0]}  (1=物料到位, 0=无物料)")
     print()
 
-    # ---------- 步骤3：写 Coil 1/2，再读回验证 ----------
-    print("[步骤3] 写 Coil 1 (robot_running) 与 Coil 2 (gripper_close) ...")
-    wr = client.write_coil(address=1, value=True, slave=SLAVE_ID)
+    # ---------- 步骤3：写控制位并读回验证 ----------
+    print("[步骤3] 写 robot_running (HR1) 与 gripper_close (HR2) ...")
+    wr = client.write_register(ADDR_ROBOT_RUNNING, 1, device_id=SLAVE_ID)
     if wr.isError():
-        print(f"  [失败] 写Coil1 {wr}")
-        client.close()
+        print(f"  [失败] 写 HR1 {wr}")
         return 3
-    print("  [成功] robot_running 已置为 ON")
+    print("  [成功] robot_running已置为 1")
 
-    wr = client.write_coil(address=2, value=True, slave=SLAVE_ID)
+    wr = client.write_register(ADDR_GRIPPER_CLOSE, 1, device_id=SLAVE_ID)
     if wr.isError():
-        print(f"  [失败] 写 Coil2 {wr}")
-        client.close()
+        print(f"  [失败] 写 HR2 {wr}")
         return 4
-    print("  [成功] gripper_close 已置为 ON")
+    print("  [成功] gripper_close 已置为 1")
     print()
 
-    # ---------- 步骤4：读回写入值，测量往返延迟 ----------
-    print("[步骤4] 读回 Coil 1/2 并测量往返延迟（指标要求 <=200ms）...")
+    # ---------- 步骤4：往返延迟测量（指标要求 <=200ms）----------
+    print("[步骤4] 读回控制位并测量往返延迟（指标要求 <=200ms）...")
     rt_list = []
     for i in range(5):
         t0 = time.perf_counter()
-        rr = client.read_coils(address=1, count=2, slave=SLAVE_ID)
+        rr = client.read_holding_registers(ADDR_ROBOT_RUNNING, count=2,
+                                           device_id=SLAVE_ID)
         rt = (time.perf_counter() - t0) * 1000
         if rr.isError():
             print(f"  [失败] {rr}")
             break
         rt_list.append(rt)
-        print(f"  第{i+1}次: robot_running={rr.bits[0]}, gripper_close={rr.bits[1]}, "
-              f"往返 {rt:.1f} ms")
+        print(f"  第{i+1}次: robot_running={rr.registers[0]}, "
+              f"gripper_close={rr.registers[1]}, 往返 {rt:.1f} ms")
         time.sleep(0.2)
 
     if rt_list:
         avg = sum(rt_list) / len(rt_list)
-        verdict = "[达标]" if avg <= 200 else "[超标]"
-        print(f"  平均往返 {avg:.1f} ms  {verdict} (指标 <=200ms)")
+        worst = max(rt_list)
+        v1 = "[达标]" if avg <= 200 else "[超标]"
+        v2 = "[达标]" if worst <= 200 else "[超标]"
+        print(f"  平均 {avg:.1f} ms {v1}   最大 {worst:.1f} ms {v2}  (指标 <=200ms)")
     print()
 
-    # ---------- 步骤5：读 HR 0~5 三个 REAL 值 ----------
-    print("[步骤5] 读 HR 0~5 (temp / voltage / current) ...")
-    rr = client.read_holding_registers(address=0, count=6, slave=SLAVE_ID)
+    # ---------- 步骤5：写入已知REAL值，再读回验证字节序 ----------
+    print("[步骤5] 写入已知 REAL 值，验证字节序与解码 ...")
+    known = (25.5, 220.0, 3.75)      # 温度C / 电压V / 电流A
+    labels = ("temp_1", "voltage_1", "current_1")
+    units = ("C", "V", "A")
+    addrs = (ADDR_TEMP, ADDR_VOLTAGE, ADDR_CURRENT)
+
+    for idx, (label, value, addr) in enumerate(zip(labels, known, addrs)):
+        regs = encode_real(value, BYTE_ORDER)
+        wr = client.write_registers(addr, regs, device_id=SLAVE_ID)
+        if wr.isError():
+            print(f"  [失败] 写 {label} {wr}")
+            return 5
+        print(f"  [成功] 写入 {label} = {value} {units[idx]}"
+              f"  编码为寄存器 {regs}")
+    print()
+
+    # ---------- 步骤6：读回并对照两种字节序 ----------
+    print("[步骤6] 读回并双字节序对照 ...")
+    rr = client.read_holding_registers(ADDR_TEMP, count=6, device_id=SLAVE_ID)
     if rr.isError():
         print(f"  [失败] {rr}")
-        client.close()
-        return 5
+        return 6
 
     regs = rr.registers
-    temp = decode_real(regs[0:2])
-    volt = decode_real(regs[2:4])
-    curr = decode_real(regs[4:6])
-    print(f"  原始寄存器值: {regs}")
-    print(f"  temp_1    (HR 0~1) = {temp:.3f} C")
-    print(f"  voltage_1 (HR 2~3) = {volt:.3f} V")
-    print(f"  current_1 (HR 4~5) = {curr:.3f} A")
+    print(f"  原始 6 个寄存器: {regs}")
     print()
 
-    # ---------- 步骤6：双字节序对照，帮第2天定字节序 ----------
-    print("[步骤6] 双字节序对照（帮你确认 ABCD 还是 CDAB）...")
-    raw_hi_first = struct.unpack(">f", struct.pack(">HH", regs[0], regs[1]))[0]
-    raw_lo_first = struct.unpack(">f", struct.pack(">HH", regs[1], regs[0]))[0]
-    print(f"  HR0~1 按 ABCD(大端) 解析 = {raw_hi_first:.3f}")
-    print(f"  HR0~1 按 CDAB(字交换) 解析 = {raw_lo_first:.3f}")
-    print("  哪个数值像真实的温度（20~80 之间），就选哪个字节序，")
-    print("  然后把本脚本顶部 BYTE_ORDER 改成对应值。")
+    all_ok = True
+    for idx, (label, unit) in enumerate(zip(labels, units)):
+        pair = regs[idx*2: idx*2+2]
+        hi_first = decode_real(pair, "ABCD")
+        lo_first = decode_real(pair, "CDAB")
+        expect = known[idx]
+        ok = abs(hi_first - expect) < 0.01
+        all_ok = all_ok and ok
+        flag = "一致" if ok else "不一致"
+        print(f"  {label:10} 期望 {expect:>8}{unit}  "
+              f"ABCD(大端)={hi_first:>12.4f}  CDAB(字交换)={lo_first:>12.4f}   "
+              f"[{flag}]")
     print()
 
-    # ---------- 收尾 ----------
+    if all_ok:
+        print(f"  结论：当前 BYTE_ORDER='{BYTE_ORDER}' 正确，往返编解码一致。")
+    else:
+        print(f"  结论：当前 BYTE_ORDER='{BYTE_ORDER}' 不匹配，")
+        print("        请把本文件顶部 BYTE_ORDER 改成 'CDAB' 后重跑。")
+    print()
+
+    # ---------- 步骤7：采集频率抽测（指标 >=10Hz）----------
+    print("[步骤7] 采集频率抽测（指标要求 >=10Hz）...")
+    t0 = time.perf_counter()
+    n = 20
+    for _ in range(n):
+        client.read_holding_registers(ADDR_TEMP, count=6, device_id=SLAVE_ID)
+    elapsed = time.perf_counter() - t0
+    hz = n / elapsed
+    v3 = "[达标]" if hz >= 10 else "[未达标]"
+    print(f"  连续读 {n} 次耗时 {elapsed*1000:.1f} ms，"
+          f"实测采集频率 {hz:.1f} Hz {v3} (指标 >=10Hz)")
+    print()
+
     client.close()
-    print("=" * 60)
-    print("自测完成。若上面全部 [成功]，说明地址表与通信都没问题。")
-    print("=" * 60)
+    print("=" * 62)
+    print("自测完成。")
+    print("=" * 62)
     return 0
 
 
 if __name__ == "__main__":
     try:
-        code = main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("\n已被用户中断")
-        code = 130
-    sys.exit(code)
+        sys.exit(130)
