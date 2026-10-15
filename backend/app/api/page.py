@@ -86,6 +86,14 @@ PAGE_HTML = """<!DOCTYPE html>
     max-height:150px; overflow-y:auto; color:var(--muted);
   }
   #log div{padding:2px 0;border-bottom:1px dashed #eef1f5}
+  .speech{
+    width:100%; padding:8px 10px; margin-bottom:8px;
+    border:1px solid var(--border); border-radius:6px;
+    font-size:13px; font-family:inherit; box-sizing:border-box;
+  }
+  .speech:focus{outline:none;border-color:var(--primary)}
+  #speechReply.ok{color:var(--success)}
+  #speechReply.bad{color:var(--danger)}
 </style>
 </head>
 <body>
@@ -133,6 +141,12 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="metric" style="margin-top:10px">
       物料信号 material_arrived：<b id="mat">--</b>
     </div>
+
+    <h2 style="margin-top:16px">中文口令</h2>
+    <input id="speech" class="speech" placeholder="输入中文指令，如：把机器人停下来"
+           onkeydown="if(event.key==='Enter') speak()">
+    <button class="btn" onclick="speak()">说出指令</button>
+    <div class="metric" id="speechReply" style="margin-top:8px">试试：启动机器人 / 夹爪夹紧 / 现在什么情况</div>
   </div>
 
   <div class="card">
@@ -244,6 +258,28 @@ async function cmd(action){
     }
   }catch(e){
     addLog('指令发送异常：' + e, false);
+  }
+}
+
+/* ================= 中文口令 ================= */
+async function speak(){
+  const box = document.getElementById('speech');
+  const text = box.value.trim();
+  if(!text){ box.focus(); return; }
+  try{
+    const r = await fetch('/api/speak', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text: text})
+    });
+    const d = await r.json();
+    const el = document.getElementById('speechReply');
+    el.textContent = d.reply;
+    el.className = 'metric ' + (d.ok ? 'ok' : 'bad');
+    addLog(`口令「${text}」→ ${d.action}  ${d.reply}`, d.ok);
+    box.value = '';
+  }catch(e){
+    addLog('口令发送异常：' + e, false);
   }
 }
 

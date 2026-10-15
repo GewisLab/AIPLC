@@ -271,6 +271,77 @@ class DataService:
             "metric_limit_ms": config.METRIC_CMD_MAX_MS,
         }
 
+    # ================= 中文指令解析 =================
+
+    def parse_chinese(self, text: str) -> dict:
+        """
+        解析一句中文口令并执行对应动作。
+
+        参数：
+            text: 操作员说的中文，如「把机器人停下来」
+        返回：
+            {
+              "ok": 是否成功,
+              "text": 原始输入,
+              "action": 识别到的动作名,
+              "reply": 给人看的回复,
+              "elapsed_ms": 执行耗时（查询类为读数耗时）
+            }
+
+        设计要点：
+          - 先识别动作，再执行；识别不出来就直接返回并提示可用说法，
+            绝不猜着执行，现场误操作代价很高。
+          - 查询类指令不写设备，只读缓存，安全无副作用。
+        """
+        from backend.app.services.command_parser import match_action
+
+        action = match_action(text)
+        t0 = time.perf_counter()
+
+        # --- 查询类：只读，不写 ---
+        if action == "query":
+            frame = self.get_latest()
+            s = frame.get("sensors", {})
+            reply = (f"当前温度 {s.get('temp_1', 0)}℃，"
+                     f"电压 {s.get('voltage_1', 0)}V，"
+                     f"电流 {s.get('current_1', 0)}A；"
+                     f"物料{'已到位' if frame.get('material_arrived') else '未到位'}；"
+                     f"从站{'在线' if frame.get('connected') else '离线'}")
+            return {
+                "ok": True, "text": text, "action": "query", "reply": reply,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        # --- 无法识别 ---
+        if action == "unknown":
+            return {
+                "ok": False, "text": text, "action": "unknown",
+                "reply": "没听懂。可说：启动机器人 / 停止机器人 / "
+                         "夹爪闭合 / 夹爪张开 / 查看状态",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        # --- 动作类：真正下发 Modbus 指令 ---
+        if action == "robot_on":
+            r = self.set_robot(True)
+        elif action == "robot_off":
+            r = self.set_robot(False)
+        elif action == "gripper_close":
+            r = self.set_gripper(True)
+        else:  # gripper_open
+            r = self.set_gripper(False)
+
+        return {
+            "ok": r.get("ok", False),
+            "text": text,
+            "action": action,
+            "reply": f"{r.get('action', action)}"
+                     + (f"，耗时 {r.get('elapsed_ms')}ms"
+                        if r.get("ok") else f"，失败：{r.get('error', '')}"),
+            "elapsed_ms": r.get("elapsed_ms", 0.0),
+            "metric_ok": r.get("metric_ok"),
+        }
+
 
 # 模块级单例
 data_service = DataService()

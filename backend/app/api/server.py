@@ -76,6 +76,11 @@ class CommandRequest(BaseModel):
     value: bool = True
 
 
+class SpeakRequest(BaseModel):
+    """中文口令请求体。"""
+    text: str      # 操作员说的中文，如「把机器人停下来」
+
+
 # ================= HTTP 查询接口 =================
 
 @app.get("/api/health", summary="健康检查")
@@ -135,6 +140,28 @@ async def command(req: CommandRequest):
         return {"ok": False, "error": f"未知指令: {req.action}"}
     except ModbusError as e:
         return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/speak", summary="中文口令解析与执行")
+async def speak(req: SpeakRequest):
+    """
+    接收一句中文口令，解析成设备动作并执行。
+
+    这是「自然语言交互」的入口：
+      说「把机器人停下来」 → 等价于点击「停止机器人」按钮
+      说「夹爪夹紧」        → 等价于点击「夹爪闭合」按钮
+      说「现在什么情况」    → 只读状态，不动作
+
+    识别不出来时不会瞎猜，而是返回可用说法，避免现场误操作。
+    """
+    return data_service.parse_chinese(req.text)
+
+
+@app.get("/api/speech-keywords", summary="系统能听懂的中文说法")
+async def speech_keywords():
+    """返回关键词表，前端用它提示操作员可以怎么说。"""
+    from backend.app.services.command_parser import explain_keywords
+    return {"keywords": explain_keywords()}
 
 
 # ================= WebSocket 实时推送 =================
