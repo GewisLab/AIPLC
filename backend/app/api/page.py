@@ -142,11 +142,14 @@ PAGE_HTML = """<!DOCTYPE html>
       物料信号 material_arrived：<b id="mat">--</b>
     </div>
 
-    <h2 style="margin-top:16px">中文口令</h2>
-    <input id="speech" class="speech" placeholder="输入中文指令，如：把机器人停下来"
+    <h2 style="margin-top:16px">中文口令（AI 大模型）</h2>
+    <div class="metric" style="margin-bottom:8px" id="aiBadge">AI 状态加载中…</div>
+    <input id="speech" class="speech" placeholder="试试说：那台机器赶紧停下来吧"
            onkeydown="if(event.key==='Enter') speak()">
     <button class="btn" onclick="speak()">说出指令</button>
-    <div class="metric" id="speechReply" style="margin-top:8px">试试：启动机器人 / 夹爪夹紧 / 现在什么情况</div>
+    <div class="metric" id="speechReply" style="margin-top:8px">
+      试试：那台机器赶紧停下来吧 / 让爪子松开一点 / 现在什么情况
+    </div>
   </div>
 
   <div class="card">
@@ -262,6 +265,25 @@ async function cmd(action){
 }
 
 /* ================= 中文口令 ================= */
+async function loadAiStatus(){
+  try{
+    const s = await (await fetch('/api/ai-status')).json();
+    const el = document.getElementById('aiBadge');
+    if(s.available){
+      el.innerHTML = '✅ 已接入 ' + s.provider + ' · 模型 <b>' + s.model
+                    + '</b> · 已调用 ' + s.call_count + ' 次';
+      el.className = 'metric ok';
+    } else {
+      el.textContent = '⚠️ 大模型未接入，当前使用关键词规则兜底';
+      el.className = 'metric bad';
+    }
+  }catch(e){
+    const el = document.getElementById('aiBadge');
+    el.textContent = '⚠️ 无法获取AI 状态';
+    el.className = 'metric bad';
+  }
+}
+
 async function speak(){
   const box = document.getElementById('speech');
   const text = box.value.trim();
@@ -274,10 +296,17 @@ async function speak(){
     });
     const d = await r.json();
     const el = document.getElementById('speechReply');
-    el.textContent = d.reply;
+
+    // 显示识别来源与置信度，让评委看到 AI 确实在工作
+    const src = d.source === 'llm'
+      ? `<span class="ok">AI 识别</span> 置信度 ${d.confidence} · 解析 ${d.parse_ms}ms`
+      : `<span class="bad">关键词兜底</span>（大模型未响应）`;
+    el.innerHTML = d.reply + '<br>' + src;
     el.className = 'metric ' + (d.ok ? 'ok' : 'bad');
+
     addLog(`口令「${text}」→ ${d.action}  ${d.reply}`, d.ok);
     box.value = '';
+    loadAiStatus();   // 刷新调用次数
   }catch(e){
     addLog('口令发送异常：' + e, false);
   }
@@ -380,9 +409,11 @@ async function loadAddressMap(){
 
 /* ================= 启动 ================= */
 loadAddressMap();
+loadAiStatus();
 connectWS();
 refreshStatus();
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
+setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 </script>
 </body>
 </html>

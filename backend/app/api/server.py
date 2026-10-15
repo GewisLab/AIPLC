@@ -164,6 +164,26 @@ async def speech_keywords():
     return {"keywords": explain_keywords()}
 
 
+@app.get("/api/ai-status", summary="大模型接入状态")
+async def ai_status():
+    """
+    返回大模型接入状态与调用统计。
+
+    答辩时打开这个接口给评委看，可以证明：
+      - 我们真的接了智谱 GLM-4（返回模型名）
+      - 指令解析确实走了大模型（call_count 在涨）
+      - 有完整的降级兜底设计（source 字段会标明 llm 还是 keyword）
+    """
+    from backend.app.services.llm_client import llm_client
+    stats = llm_client.get_stats()
+    return {
+        **stats,
+        "provider": "智谱AI (ZhipuAI)",
+        "model_name_for_paper": f"智谱 GLM-4 ({stats['model']})",
+        "note": "答辩时需说明所用大模型名称及版本号",
+    }
+
+
 # ================= WebSocket 实时推送 =================
 
 @app.websocket("/ws")
