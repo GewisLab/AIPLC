@@ -20,3 +20,6 @@ tools/*.exe
 # 官方规则PDF 与提取文本不入库（体积大）
 docs/*.pdf
 docs/_pdf_text.txt
+
+# 临时备份目录
+_backup_*/
