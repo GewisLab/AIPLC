@@ -101,13 +101,21 @@ def main():
     # ---------- 后台线程：模拟传感器波动 ----------
     # 说明：服务器启动时已对数据区做 deepcopy，所以这里不能直接改本地列表，
     #       而是用一个内部 Modbus 客户端把新值写回去（走标准 FC16 写寄存器）。
-    #       这样既保证了数据真实流动，也顺便证明我们的写通路是通的。
+    #
+    # 重要：波动值写到 HR 8~13，而不是 HR 0~5。
+    #       原因：HR 0~7 是项目地址表区（material_arrived / robot_running /
+    #       gripper_close / temp / volt / curr），自测脚本要往这里写已知值来验证字节序，
+    #       如果波动线程也往这里写，就会把测试值冲掉，导致读数错位。
+    #       HR 8 之后是空闲区，随便写，不影响任何约定。
+    FLUCT_ADDR = 8
+
     stop_flag = {"stop": False}
 
     def fluctuation_worker():
         """
         模拟传感器数据波动，让实时曲线看起来像真的在工作。
         温度在 25 度附近缓慢上下浮动，电压电流做小幅正弦波动。
+        写入空闲区 HR 8~13，不干扰地址表。
         """
         from pymodbus.client import ModbusTcpClient
 
@@ -127,7 +135,7 @@ def main():
             regs = (encode_real(temp) + encode_real(volt)
                     + encode_real(curr))
             try:
-                writer.write_registers(0, regs, device_id=SLAVE_ID)
+                writer.write_registers(FLUCT_ADDR, regs, device_id=SLAVE_ID)
             except Exception:
                 break
             time.sleep(0.5)
@@ -135,7 +143,8 @@ def main():
 
     worker = threading.Thread(target=fluctuation_worker, daemon=True)
     worker.start()
-    print("[后台] 传感器波动线程已启动，每 0.5s 更新一次 HR 0~5")
+    print(f"[后台] 传感器波动线程已启动，每 0.5s 写入空闲区 HR {FLUCT_ADDR}~13")
+    print("       （不干扰 HR 0~7 的项目地址表，可与自测脚本同时运行）")
     print()
 
     print("-" * 62)

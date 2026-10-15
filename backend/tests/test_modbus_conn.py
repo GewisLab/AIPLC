@@ -77,6 +77,9 @@ def main():
     print("=" * 62)
     print(f"目标: {HOST}:{PORT}, 从站ID={SLAVE_ID}, 字节序={BYTE_ORDER}")
     print()
+    print("提示：自研模拟器（start_simulator.bat）的波动线程只写空闲区HR 8~13，")
+    print("      不会影响步骤5 对 HR 0~5 的字节序验证，两者可同时运行。")
+    print()
 
     # ---------- 步骤1：建立连接 ----------
     print("[步骤1] 正在连接 ...")
