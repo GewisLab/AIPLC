@@ -16,3 +16,7 @@ desktop.ini
 .vscode/settings.json
 # 安装包不入库（太大，保留 install_modbus.bat 即可）
 tools/*.exe
+
+# 官方规则PDF 与提取文本不入库（体积大）
+docs/*.pdf
+docs/_pdf_text.txt
