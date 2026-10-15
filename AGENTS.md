@@ -132,3 +132,52 @@ D:\ai-robot-competition\
     6. 三组REAL 必须**一次 write_registers 写全6 个寄存器**，拆成两次写会导致读数错位。
   - 新增 `start_simulator.bat`（一键启动自研模拟器）、`test_modbus.bat`（一键自测）。
   - 遗留：下一步搭 FastAPI 后端骨架（backend/app/device、api、services）+ 前端页面。
+
+- 【2026-10-15-Step4】**FastAPI 后端三层骨架打通 + 实时监控页面**
+  - 产出文件：
+    - `backend/app/device/config.py`全项目唯一地址表定义处（含 describe() 供前端动态渲染）
+    - `backend/app/device/codec.py` REAL 编解码 + `guess_byte_order()` 双字节序现场判定
+    - `backend/app/device/modbus_client.py` 单例客户端，`_timed()` 统一记录每次操作耗时
+    - `backend/app/services/data_service.py` 后台采集线程（10Hz）+ 内存缓存 + WebSocket 广播 + 业务指令编排
+    - `backend/app/api/server.py` FastAPI 入口（lifespan 管理生命周期）
+    - `backend/app/api/page.py` 单文件前端（零依赖，浅色主题，Canvas 画曲线）
+    - `start_backend.bat` 一键启动
+  - 接口清单：
+    | 方法 | 路径 | 说明 |
+    | --- | --- | --- |
+    | GET | `/` | 监控页面 |
+    | GET | `/api/health` | 健康检查 |
+    | GET | `/api/address-map` | 地址表（前端动态渲染，杜绝写错地址）|
+    | GET | `/api/data/latest` | 最新一帧数据（读缓存，不打设备）|
+    | GET | `/api/status` | 运行状态与指标 |
+    | POST | `/api/command` | 下发指令 |
+    | WS | `/ws` | 10Hz 实时推送 |
+  - **实测性能（全部达标）**：
+    | 指标 | 要求 | 实测 |
+    | --- | --- | --- |
+    | 指令下发 | ≤100ms | **0.53 ms** |
+    | 状态回传 | ≤200ms | 平均 0.42ms / 最大 1.29ms |
+    | 采集频率 | ≥10Hz | 9.2~10 Hz（204 次采样 0 错误）|
+  - 本轮踩坑：
+    1. uvicorn 启动必须从**项目根目录**跑，且所有内部导入用 `backend.app.xxx` 全路径
+       （只写 `from app.` 会ModuleNotFoundError）。
+    2. FastAPI 的 `@app.on_event("startup")` 已废弃 → 改用 `lifespan` + `asynccontextmanager`，
+       否则 startup 回调不执行，采集线程静默不启动（表现为 total_samples 一直为 0）。
+    3. 采集线程的「是否已运行」判断不能用 `threading.Event.is_set()`
+       （未调用 stop() 时它本来就不是 set 状态，会导致首次启动被误判为已在运行而直接返回），
+       必须另用 `_thread_alive` 布尔标志。
+    4. Windows 上 8000 端口常被占用，报`WinError 10048`；用
+       `Stop-Process -Id <PID>` 或换端口。
+  - 遗留：下一步接赛方孪生仿真软件（真实从站）、加jieba 中文指令解析、写单元测试。
+
+- 【2026-10-15-Step5】简化启动方式 + 操作手册
+  - 产出：`1_start_slave.bat`（启动从站模拟器）、`2_start_backend.bat`（启动后端并自动开页面）、
+    `docs\操作手册.md`（零基础操作员照做即可）
+  - **为什么是「两个脚本」而不是「一个一键脚本」**：
+    1. 尝试过 `run_all.bat` + `start "标题" cmd /k`，Windows 上嵌套引号会导致子进程起不来；
+    2. 改用 `subprocess.CREATE_NEW_CONSOLE` 拉起，父进程退出时子进程被一起回收，服务会死；
+    3. 改用 `schtasks` 托管进程，可被本机安全策略拦截（Program Blacklist）；
+    最终方案：老老实实两个独立 bat，各自的窗口保持打开即可，最稳且零心智负担。
+  - 访问页面：启动两个脚本后浏览器访问 **http://127.0.0.1:8000**
+  - 关闭：两个黑窗口各按 `Ctrl+C` 再按任意键。
+  - 遗留：下一步接赛方孪生仿真软件（真实从站，需按其文档配 IP/端口）、加 jieba 中文指令解析。
