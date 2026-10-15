@@ -1,0 +1,96 @@
+# AGENTS.md — 项目工作记录（唯一权威轨迹文件）
+
+> 规则：每个任务完成后，在下方「工作记录」末尾追加一行
+> 【日期-Step名】产出 / 结论 / 遗留问题，并 git add + commit + push。
+> 推送失败只记录、不阻塞，稍后用 push_daily.bat 补推。
+
+---
+
+## 一、项目关键事实（唯一依据，禁止与之冲突）
+
+- **项目根目录**：`D:\ai-robot-competition`
+- **代码仓库**：https://gitcode.com/GewisLab/AIPLC.git（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）
+- **大赛**：AI+工业机器人数智化创新大赛（华北五省机器人大赛）
+- **官方答疑**：QQ群 1101315304；授权问题联系邹老师 18622982097
+- **孪生软件**：赛方提供的数字孪生仿真软件（Windows 10 本机）；虚拟产线由我们自己搭建（组件库拖拽式），通信协议/端口/地址可自定义
+- **自定地址表（全项目唯一标准）**：
+  - 协议 Modbus TCP，IP `127.0.0.1`，端口 `502`（若被占用改 `1502` 并同步更新本表）
+  - 从站ID `1`
+
+| 变量名 | 类型/地址 | 方向 | 含义 |
+| --- | --- | --- | --- |
+| material_arrived | Coil 0 | 读 | 物料到位 |
+| robot_running | Coil 1 | 写 | 机器人启停 |
+| gripper_close | Coil 2 | 写 | 夹爪闭合 |
+| temp_1 | HR 0~1 | 读 | 温度℃（REAL 双寄存器） |
+| voltage_1 | HR 2~3 | 读 | 电压V（REAL 双寄存器） |
+| current_1 | HR 4~5 | 读 | 电流A（REAL 双寄存器） |
+
+  - 字节序待第 2 天实测（ABCD / CDAB 二选一）
+- **指标**：指令下发 ≤100ms、状态回传 ≤200ms、采集 ≥10Hz
+
+## 二、执行模式约定（零基础操作员）
+
+- 助手负责全部思考与代码，操作员只负责双击脚本、点按钮、回报界面截图。
+- 所有需人工执行的命令一律写成项目根目录下的 `.bat` 一键脚本，结尾带 `pause`。
+- 脚本输出自动存档到 `docs/logs/` 带时间戳的日志，操作员只说"跑完了"。
+- 需要界面操作时，一次只给一步（"第1步点哪个按钮"）。
+- 绝不假设操作员会任何操作；出现"不会/找不到"时换更简单方式重教。
+- 代码必须有逐段中文注释与关键函数用途说明，便于答辩讲解。
+- 先输出实现方案（文件结构 + 接口定义）确认，再输出完整代码；
+  代码后附「运行验证步骤」清单。
+
+## 三、目录结构
+
+```
+D:\ai-robot-competition\
+├── AGENTS.md                # 本文件，工作记录
+├── requirements.txt         # Python 依赖
+├── install_env.bat          # 一键环境安装（Step1）
+├── push_daily.bat           # 补推脚本
+├── backend/
+│   ├── app/
+│   │   ├── device/          # Modbus 设备层
+│   │   ├── api/             # FastAPI 接口层
+│   │   └── services/        # 业务服务层
+│   └── tests/               # 测试
+├── frontend/                # 前端页面
+├── prompts/                 # 提示词文件
+├── docs/
+│   ├── logs/                # 脚本运行日志
+│   └── screenshots/         # 界面截图
+└── fallback/                # 降级方案（孪生软件异常时）
+```
+
+## 四、环境状态
+
+| 组件 | 状态 | 说明 |
+| --- | --- | --- |
+| Python 3.10+ | ✅ 已就绪 | 项目 .venv = Python 3.13.14，路径 `D:\ai-robot-competition\.venv\Scripts\python.exe` |
+| VS Code | ✅ 已就绪 | 本机已安装 |
+| Modbus Poll / Slave | ❌ 需手动装 | 官网下载，无需安装，解压双击 exe |
+| Wireshark | 暂不需要 | 第2天如需抓包验证字节序再装 |
+| fastapi 0.143.1 | ✅ | pip 已装 |
+| uvicorn 0.54.0 | ✅ | |
+| pymodbus 3.16.1 | ✅ | Modbus TCP 主站/从站库 |
+| pydantic 2.14.1 | ✅ | |
+| pyyaml 6.0.3 | ✅ | |
+| websockets 17.2 | ✅ | |
+| jieba 0.42.1 | ✅ | 中文分词 |
+| requests 2.34.2 | ✅ | |
+
+> **重要**：pip 源用官方 `https://pypi.org/simple`（清华镜像本机不通，会报
+> "No matching distribution found"）。
+> **重要**：.bat 脚本必须是 CRLF 换行 + 纯 ASCII（英文提示），
+> 否则 Windows 解析会中途断掉。
+
+## 五、工作记录
+
+- 【2026-10-15-Step0】产出：创建项目骨架目录、requirements.txt、AGENTS.md、本安装脚本与部署指南。结论：项目根目录原为空，已由本次操作建立；winget 1.29 可用；Python 3.13 与 VS Code 已存在。遗留：Modbus Poll/Slave 需官网手动下载；字节序待实测。
+- 【2026-10-15-Step1】产出：install_env.bat 修复并跑通（exit=0），全量装成 .venv（Python 3.13.14）+ 8 个依赖，9 个目录已建。
+  - 排错结论（三条踩坑，均已修正）：
+    1. Windows 11 内部版本 26200 已移除 `wmic`，原脚本取时间戳会报错 → 改用 PowerShell `Get-Date`。
+    2. bat 内中文 + `chcp 65001` 在该机导致「命令语法不正确」→ 脚本改为纯 ASCII 英文提示。
+    3. bat 文件为 LF 换行 + 多层嵌套括号，导致流程在 pip 段前静默退出（exit=255）→ 统一转 CRLF，并把 pip 检测抽成 `:check_pkg` 子程序、汇总段改用 goto 扁平化。
+    4. 清华镜像 pypi.tuna.tsinghua.edu.cn 本机不通 → 全量改用官方 `https://pypi.org/simple`。
+  - 遗留：Modbus Poll/Slave 仍需官网手动下载解压（无 winget 包）；下一步做 Modbus 连通性自测脚本（第 2 天实测字节序 ABCD/CDAB）。

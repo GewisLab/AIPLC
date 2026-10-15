@@ -1,0 +1,16 @@
+# 忽略 Python 虚拟环境与缓存
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# 忽略日志与截图中的临时文件（保留目录）
+docs/logs/*.tmp
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/settings.json
