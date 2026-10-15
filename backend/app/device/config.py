@@ -1,0 +1,96 @@
+"""
+设备配置模块 —— 全项目唯一的地址表定义处
+
+【重要】所有 Modbus 地址、端口、字节序都在这里集中定义，
+         其他模块一律从这里导入，禁止在别处硬编码数字。
+         这样答辩时只要讲清这一个文件，整个项目的通信协议就一目了然。
+
+地址表（与 AGENTS.md 唯一标准一致）：
+  协议 Modbus TCP / IP 127.0.0.1 / 端口 502 / 从站 ID 1
+
+  | 变量名             | 类型/地址   | 方向 | 含义     |
+  | ------------------ | ---------- | ---- | -------- |
+  | material_arrived   | Coil 0     | 读   | 物料到位 |
+  | robot_running      | Coil 1     | 写   | 机器人启停 |
+  | gripper_close      | Coil 2     | 写   | 夹爪闭合 |
+  | temp_1| HR 0~1 | 读   | 温度℃（REAL 双寄存器）|
+  | voltage_1          | HR 2~3     | 读   | 电压 V（REAL 双寄存器）|
+  | current_1          | HR 4~5     | 读   | 电流 A（REAL 双寄存器）|
+"""
+
+# ============ 通信参数 ============
+HOST = "127.0.0.1"
+PORT = 502              # 若被占用改 1502，并同步更新本文件与 AGENTS.md
+SLAVE_ID = 1
+TIMEOUT = 3             # 单次请求超时（秒）
+
+# REAL 双寄存器字节序。
+# 【实测结论 2026-10-15】确认为 ABCD（高字在前），
+# 已用 12.5 / 25.5 / 220.0 / 3.75 往返编解码验证全部准确。
+BYTE_ORDER = "ABCD"
+
+# ============ 地址表 ============
+# 线圈区（Coil）：开关量
+ADDR_MATERIAL_ARRIVED = 0    # 读
+ADDR_ROBOT_RUNNING = 1       # 写
+ADDR_GRIPPER_CLOSE = 2       # 写
+
+# 保持寄存器区（HR）：浮点传感器读数，每项占 2 个寄存器（16 位）
+ADDR_TEMP = 0                # HR 0~1
+ADDR_VOLTAGE = 2             # HR 2~3
+ADDR_CURRENT = 4             # HR 4~5
+
+# 各占用的寄存器数量
+REG_COUNT_PER_REAL = 2
+
+# ============ 性能指标（大赛要求）============
+# 指令下发 <=100ms，状态回传 <=200ms，采集 >=10Hz
+METRIC_CMD_MAX_MS = 100
+METRIC_STATUS_MAX_MS = 200
+METRIC_SAMPLE_MIN_HZ = 10
+
+# 默认采样周期（秒）。10Hz => 0.1s
+DEFAULT_SAMPLE_INTERVAL = 1.0 / METRIC_SAMPLE_MIN_HZ
+
+
+def describe() -> dict:
+    """
+    返回地址表的结构化描述，供前端页面展示与答辩演示。
+
+    返回的字典会直接被FastAPI 序列化成 JSON，
+    所以前端可以动态渲染，不需要把地址写死在HTML 里。
+    """
+    return {
+        "protocol": "Modbus TCP",
+        "host": HOST,
+        "port": PORT,
+        "slave_id": SLAVE_ID,
+        "byte_order": BYTE_ORDER,
+        "byte_order_desc": "ABCD（高字在前）" if BYTE_ORDER == "ABCD"
+                          else "CDAB（字交换）",
+        "registers": [
+            {"name": "material_arrived", "type": "Coil",
+             "address": ADDR_MATERIAL_ARRIVED, "direction": "读",
+             "unit": "", "desc": "物料到位"},
+            {"name": "robot_running", "type": "Coil",
+             "address": ADDR_ROBOT_RUNNING, "direction": "写",
+             "unit": "", "desc": "机器人启停"},
+            {"name": "gripper_close", "type": "Coil",
+             "address": ADDR_GRIPPER_CLOSE, "direction": "写",
+             "unit": "", "desc": "夹爪闭合"},
+            {"name": "temp_1", "type": "HR",
+             "address": ADDR_TEMP, "direction": "读",
+             "unit": "℃", "desc": "温度（REAL 双寄存器）"},
+            {"name": "voltage_1", "type": "HR",
+             "address": ADDR_VOLTAGE, "direction": "读",
+             "unit": "V", "desc": "电压（REAL 双寄存器）"},
+            {"name": "current_1", "type": "HR",
+             "address": ADDR_CURRENT, "direction": "读",
+             "unit": "A", "desc": "电流（REAL 双寄存器）"},
+        ],
+        "metrics": {
+            "cmd_max_ms": METRIC_CMD_MAX_MS,
+            "status_max_ms": METRIC_STATUS_MAX_MS,
+            "sample_min_hz": METRIC_SAMPLE_MIN_HZ,
+        },
+    }

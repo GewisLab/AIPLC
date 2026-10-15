@@ -1,0 +1,276 @@
+"""
+业务服务层 —— 把「设备通信」翻译成「业务动作」
+
+这一层负责三件事：
+  1. **实时采集**：后台线程按固定频率（默认 10Hz）循环读设备，
+     把最新数据放进内存缓存，并推送给所有 WebSocket 前端。
+     为什么要有缓存：前端请求 HTTP 接口时不必每次都去访问现场设备，
+     直接读缓存，既快又不增加设备通信负担。
+  2. **指令编排**：收到「启动机器人」这类业务指令时，
+     翻译成一串具体的 Modbus 写操作，并记录耗时用于验证 <=100ms 指标。
+  3. **健康状态**：记录与从站的连接状态、最后一次成功读数的时间，
+     前端据此显示「在线 / 离线」。
+
+这一层不直接写 Modbus 细节，所有寄存器操作都通过 device 层完成。
+"""
+
+import asyncio
+import logging
+import threading
+import time
+from typing import Any
+
+from backend.app.device import config
+from backend.app.device.modbus_client import ModbusError, device_client
+
+logger = logging.getLogger(__name__)
+
+
+class DataService:
+    """
+    数据服务：后台采集 + 内存缓存 + WebSocket 广播
+
+    用法（单例）：
+        service = data_service
+        service.start()                # 启动采集线程
+        service.get_latest()           # 读最新一帧数据
+        service.set_robot(True)        # 业务动作：启动机器人
+    """
+
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._started = False
+        return cls._instance
+
+    def __init__(self):
+        if getattr(self, "_started", False):
+            return
+
+        # 缓存的最新一帧数据，结构见 _empty_frame()
+        self._latest: dict[str, Any] = self._empty_frame()
+
+        # 已连接的 WebSocket 客户端集合，用于实时推送
+        self._subscribers: set[Any] = set()
+
+        # 统计信息
+        self._sample_count = 0
+        self._sample_hz = 0.0          # 实测采集频率
+        self._errors = 0
+        self._last_error: str = ""
+
+        self._stop_flag = threading.Event()
+        self._lock = threading.Lock()
+        self._thread_alive = False    # 采集线程是否在运行
+
+        self._started = True
+        logger.info("DataService 初始化完成")
+
+    # ================= 内部工具 =================
+
+    @staticmethod
+    def _empty_frame() -> dict:
+        """空数据帧的结构，字段与真实帧保持一致，方便前端统一处理。"""
+        return {
+            "connected": False,
+            "material_arrived": False,
+            "sensors": {
+                "temp_1": 0.0,
+                "voltage_1": 0.0,
+                "current_1": 0.0,
+                "raw_registers": [],
+            },
+            "timestamp": 0.0,
+            "sample_index": 0,
+        }
+
+    # ================= 采集线程 =================
+
+    def start(self) -> None:
+        """
+        启动后台采集线程（默认 10Hz）。
+
+        注意：_stop_flag 是一个「停止信号」的Event，未调用 stop() 时它是未 set 状态，
+             所以判断「是否已在运行」必须用独立的 _thread_alive 标志，
+             不能直接用 _stop_flag，否则首次启动会被误判为已在运行而直接返回。
+        """
+        if self._thread_alive:
+            return  # 已在运行，幂等返回
+        self._stop_flag.clear()
+        self._thread_alive = True
+        t = threading.Thread(target=self._collect_loop, daemon=True,
+                             name="modbus-collector")
+        t.start()
+        logger.info("采集线程已启动，频率 %d Hz",
+                    config.METRIC_SAMPLE_MIN_HZ)
+
+    def stop(self) -> None:
+        """停止采集线程。"""
+        self._stop_flag.set()
+        self._thread_alive = False
+        logger.info("采集线程已停止")
+
+    def _collect_loop(self) -> None:
+        """
+        采集主循环：在后台线程里反复采样。
+
+        每轮做三件事：
+          1. 读一次设备，拿到传感器值与物料信号
+          2. 更新内存缓存
+          3. 推送给所有 WebSocket 订阅者
+        """
+        interval = config.DEFAULT_SAMPLE_INTERVAL   # 0.1s = 10Hz
+        count_window: list[float] = []                # 用于算实测频率
+
+        while not self._stop_flag.is_set():
+            loop_start = time.perf_counter()
+            try:
+                frame = device_client.sample_once()
+                frame["connected"] = True
+                frame["sample_index"] = self._sample_count
+                frame["sample_hz"] = round(self._sample_hz, 1)
+
+                with self._lock:
+                    self._latest = frame
+                self._sample_count += 1
+
+                # 记录最近 1 秒的时间戳，算实测采集频率
+                now = time.time()
+                count_window.append(now)
+                if len(count_window) > 1:
+                    span = now - count_window[0]
+                    if span >= 1.0:
+                        self._sample_hz = (len(count_window) - 1) / span
+                        count_window = [now]
+
+                self._broadcast(frame)
+
+            except ModbusError as e:
+                self._errors += 1
+                self._last_error = str(e)
+                # 连接失败时把缓存标记为离线，让前端显示离线状态
+                with self._lock:
+                    self._latest["connected"] = False
+                    self._latest["error"] = str(e)
+                logger.warning("采集失败（第 %d 次）: %s", self._errors, e)
+
+            # 控制循环节奏，保证频率稳定在目标值
+            elapsed = time.perf_counter() - loop_start
+            sleep_time = max(0.0, interval - elapsed)
+            self._stop_flag.wait(sleep_time)
+
+    # ================= WebSocket 广播 =================
+
+    async def subscribe(self, websocket) -> None:
+        """注册一个 WebSocket 客户端，并先把最新一帧发过去。"""
+        self._subscribers.add(websocket)
+        logger.info("新增订阅者，当前订阅数 %d", len(self._subscribers))
+        await websocket.send_json(self.get_latest())
+
+    def unsubscribe(self, websocket) -> None:
+        """注销一个 WebSocket 客户端。"""
+        self._subscribers.discard(websocket)
+        logger.info("移除订阅者，当前订阅数 %d", len(self._subscribers))
+
+    def _broadcast(self, frame: dict) -> None:
+        """
+        把一帧数据推送给所有订阅者。
+
+        注意：这里用「线程安全的排程」把 async 的 send 扔回事件循环执行，
+              因为采集线程是普通线程，不能直接 await。
+        """
+        if not self._subscribers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # 不在事件循环里（纯后台线程启动的情况），跳过推送
+            return
+        for ws in list(self._subscribers):
+            asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+
+    # ================= 对外查询接口 =================
+
+    def get_latest(self) -> dict:
+        """取最新一帧缓存数据（线程安全）。"""
+        with self._lock:
+            return dict(self._latest)
+
+    def get_status(self) -> dict:
+        """
+        返回系统运行状态，供前端状态栏与答辩演示使用。
+
+        包含：连接状态、采集频率、耗时统计、错误统计、地址表信息。
+        """
+        lat = device_client.get_latency_stats()
+        hz_ok = self._sample_hz >= config.METRIC_SAMPLE_MIN_HZ
+        lat_ok = lat["max_ms"] <= config.METRIC_STATUS_MAX_MS
+        return {
+            "connected": device_client.connected,
+            "protocol": config.HOST and "Modbus TCP",
+            "target": f"{config.HOST}:{config.PORT}",
+            "slave_id": config.SLAVE_ID,
+            "sample_hz": round(self._sample_hz, 1),
+            "sample_hz_ok": hz_ok,
+            "total_samples": self._sample_count,
+            "errors": self._errors,
+            "last_error": self._last_error,
+            "latency": lat,
+            "latency_ok": lat_ok,
+            "metrics": {
+                "cmd_max_ms": config.METRIC_CMD_MAX_MS,
+                "status_max_ms": config.METRIC_STATUS_MAX_MS,
+                "sample_min_hz": config.METRIC_SAMPLE_MIN_HZ,
+            },
+        }
+
+    # ================= 业务动作 =================
+
+    def set_robot(self, running: bool) -> dict:
+        """
+        业务动作：启动 / 停止机器人。
+
+        返回：
+            {"ok": True/False, "elapsed_ms": 耗时, "detail": 说明}
+        「指令下发 <=100ms」这个指标就靠elapsed_ms 来证明。
+        """
+        return self._timed_action(
+            "启动机器人" if running else "停止机器人",
+            lambda: device_client.set_robot_running(running),
+        )
+
+    def set_gripper(self, closed: bool) -> dict:
+        """业务动作：夹爪闭合 / 张开。"""
+        return self._timed_action(
+            "夹爪闭合" if closed else "夹爪张开",
+            lambda: device_client.set_gripper_close(closed),
+        )
+
+    def _timed_action(self, name: str, func) -> dict:
+        """
+        执行一个业务动作并测量端到端耗时。
+
+        这是验证「指令下发 <=100ms」的核心方法：
+        从接到指令到现场设备写成功，全程计时。
+        """
+        t0 = time.perf_counter()
+        try:
+            func()
+        except ModbusError as e:
+            return {"ok": False, "action": name, "error": str(e),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2)}
+        elapsed = (time.perf_counter() - t0) * 1000
+        ok = elapsed <= config.METRIC_CMD_MAX_MS
+        return {
+            "ok": True,
+            "action": name,
+            "elapsed_ms": round(elapsed, 2),
+            "metric_ok": ok,
+            "metric_limit_ms": config.METRIC_CMD_MAX_MS,
+        }
+
+
+# 模块级单例
+data_service = DataService()
