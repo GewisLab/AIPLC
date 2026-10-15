@@ -27,4 +27,3 @@ docs/*.pdf
 docs/_pdf_text.txt
 
 # 临时备份目录
-_backup_*/
