@@ -181,3 +181,13 @@ D:\ai-robot-competition\
   - 访问页面：启动两个脚本后浏览器访问 **http://127.0.0.1:8000**
   - 关闭：两个黑窗口各按 `Ctrl+C` 再按任意键。
   - 遗留：下一步接赛方孪生仿真软件（真实从站，需按其文档配 IP/端口）、加 jieba 中文指令解析。
+
+- 【2026-10-15-Step6】新增 `stop_all.bat` 一键停止全部服务
+  - 实现：bat 里调一行PowerShell（`Get-NetTCPConnection -LocalPort 502,8000 -State Listen` + `Stop-Process`）
+  - **为什么用 PowerShell 而不是纯 cmd**：
+    纯 cmd 的 `for /f` + `call :label` + 括号嵌套在此机器上会报「系统找不到 %PID」，
+    试过 `goto :eof`、`exit /b` 两种子程序返回方式都不行（一行内嵌括号解析失败）。
+    PowerShell 一行管道直白可靠，一次通过。
+  - **bat 文件铁律再确认**：注释必须纯英文。中文注释会让 cmd 把中文当成命令去执行，
+    报「'xxx' 不是内部或外部命令」。已在该脚本中改为全英文注释。
+  - 遗留：下一步接赛方孪生仿真软件（真实从站）、加 jieba 中文指令解析。
