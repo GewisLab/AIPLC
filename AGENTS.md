@@ -68,7 +68,7 @@ D:\ai-robot-competition\
 | --- | --- | --- |
 | Python 3.10+ | ✅ 已就绪 | 项目 .venv = Python 3.13.14，路径 `D:\ai-robot-competition\.venv\Scripts\python.exe` |
 | VS Code | ✅ 已就绪 | 本机已安装 |
-| Modbus Poll / Slave | ❌ 需手动装 | 官网下载，无需安装，解压双击 exe |
+| Modbus Poll / Slave | ⚠️ 部分就绪 | Slave 已装于 `C:\Program Files\Modbus Tools\Modbus Slave\mbslave.exe`；Poll 安装器需人工确认（errorlevel=2），装后应位于同目录结构下 |
 | Wireshark | 暂不需要 | 第2天如需抓包验证字节序再装 |
 | fastapi 0.143.1 | ✅ | pip 已装 |
 | uvicorn 0.54.0 | ✅ | |
@@ -94,3 +94,19 @@ D:\ai-robot-competition\
     3. bat 文件为 LF 换行 + 多层嵌套括号，导致流程在 pip 段前静默退出（exit=255）→ 统一转 CRLF，并把 pip 检测抽成 `:check_pkg` 子程序、汇总段改用 goto 扁平化。
     4. 清华镜像 pypi.tuna.tsinghua.edu.cn 本机不通 → 全量改用官方 `https://pypi.org/simple`。
   - 遗留：Modbus Poll/Slave 仍需官网手动下载解压（无 winget 包）；下一步做 Modbus 连通性自测脚本（第 2 天实测字节序 ABCD/CDAB）。
+
+- 【2026-10-15-Step2】产出：Modbus 工具链 + 连通性自测脚本。
+  - **重要纠错**：Modbus Poll/Slave 官网是 **modbustools.com**（Witte Software），
+    原给的 winmodbus.com 已 404。正确直链：
+    - Poll 64bit : https://modbustools.com/download/ModbusPollSetup64Bit.exe
+    - Slave 64bit: https://modbustools.com/download/ModbusSlaveSetup64Bit.exe
+  - 已下载到 `D:\ai-robot-competition\tools\`，生成 install_modbus.bat 一键安装。
+  - **安装位置不是 Program Files\Modbus Poll，而是 `C:\Program Files\Modbus Tools\Modbus Slave\`**
+    （mbpoll.exe 同样应在 `...\Modbus Tools\Modbus Poll\`）。
+  - Poll 安装器不支持 `/S` 静默参数（返回 errorlevel=2），需人工点确认；Slave 静默成功。
+  - 新增 `backend\tests\test_modbus_conn.py` + `test_modbus.bat`：6 步自测
+    （连接 → 读 Coil0 → 写 Coil1/2 → 读回测往返延迟 vs 200ms 指标 → 读 HR0~5 三个 REAL → ABCD/CDAB 双字节序对照）。
+  - `decode_real()` 已用已知值验证：12.5f/25.0f 均能准确还原，ABCD=大端字序。
+  - bat 排错补充：`%PROGRAMFILES(X86)%` 的括号会破坏 `if exist (...)` 语句；
+    路径判断一律用字面量 `C:\Program Files (x86)\...`，或干脆用 goto 扁平化。
+  - 遗留：Modbus Poll 待用户手动确认安装；之后需启动 Slave(502/从站ID=1) 跑 test_modbus.bat 实测字节序。
