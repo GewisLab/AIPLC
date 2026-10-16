@@ -152,6 +152,62 @@ PAGE_HTML = """<!DOCTYPE html>
   .hist-stat b{color:var(--text)}
   canvas.hist{height:180px}
 
+  /* 趋势分析 */
+  .trend-ctl{
+    display:flex;gap:7px;align-items:center;flex-wrap:wrap;
+    margin-bottom:11px;
+  }
+  .trend-level{
+    margin-left:auto;font-size:12px;font-weight:700;
+    padding:4px 11px;border-radius:12px;
+  }
+  .trend-level.ok{background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
+  .trend-level.warn{background:#fffbeb;color:#92400e;border:1px solid #fde68a}
+  .trend-level.err{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+  .trend-grid{
+    display:grid;grid-template-columns:repeat(3,1fr);gap:9px;
+  }
+  .trend-item{
+    border:1px solid var(--border);border-radius:8px;
+    padding:10px 11px;background:#fafbfc;
+  }
+  .trend-item.warn{background:#fffbeb;border-color:#fde68a}
+  .trend-item.err{background:#fef2f2;border-color:#fecaca}
+  .trend-item.susp{background:#f5f3ff;border-color:#ddd6fe}
+  .trend-hd{
+    display:flex;align-items:center;justify-content:space-between;
+    margin-bottom:6px;
+  }
+  .trend-name{font-size:13px;font-weight:700}
+  .trend-dir{
+    font-size:10px;padding:2px 7px;border-radius:9px;
+    background:#e0e7ff;color:#3730a3;
+  }
+  .trend-cur{font-size:18px;font-weight:700;line-height:1.2}
+  .trend-cur small{font-size:11px;font-weight:400;color:var(--muted)}
+  .trend-rows{
+    margin-top:7px;font-size:11px;color:var(--muted);
+    display:flex;flex-direction:column;gap:3px;
+  }
+  .trend-rows b{color:var(--text)}
+  .trend-pred{
+    margin-top:7px;padding-top:6px;
+    border-top:1px dashed var(--border);
+    font-size:11px;
+  }
+  .trend-alert{
+    margin-top:7px;padding:5px 7px;border-radius:5px;
+    font-size:11px;line-height:1.5;
+  }
+  .trend-alert.warn{background:#fef3c7;color:#92400e}
+  .trend-alert.error{background:#fee2e2;color:#991b1b}
+  .trend-alert.info{background:#eef2ff;color:#3730a3}
+  .trend-why{
+    font-size:11px;color:var(--muted);margin-top:9px;
+    padding-top:8px;border-top:1px dashed var(--border);
+  }
+  @media(max-width:900px){.trend-grid{grid-template-columns:1fr}}
+
   /* 工业智能体 */
   .ag-row{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center}
   .ag-select{
@@ -620,6 +676,21 @@ PAGE_HTML = """<!DOCTYPE html>
       <span>已存时长 <b id="hSpan">--</b></span>
       <span>数据库 <b id="hSize">--</b></span>
     </div>
+  </div>
+
+  <div class="card" style="grid-column:1/-1">
+    <h2>趋势分析</h2>
+    <div class="trend-ctl">
+      <span style="font-size:12px;color:var(--muted)">预测未来</span>
+      <button class="range-btn" onclick="loadTrend(6, 15)">15 分钟</button>
+      <button class="range-btn on" onclick="loadTrend(6, 30)">30 分钟</button>
+      <button class="range-btn" onclick="loadTrend(6, 60)">1 小时</button>
+      <button class="range-btn" onclick="loadTrend(24, 60)">6 小时数据</button>
+      <span id="trendLevel" class="trend-level"></span>
+    </div>
+    <div class="trend-grid" id="trendGrid">加载中…</div>
+    <div class="hist-stat" id="trendStat"></div>
+    <div id="trendAlerts"></div>
   </div>
 
   <div class="card">
@@ -1632,6 +1703,109 @@ async function loadKbStat(){
   }catch(e){ /* 统计失败不阻塞 */ }
 }
 
+/* ================= 趋势分析 ================= */
+// 官方 2.2.4：支持历史数据的趋势分析。
+// 和报警的区别：报警是「已经出事了」，趋势分析是「快出事了」。
+
+async function loadTrend(hours, predictMinutes) {
+  const grid = document.getElementById('trendGrid');
+  if (!grid) return;
+  try {
+    const r = await api('/api/trend?hours=' + hours
+      + '&predict_minutes=' + predictMinutes);
+    renderTrend(r);
+  } catch (e) {
+    grid.textContent = '趋势数据加载失败：' + e;
+  }
+}
+
+function renderTrend(r) {
+  const grid = document.getElementById('trendGrid');
+  const lv = document.getElementById('trendLevel');
+
+  if (!r.ok) {
+    grid.textContent = r.error || '暂无足够历史数据做趋势分析';
+    if (lv) { lv.textContent = ''; lv.className = 'trend-level'; }
+    return;
+  }
+
+  // 整体预警级别标签
+  if (lv) {
+    const map = { OK: ['正常', 'ok'], WARNING: ['有趋势预警', 'warn'],
+                  ERROR: ['预测值越限', 'err'] };
+    const m = map[r.overall_level] || ['未知', ''];
+    lv.textContent = m[0];
+    lv.className = 'trend-level ' + m[1];
+  }
+
+  grid.innerHTML = r.items.map(it => {
+    if (!it.ok) {
+      // 数据不足/设备停机——明确说出来，不能当成「稳定」
+      return '<div class="trend-item susp">'
+        + '<div class="trend-hd"><span class="trend-name">'
+        + esc(it.field) + '</span>'
+        + '<span class="trend-dir">数据异常</span></div>'
+        + '<div style="font-size:11px;color:#6b7280;line-height:1.5">'
+        + esc(it.reason || '') + '</div></div>';
+    }
+    const cls = it.alert_level === 'ERROR' ? 'err'
+      : it.alert_level === 'WARNING' ? 'warn' : '';
+    const pred = it.predict && it.predict.length
+      ? it.predict[it.predict.length - 1] : null;
+
+    let html = '<div class="trend-item ' + cls + '">'
+      + '<div class="trend-hd"><span class="trend-name">'
+      + esc(it.label) + '</span>'
+      + '<span class="trend-dir">' + esc(it.direction_cn) + '</span></div>'
+      + '<div class="trend-cur">' + it.current
+      + ' <small>' + esc(it.unit) + '</small></div>'
+      + '<div class="trend-rows">'
+      + '<div>范围 <b>' + it.min + ' ~ ' + it.max + '</b></div>'
+      + '<div>平均 <b>' + it.avg + '</b></div>'
+      + '<div>变化速率 <b>' + (it.rate_per_min > 0 ? '+' : '')
+      + it.rate_per_min + '</b> ' + esc(it.unit) + '/min</div>'
+      + '<div>拟合可信度 R² <b>' + it.r2 + '</b>'
+      + (it.r2_reliable ? '' : ' <span style="color:#92400e">(噪声，'
+        + '不报速率预警)</span>') + '</div>'
+      + (it.turning_points && it.turning_points.length
+         ? '<div>拐点 <b>' + it.turning_points.length + '</b> 个</div>' : '')
+      + '</div>';
+
+    if (pred) {
+      html += '<div class="trend-pred">'
+        + '预测 <b>' + pred.minutes + '</b> 分钟后：<b>'
+        + pred.value + '</b> ' + esc(it.unit) + '</div>';
+    }
+    (it.alerts || []).forEach(a => {
+      const k = a.level === 'ERROR' ? 'error' : 'warn';
+      html += '<div class="trend-alert ' + k + '">'
+        + esc(a.message) + '</div>';
+    });
+    return html + '</div>';
+  }).join('');
+
+  // 统计条
+  const q = r.query || {};
+  document.getElementById('trendStat').innerHTML =
+    '<span>分析样本 <b>' + (q.points || 0) + '</b> 点</span>'
+    + '<span>采样间隔 <b>' + (q.interval_s || '--') + '</b> 秒</span>'
+    + '<span>数据窗口 <b>' + (q.hours || '--') + '</b> 小时</span>'
+    + '<span>查询耗时 <b>' + (q.cost_ms != null ? q.cost_ms : '--') + '</b> ms</span>'
+    + '<span>预测未来 <b>' + r.predict_minutes + '</b> 分钟</span>';
+
+  // 方法说明
+  const alertsBox = document.getElementById('trendAlerts');
+  alertsBox.innerHTML = '<div class="trend-why">'
+    + '<b>分析方法</b>：最小二乘线性回归（预测未来值）｜'
+    + '移动平均平滑（消除传感器噪声）｜'
+    + '滑动斜率（反映变化快慢）｜'
+    + '决定系数 R²（过滤非线性的噪声，R²&lt;0.6 时不报速率预警）｜'
+    + '拐点识别（趋势反转常是故障恢复或新故障的信号）'
+    + '<br><b>纯 Python 实现</b>，未引入 numpy/sklearn——'
+    + '答辩环境少一个依赖就少一份风险。'
+    + '</div>';
+}
+
 /* ================= 历史曲线与存储 ================= */
 let histRange = 1;         // 当前查看的时间范围（小时）
 
@@ -1911,7 +2085,9 @@ loadDevices();
 connectWS();
 refreshStatus();
 setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
+setTimeout(loadTrend, 2500);        // 趋势分析需要多点数据，稍等再算
 setInterval(loadHistory, 30000);      // 历史曲线每 30 秒刷新
+setInterval(loadTrend, 120000);       // 趋势分析每 2 分钟刷新
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次

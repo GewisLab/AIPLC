@@ -706,6 +706,58 @@ async def storage_stats():
     return storage.get_stats()
 
 
+@app.get("/api/trend", summary="历史数据趋势分析")
+async def trend(hours: int = 6, predict_minutes: int = 30,
+                limit: int = 2000):
+    """
+    对历史数据做趋势分析并预测未来值。
+
+    对应官方 2.2.4 之2②「支持历史数据的趋势分析」。
+    CSV 导出由 /api/export/csv 提供，趋势分析是这一条要求的另一半。
+
+    **和报警的区别**：报警是「已经出事了」，趋势分析是「快出事了」。
+    温度 60℃ 不报警，但若每小时升 5℃，再 1 小时就到 65℃——
+    不预测就只能等设备真过热才反应。
+
+    参数：
+        hours           取多少小时的历史数据（默认 6 小时）
+        predict_minutes 预测未来多少分钟（默认 30）
+    """
+    from backend.app.services.storage import storage
+    from backend.app.services.trend_analyzer import analyze_all
+
+    data = storage.query(hours=hours, limit=limit)
+    points = data["points"]
+    if len(points) < 2:
+        return {"ok": False,
+                "error": f"历史数据不足（仅 {len(points)} 个点），"
+                          f"请稍后再试或缩短查询时间窗"}
+
+    # 从实际数据推断采样间隔，不靠猜
+    interval = max(points[-1]["ts"] - points[-2]["ts"], 1.0)
+
+    result = analyze_all(points, interval_s=interval,
+                         predict_minutes=predict_minutes)
+    result["query"] = {
+        "hours": hours,
+        "points": len(points),
+        "interval_s": round(interval, 1),
+        "cost_ms": data.get("elapsed_ms"),
+    }
+    return result
+
+
+@app.get("/api/trend/methods", summary="趋势分析方法说明")
+async def trend_methods():
+    """
+    列出所用的趋势分析方法与阈值。
+
+    答辩用：说明不是「随便画条线」，而是每种方法都有明确的适用场景。
+    """
+    from backend.app.services.trend_analyzer import describe_methods
+    return describe_methods()
+
+
 @app.get("/api/history", summary="查询历史数据")
 async def history(hours: int = 24, limit: int = 3000):
     """
