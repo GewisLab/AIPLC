@@ -152,6 +152,63 @@ PAGE_HTML = """<!DOCTYPE html>
   .hist-stat b{color:var(--text)}
   canvas.hist{height:180px}
 
+  /* 工业智能体 */
+  .ag-row{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center}
+  .ag-select{
+    padding:7px 9px;border:1px solid var(--border);border-radius:6px;
+    font-size:12px;font-family:inherit;background:#fff;
+  }
+  .ag-input{
+    flex:1;min-width:220px;padding:8px 10px;
+    border:1px solid var(--border);border-radius:6px;
+    font-size:13px;font-family:inherit;
+  }
+  .ag-input:focus{outline:none;border-color:var(--primary)}
+  .ag-stage{margin-bottom:10px}
+  .ag-stage-title{
+    font-size:12px;font-weight:600;margin-bottom:5px;
+    display:flex;align-items:center;gap:6px;
+  }
+  .ag-num{
+    width:18px;height:18px;border-radius:50%;
+    background:var(--primary);color:#fff;
+    font-size:11px;display:inline-flex;
+    align-items:center;justify-content:center;flex-shrink:0;
+  }
+  .ag-box{
+    border:1px solid var(--border);border-radius:8px;
+    padding:10px 12px;background:#fafbfc;font-size:12px;
+  }
+  .ag-box.ok{background:#f0fdf4;border-color:#bbf7d0}
+  .ag-box.warn{background:#fff7ed;border-color:#fed7aa}
+  .ag-box.bad{background:#fef2f2;border-color:#fecaca}
+  .ag-params{
+    display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;
+  }
+  .ag-chip{
+    padding:3px 9px;border-radius:12px;font-size:11px;
+    background:#eef2ff;color:#4338ca;font-weight:600;
+  }
+  .ag-chip.clamped{background:#fee2e2;color:#dc2626}
+  .code-box{
+    font-family:Consolas,'Courier New',monospace;
+    font-size:11.5px;line-height:1.7;
+    background:#1e293b;color:#e2e8f0;
+    padding:10px 12px;border-radius:6px;
+    max-height:200px;overflow:auto;
+    white-space:pre;min-width:0;
+  }
+  .code-box .cmt{color:#64748b}
+  .caps-grid{
+    display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+    gap:8px;font-size:12px;
+  }
+  .caps-card{
+    border:1px solid var(--border);border-radius:6px;
+    padding:8px 10px;background:#fafbfc;
+  }
+  .caps-card b{color:var(--primary)}
+
   /* 知识问答区 */
   .ask-box{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
   .ask-input{
@@ -287,6 +344,56 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
   </div>
   <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>工业智能体</h2>
+    <div class="ag-row">
+      <select class="ag-select" id="agPlc"></select>
+      <select class="ag-select" id="agRobot"></select>
+    </div>
+    <div class="ag-row">
+      <input id="agInput" class="ag-input"
+             placeholder="说工艺需求，比如：帮我把工件抓起来，速度150，夹持力45牛"
+             onkeydown="if(event.key==='Enter') runAgent()">
+      <button class="btn" onclick="runAgent()">生成程序</button>
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="quick('帮我把工件抓起来，速度150，夹持力45牛')">取件</button>
+      <button class="sim-btn" onclick="quick('给工件涂胶，胶量0.8毫升，速度200')">涂胶</button>
+      <button class="sim-btn" onclick="quick('给工件点焊，电流120安，时间0.5秒')">焊接</button>
+      <button class="sim-btn" onclick="quick('移动到x300 y100 z50')">移动</button>
+      <button class="sim-btn danger" onclick="quick('把速度调到 9999 抓取工件')">越界演示</button>
+    </div>
+
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">1</span>意图理解</div>
+      <div class="ag-box" id="agParse">待输入</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">2</span>安全校验</div>
+      <div class="ag-box" id="agSafe">待输入</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">3</span>PLC 程序</div>
+      <div class="code-box" id="agCode">待生成</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">4</span>机器人指令 + 语法校验</div>
+      <div class="ag-box" id="agRobot2">待生成</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>支持型号</h2>
+    <div class="caps-grid" id="agCaps">加载中…</div>
+    <h2 style="margin-top:14px">工艺动作与安全范围</h2>
+    <div class="metric" id="agActions" style="max-height:220px;overflow-y:auto">
+      加载中…
+    </div>
+    <div class="metric" style="margin-top:10px" id="agStat">—</div>
+  </div>
 </div>
 
 <div class="grid">
@@ -758,6 +865,181 @@ async function resetAlarms(){
   }catch(e){ addLog('清空失败：' + e, false); }
 }
 
+/* ================= 工业智能体 ================= */
+let agPollTimer = null;
+
+function quick(text){
+  document.getElementById('agInput').value = text;
+  runAgent();
+}
+
+async function runAgent(){
+  const box = document.getElementById('agInput');
+  const q = box.value.trim();
+  if(!q){ box.focus(); return; }
+
+  document.getElementById('agCode').textContent = '生成中…';
+  try{
+    const r = await (await fetch('/api/agent/run', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        text: q,
+        plc: document.getElementById('agPlc').value,
+        robot: document.getElementById('agRobot').value,
+        use_llm: 'auto'
+      })
+    })).json();
+
+    if(!r.ok){
+      document.getElementById('agCode').textContent = r.error || '生成失败';
+      return;
+    }
+    renderAgent(r);
+    if(r.ai_pending) pollAgentParse(q);
+  }catch(e){
+    document.getElementById('agCode').textContent = '请求异常：' + e;
+  }
+}
+
+function renderAgent(r){
+  const p = r.parsed, v = r.validation, s = r.syntax, prog = r.program;
+
+  // ---- 1. 意图理解 ----
+  const el1 = document.getElementById('agParse');
+  let chips = '';
+  Object.keys(p.params).forEach(k => {
+    const clamped = (v.params[k] !== p.params[k]);
+    chips += `<span class="ag-chip${clamped ? ' clamped' : ''}">`
+           + `${k} = ${p.params[k]}</span>`;
+  });
+  el1.className = 'ag-box';
+  el1.innerHTML = `<b>${p.action_name}</b>`
+    + `　<span style="color:#6b7280">来源 ${p.source === 'llm' ? 'AI 语义理解' : '关键词兜底'}`
+    + ` · 置信度 ${p.confidence || '-'}</span>`
+    + `<div class="ag-params">${chips || '<span style="color:#9ca3af">使用默认参数</span>'}</div>`;
+
+  // ---- 2. 安全校验 ----
+  const el2 = document.getElementById('agSafe');
+  if(v.violations && v.violations.length){
+    el2.className = 'ag-box warn';
+    el2.innerHTML = `<b>发现 ${v.violations.length} 处越界，已自动钳制</b>`
+      + v.violations.map(x =>
+          `<div style="margin-top:4px;color:#b45309">· ${x.message}</div>`).join('');
+  } else {
+    el2.className = 'ag-box ok';
+    el2.innerHTML = '<b>参数全部在安全范围内</b>'
+      + `<span style="color:#16a34a"> 无需修正</span>`;
+  }
+
+  // ---- 3. PLC 梯形图 ----
+  // 逐行包 span（注释行灰色），再用换行符拼接。
+  // 注意：本页整体位于 Python 三引号字符串内，JS 里不能出现转义换行符，
+  // 会被 Python 提前解释成真换行而破坏字符串，所以改用 fromCharCode(10)。
+  const NL = String.fromCharCode(10);
+  const code = prog.ladder.map(l => {
+    if(!l.trim() || l.trim().startsWith(';')) return `<span class="cmt">${esc(l)}</span>`;
+    return esc(l);
+  }).join(NL);
+  document.getElementById('agCode').innerHTML = code;
+
+  // ---- 4. 机器人指令 + 语法校验 ----
+  const el4 = document.getElementById('agRobot2');
+  const rprog = prog.robot_program.map(x => `<div>· ${esc(x)}</div>`).join('')
+                || '<div style="color:#9ca3af">无</div>';
+  el4.className = 'ag-box ' + (s.valid ? 'ok' : 'bad');
+  el4.innerHTML = `<div style="margin-bottom:6px">${rprog}</div>`
+    + `<div style="border-top:1px dashed #e5e7eb;padding-top:6px">`
+    + `语法校验 <b>${(s.score * 100).toFixed(0)}%</b>`
+    + ` <span style="color:#6b7280">（${s.passed}/${s.total} 行 · ${s.plc_name}）</span>`
+    + `　生成耗时 <b>${r.cost_ms}ms</b>`
+    + ` <span style="color:#16a34a">${r.metric_ok ? '达标' : '超标'}</span>`
+    + `</div>`;
+}
+
+function esc(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function pollAgentParse(text){
+  if(agPollTimer) clearInterval(agPollTimer);
+  let n = 0;
+  agPollTimer = setInterval(async () => {
+    if(++n > 30){ clearInterval(agPollTimer); agPollTimer = null; return; }
+    try{
+      const d = await (await fetch(
+        '/api/agent/parse-result?q=' + encodeURIComponent(text))).json();
+      if(d.ready){
+        clearInterval(agPollTimer);
+        agPollTimer = null;
+        const r = d.result;
+        const el = document.getElementById('agParse');
+        let chips = '';
+        Object.keys(r.params).forEach(k => {
+          chips += `<span class="ag-chip">${k} = ${r.params[k]}</span>`;
+        });
+        el.className = 'ag-box ok';
+        el.innerHTML = `<b>${r.action_name}</b>`
+          + `　<span style="color:#6b7280">AI 语义理解（后台 `
+          + `${d.elapsed_ms}ms）· 置信度 ${r.confidence}</span>`
+          + `<div class="ag-params">${chips}</div>`;
+        loadAgStat();
+      }
+    }catch(e){ /* 轮询失败忽略 */ }
+  }, 500);
+}
+
+async function loadAgentCaps(){
+  try{
+    const d = await (await fetch('/api/agent/capabilities')).json();
+
+    // PLC 下拉
+    const sp = document.getElementById('agPlc');
+    sp.innerHTML = d.plc_models.map(m =>
+      `<option value="${m.key}">${m.name}（${m.instructions} 条指令）</option>`).join('');
+    // 机器人下拉
+    const sr = document.getElementById('agRobot');
+    sr.innerHTML = d.robot_models.map(m =>
+      `<option value="${m.key}">${m.name}（${m.axes} 轴 ${m.payload_kg}kg）</option>`).join('');
+
+    // 能力卡片
+    let html = '';
+    d.plc_models.forEach(m => {
+      html += `<div class="caps-card"><b>${m.name}</b><br>`
+            + `<span style="color:#6b7280">${m.maker} · ${m.instructions} 条指令</span></div>`;
+    });
+    d.robot_models.forEach(m => {
+      html += `<div class="caps-card"><b>${m.name}</b><br>`
+            + `<span style="color:#6b7280">${m.axes}轴 · 负载${m.payload_kg}kg<br>`
+            + `重复定位 ±${m.repeatability_mm}mm</span></div>`;
+    });
+    document.getElementById('agCaps').innerHTML = html;
+
+    // 工艺动作表
+    let acts = '';
+    d.actions.forEach(a => {
+      acts += `<div style="margin:6px 0"><b>${a.name}</b> `
+            + `<span style="color:#6b7280">${a.desc}</span><br>`;
+      a.params.forEach(p => {
+        acts += `<span style="color:#4338ca">${p.label}</span> `
+              + `<span style="color:#6b7280">${p.min}~${p.max}${p.unit}（默认 ${p.default}）</span>　`;
+      });
+      acts += `</div>`;
+    });
+    document.getElementById('agActions').innerHTML = acts;
+  }catch(e){ /* 加载失败不阻塞 */ }
+}
+
+async function loadAgStat(){
+  try{
+    const s = await (await fetch('/api/agent/stats')).json();
+    document.getElementById('agStat').innerHTML =
+      `已生成程序 <b>${s.generate_total}</b> 个　`
+      + `安全拦截 <b>${s.blocked_total}</b> 次　`
+      + `语法校验通过率 <b>${s.validate_pass_rate}%</b>`;
+  }catch(e){ /* 统计失败不阻塞 */ }
+}
+
 /* ================= 知识库问答 ================= */
 let aiPollTimer = null;   // AI 答案轮询定时器
 
@@ -1197,6 +1479,8 @@ loadAlarmHistory();
 loadStorageStats();
 loadKnowledge();
 loadKbStat();
+loadAgentCaps();
+loadAgStat();
 connectWS();
 refreshStatus();
 setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
