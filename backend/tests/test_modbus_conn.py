@@ -5,21 +5,29 @@ Modbus 连通性自测脚本
     功能码 3 (读) / 6 (写单) / 16 (写多) —— 可用
     功能码 1/5/15 (线圈) / 4 (输入寄存器) —— 返回 exception_code=1 非法功能码
 这是 Witte Software 演示版的功能限制，不是地址表问题。
-所以本自测全部用保持寄存器完成，映射关系见下表（与 AGENTS.md 地址表一一对应）：
 
-  保持寄存器 0x0000  material_arrived  -> HR0
-  保持寄存器 0x0001  robot_running     -> HR1
-  保持寄存器 0x0002  gripper_close     -> HR2
-  保持寄存器 0x0010  temp_1     REAL双寄存器  -> HR16~17
-  保持寄存器 0x0012  voltage_1  REAL双寄存器  -> HR18~19
-  保持寄存器 0x0014  current_1  REAL双寄存器  -> HR20~21
+【地址表从config.py 导入，不在本文件硬编码】
+本文件原先自己写了一套地址（temp=0x10、volt=0x12、curr=0x14），
+与 config.py 的（temp=0、volt=2、curr=4）不一致，导致测试把 220V
+写到 HR18 而项目读 HR2~3，电压显示 0V并触发紧急停机。
+现统一从 config 导入，保证地址永远一致。详见下方注释。
 
 运行方式：双击 D:\\ai-robot-competition\\test_modbus.bat
 """
 
+import os
 import sys
 import time
 import struct
+
+# 保证能import到项目根目录下的 backend 包。
+# 本脚本既可能被 `python backend/tests/test_modbus_conn.py` 直接运行，
+# 也可能被 test_modbus.bat 从项目根目录运行，两种情况下 sys.path 都不同，
+# 所以这里手动把项目根目录加进去。
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 # ============ 全项目唯一地址标准（与 AGENTS.md 一致）============
 HOST = "127.0.0.1"
@@ -29,29 +37,39 @@ SLAVE_ID = 1
 # REAL双寄存器字节序：'ABCD' 大端/ 'CDAB' 字交换。第 2 天实测确定。
 BYTE_ORDER = "ABCD"
 
-# 保持寄存器地址（十进制）
-ADDR_MATERIAL_ARRIVED = 0x0000
-ADDR_ROBOT_RUNNING = 0x0001
-ADDR_GRIPPER_CLOSE = 0x0002
-ADDR_TEMP = 0x0010      # 占 2 个寄存器
-ADDR_VOLTAGE = 0x0012  # 占 2 个寄存器
-ADDR_CURRENT = 0x0014  # 占 2 个寄存器
+# ============ 关键：地址一律从 config 导入，禁止在本文件硬编码 ============
+# 【踩过的坑】本文件原先自己写了一套地址（temp=0x10、volt=0x12、curr=0x14），
+# 而 config.py 里是 temp=0、volt=2、curr=4。两者不一致导致：
+#   本测试把 220V 写到 HR18，项目读 HR2~3 拿到的是 0
+#   → 电压显示 0V → 触发紧急级报警自动停机。
+# 项目原则是「全项目地址表只在 config.py 定义一处」，测试脚本也不例外。
+# 现在直接导入，保证永远一致。
+from backend.app.device import config as _cfg
+from backend.app.device.codec import encode_real as _encode_real_cfg
+
+ADDR_MATERIAL_ARRIVED = _cfg.ADDR_MATERIAL_ARRIVED
+ADDR_ROBOT_RUNNING = _cfg.ADDR_ROBOT_RUNNING
+ADDR_GRIPPER_CLOSE = _cfg.ADDR_GRIPPER_CLOSE
+ADDR_TEMP = _cfg.ADDR_TEMP          # 占 2 个寄存器
+ADDR_VOLTAGE = _cfg.ADDR_VOLTAGE    # 占 2 个寄存器
+ADDR_CURRENT = _cfg.ADDR_CURRENT    # 占 2 个寄存器
+HOST = _cfg.HOST
+BYTE_ORDER = _cfg.BYTE_ORDER
+# 导入成功即证明地址表一致，无需再断言
 
 
 def encode_real(value, order=BYTE_ORDER):
     """
     把一个 Python 浮点数编码成 2 个 Modbus 保持寄存器（IEEE754 单精度）。
 
+    直接复用 device/codec.py 的实现，避免两处代码算出不同结果。
+
     参数：
       value : 要写入的浮点数，例如 25.5
       order : 'ABCD' = 大端（高字在前）；'CDAB' = 字交换（低字在前）
     返回  ：[寄存器1, 寄存器2] 两个 16 位整数
     """
-    raw = struct.pack(">f", float(value))       # 4 字节大端
-    hi, lo = struct.unpack(">HH", raw)          # 拆成高字、低字
-    if order == "CDAB":
-        return [lo, hi]                         # 字交换
-    return [hi, lo]                             # ABCD
+    return _encode_real_cfg(value, order)
 
 
 def decode_real(words, order=BYTE_ORDER):
