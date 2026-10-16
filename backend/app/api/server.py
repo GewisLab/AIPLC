@@ -130,8 +130,8 @@ async def status():
 class AgentRunRequest(BaseModel):
     """智能体运行请求体。"""
     text: str                    # 中文工艺需求
-    plc: str = "mitsubishi_fx5u" # 目标 PLC 型号
-    robot: str = "aubo_i5"       # 目标机器人型号
+    plc: str = "siemens_s7_1200" # 目标 PLC 型号
+    robot: str = "abb_irb120"     # 目标机器人型号
     use_llm: Any = "auto"        # auto=关键词立即返回+AI后台增强 / true=同步等AI / false=纯关键词
 
 

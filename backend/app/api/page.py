@@ -360,8 +360,9 @@ PAGE_HTML = """<!DOCTYPE html>
       <button class="btn" onclick="runAgent()">生成程序</button>
     </div>
     <div class="sim-grid">
-      <button class="sim-btn" onclick="quick('帮我把工件抓起来，速度150，夹持力45牛')">取件</button>
-      <button class="sim-btn" onclick="quick('给工件涂胶，胶量0.8毫升，速度200')">涂胶</button>
+      <button class="sim-btn" onclick="quick('帮我把工件抓起来，速度150，夹持力45牛')">物料搬运</button>
+      <button class="sim-btn" onclick="quick('更换到3号工具，速度60')">机械手更换</button>
+      <button class="sim-btn" onclick="quick('给工件涂胶，胶量0.8毫升，半径50，圆形轨迹')">圆弧涂胶</button>
       <button class="sim-btn" onclick="quick('给工件点焊，电流120安，时间0.5秒')">焊接</button>
       <button class="sim-btn" onclick="quick('移动到x300 y100 z50')">移动</button>
       <button class="sim-btn danger" onclick="quick('把速度调到 9999 抓取工件')">越界演示</button>

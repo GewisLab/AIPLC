@@ -42,14 +42,25 @@ print("工业控制 AI 智能体测试（模块1 阶段一）")
 print("=" * 64)
 
 # ---------- 指标 1：支持 PLC 型号 ≥1 款 ----------
-check("指标1 支持 PLC 型号 ≥1 款",
-      len(PLC_DIALECTS) >= 1, f"实装 {len(PLC_DIALECTS)} 款："
+check("指标1 支持 PLC 型号 ≥1 款（官方要求3 款）",
+      len(PLC_DIALECTS) >= 3, f"实装 {len(PLC_DIALECTS)} 款："
       + "、".join(v["name"] for v in PLC_DIALECTS.values()))
 
+# 官方点名的 PLC 型号必须都在
+OFFICIAL_PLC = ["西门子", "三菱", "汇川"]
+for kw in OFFICIAL_PLC:
+    hit = any(kw in v["name"] for v in PLC_DIALECTS.values())
+    check(f"  含官方列举的 {kw}系列", hit)
+
 # ---------- 指标 2：支持机器人型号 ≥1 款 ----------
-check("指标2 支持机器人型号 ≥1 款",
-      len(ROBOT_MODELS) >= 1, f"实装 {len(ROBOT_MODELS)} 款："
+check("指标2 支持机器人型号 ≥1 款（官方要求4 款）",
+      len(ROBOT_MODELS) >= 4, f"实装 {len(ROBOT_MODELS)} 款："
       + "、".join(v["name"] for v in ROBOT_MODELS.values()))
+
+# 官方点名的四家机器人必须都在
+for kw in ["ABB", "库卡", "发那科", "埃夫特"]:
+    hit = any(kw in v["name"] for v in ROBOT_MODELS.values())
+    check(f"  含官方列举的 {kw}", hit)
 
 # ---------- 多PLC 语法确实不同（不是同一份换名字）----------
 mits = LadderGenerator.generate("pick", {}, plc="mitsubishi_fx5u")["ladder"]
