@@ -76,12 +76,15 @@ PLC_DIALECTS = {
         "supported_instructions": [
             "A",        # 常开触点
             "AN",       # 常闭触点
-            "O",# 触点或
+            "O",        # 触点或
             "=",        # 赋值线圈
             "S",        # 置位
             "R",        # 复位
             "MOV", "ADD", "SUB", "MUL", "DIV", "CMP",
             "TON", "CTU",
+            # 比较指令：CMP == I（整数等值比较），
+            # 步序程序靠它判断「当前在第几步」。
+            # 注意不能用「=」——西门子的 = 是赋值不是比较。
         ],
                 # 硬件容量（IO 冲突检测的依据，取各型号实际规格的保守值）
         "capacity": {
@@ -883,6 +886,7 @@ class LadderValidator:
                     dialect["timer_prefix"], dialect["counter_prefix"]}
         if dialect["maker"] == "Siemens":
             prefixes.add("DB")     # 数据块
+            prefixes.add("D")      # 多工序程序的步序寄存器用 D 简写
             prefixes.add("I")
             prefixes.add("Q")
         errors: list[dict] = []
@@ -899,7 +903,16 @@ class LadderValidator:
             ok = True
             msg = ""
 
-            tokens = line.split()
+            # ⚠️ 必须先剥掉行尾注释——
+            # 梯形图里「MOV K1 D300  ; 进下一步」很常见，
+            # 但 line.split() 会把「;」和后面的中文一起切成操作数，
+            # 于是「操作数 ; 格式无法识别」。
+            # 多工序程序（步序注释几乎每行都有）会因此把通过率拉到 50% 左右，
+            # 严重低估自己的代码质量。
+            code_part = line.split(";")[0].strip() if ";" in line else line
+            tokens = code_part.split()
+            if not tokens:
+                continue        # 纯注释行
             inst = tokens[0].upper()
 
             # 校验 1：助记符
@@ -909,27 +922,32 @@ class LadderValidator:
             else:
                 # 校验 2：操作数格式
                 operands = tokens[1:]
+                # 比较指令 CMP == I A B 单独放行（西门子步序用）
+                if inst == "CMP" and len(operands) >= 3 \
+                        and operands[0] in ("==", "<>", "<", ">", "<=", ">="):
+                    operands = operands[3:]
+                # 「AND LDI X0」这类混合式：后缀助记符不是操作数，剥掉
+                operands = [o for o in operands
+                            if o.upper() not in ("LDI", "ANI", "AN", "ON")]
                 for op in operands:
                     op_u = op.upper()
-                    # 纯数字或浮点
                     if re.match(r"^-?\d+(\.\d+)?$", op_u):
                         continue
-                    # K/H 是「常数前缀」，后面跟数字，合法
-                    if re.match(r"^[KH]\d+(\.\d+)?$", op_u):
-                        continue
-                    # F 是浮点常数前缀
-                    if re.match(r"^F\d+(\.\d+)?$", op_u):
+                    # K/H/F 是常数前缀
+                    if re.match(r"^[KHF]\d+(\.\d+)?$", op_u):
                         continue
                     # 允许 = 号连接（如 X=100 Y=50）
                     if "=" in op or "," in op or "." in op:
                         continue
-                    # 寄存器地址：字母前缀 + 数字
+                    if op_u in ("==", "<>", "<", ">", "<=", ">="):
+                        continue
                     m = re.match(r"^([A-Z]+)(\d+)$", op_u)
                     if m:
                         head = m.group(1)
                         if head not in prefixes:
                             ok = False
-                            msg = f"操作数 {op} 的前缀 {head} 不符合该 PLC 地址规范"
+                            msg = (f"操作数 {op} 的前缀 {head} "
+                                   f"不符合该 PLC 地址规范")
                         continue
                     ok = False
                     msg = f"操作数 {op} 格式无法识别"

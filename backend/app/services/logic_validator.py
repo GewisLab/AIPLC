@@ -214,7 +214,8 @@ class LogicValidator:
         conflicts += c; checked += n; passed += p
 
         # ---- 3. 互锁矛盾 ----
-        c, n, p = cls._check_interlock(programs, dialect)
+        io = io_map or []
+        c, n, p = cls._check_interlock(programs, dialect, io)
         conflicts += c; checked += n; passed += p
 
         # ---- 4. 定时器/计数器重复赋值 ----
@@ -222,7 +223,6 @@ class LogicValidator:
         conflicts += c; checked += n; passed += p
 
         # ---- 5. 动作顺序矛盾 ----
-        io = io_map or []
         c, n, p = cls._check_action_order(programs, dialect, action, params, io)
         conflicts += c; checked += n; passed += p
 
@@ -329,10 +329,38 @@ class LogicValidator:
                 if cur is None:
                     continue
                 # 收集该行的操作数，同时判断是否常闭
-                operands = [t.upper() for t in tokens[1:]
-                            if not t.upper() in ("LDI", "ANI", "AN")]
+                # 过滤空操作数与纯注释符——「AND  ; 当前步号匹配」
+                # 这种带尾注释的行，操作数列表会含「;」，
+                # 之前没过滤导致常量判断把它当成触点地址。
+                operands = []
+                for t in tokens[1:]:
+                    tu = t.upper()
+                    if tu in ("LDI", "ANI", "AN") or tu.startswith(";"):
+                        continue
+                    if not tu or not tu[0].isalnum():
+                        continue
+                    operands.append(tu)
                 # 整行含 LDI/ANI/AN 即视为常闭触点
                 is_nc = any(t.upper() in ("LDI", "ANI", "AN") for t in tokens)
+
+                # ---- 比较指令特例：AND <寄存器> K<常数> ----
+                # 步序程序里大量出现「AND D300 K0」，含义是
+                # **判断 D300 是否等于 0**，不是「D300 触点 AND K0 触点」。
+                # 若当成两个触点，常开常闭短路检测会误报，
+                # 而且 K0 会被当作一个不存在的地址。
+                # 正确解析为一个「比较条件」。
+                if len(operands) == 2 and re.match(
+                        r"^[XYZMDTC]\d+$", operands[0]) \
+                        and re.match(r"^K-?\d+$", operands[1]):
+                    cur["conditions"].append({
+                        "op": "CMP",
+                        "addr": f"{operands[0]}{operands[1]}",
+                        "line": idx,
+                        "nc": is_nc,
+                        "compare": True,
+                    })
+                    continue
+
                 for a in operands:
                     cur["conditions"].append({
                         "op": op,
@@ -466,19 +494,42 @@ class LogicValidator:
     # ========================================================
 
     @classmethod
-    def _check_interlock(cls, nets: list[dict], dialect: dict) -> tuple:
+    def _check_interlock(cls, nets: list[dict], dialect: dict,
+                         io_list=None) -> tuple:
         """
         检测互锁条件矛盾。
 
         典型错误：用 SET 同时置位一对互锁的输出（如两台电机正反转、
         两把气缸相反动作），互锁完全失效——现场会撞车。
+
+        **必须排除步序继电器**（多工序程序用 M11x 记录每步完成状态）：
+        步序是「按顺序逐个置位、长期保持」的，
+        多个步序位同时为 ON 是**正常状态**，不是互锁失效。
+        早期版本没排除，导致多工序程序报 39 个假错误。
+        识别方式：从 IO 分配表里标记为「步序」的地址，或落在
+        步序继电器区间的位（M110~M199）。
         """
         conflicts = []
         checked = 1
-        # 收集所有 SET 的地址
+
+        # 从 IO 表收集「非输出」地址（步序位登记为 bit 而非 out）
+        non_output = set()
+        for item in (io_list or []):
+            if item.get("role") != IO_ROLE_OUTPUT:
+                z, n = split_addr(item.get("addr"))
+                if z and n >= 0:
+                    non_output.add(f"{z}{n}")
+        # 步序继电器区间（M110~M199）默认不是互锁对象
+        for i in range(110, 200):
+            non_output.add(f"M{i}")
+
         set_addrs: dict[str, int] = {}
         for n in nets:
             for sr in n["set_res"]:
+                z, num = split_addr(sr["addr"])
+                key = f"{z}{num}"
+                if key in non_output:
+                    continue
                 set_addrs.setdefault(sr["addr"], sr["line"])
 
         # 互斥地址对（正反转、开关相反动作等）

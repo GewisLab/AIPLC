@@ -483,6 +483,47 @@ def _io_templates() -> dict:
     return out
 
 
+class SequenceRequest(BaseModel):
+    """多工序序列生成请求体。"""
+    template: Optional[str] = None      # 预置模板名
+    actions: Optional[list[str]] = None  # 自定义动作列表
+    plc: str = "siemens_s7_1200"
+    robot: str = "abb_irb120"
+    step_timeout_s: int = 30# 每步超时秒数
+
+
+@app.get("/api/agent/sequence/templates", summary="多工序模板列表")
+async def sequence_templates():
+    """
+    列出所有预置工艺流程模板。
+
+    官方模块1：真实产线的工序是**交替执行**的，
+    单工序程序串不起来，必须靠步序状态机连接。
+    """
+    from backend.app.services.sequence_generator import describe_templates
+    return describe_templates()
+
+
+@app.post("/api/agent/sequence", summary="生成多工序程序")
+async def agent_sequence(req: SequenceRequest):
+    """
+    生成多工序序列程序（含步序状态机、超时保护、互锁）。
+
+    官方模块1 阶段二。生成内容：
+    - 步序寄存器驱动的状态转移逻辑
+    - 步序继电器（上位机可读当前进度）
+    - 每步独立的超时定时器
+    - IO 端口映射表（现场照此接线）
+    - 状态转移表
+    并做「语法 + 逻辑/IO 冲突 + 序列专项」三重校验。
+    """
+    from backend.app.services.sequence_generator import generate_sequence
+    return generate_sequence(
+        template=req.template, actions=req.actions,
+        plc=req.plc, robot=req.robot,
+        step_timeout_s=req.step_timeout_s)
+
+
 @app.get("/api/agent/conflict-rules", summary="冲突检测规则清单")
 async def agent_conflict_rules():
     """
