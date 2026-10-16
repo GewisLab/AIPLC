@@ -156,6 +156,11 @@ CASES = [
     ("沿着边涂胶", "glue"),
     ("给这个点焊一下", "weld"),
     ("移动到 300 100 50", "move"),
+    # 回归用例：move 的同义词曾含单字「到」，
+    # 导致「更换到3号工具」被误判成 move（Step22 修）
+    ("更换到3号工具", "tool_change"),
+    ("换刀到2号工具", "tool_change"),
+    ("机械手更换，速度80", "tool_change"),
 ]
 hit = 0
 misses = []
@@ -177,6 +182,22 @@ p = agent._parse_with_keywords("速度 150 夹持力 45 抓取工件")
 check("数字参数抽取正确",
       p["params"].get("speed") == 150 and p["params"].get("grip_f") == 45,
       str(p["params"]))
+
+# ---------- 回归：轨迹类型中文转枚举（Step22 修）----------
+p = agent._parse_with_keywords("沿圆形轨迹涂胶，胶量0.8，半径50")
+check("「圆形」正确转为 shape=circle",
+      p["action"] == "glue" and p["params"].get("shape") == "circle",
+      str(p["params"]))
+p = agent._parse_with_keywords("直线涂胶，胶量0.5")
+check("「直线」正确转为 shape=line",
+      p["params"].get("shape") == "line", str(p["params"]))
+# 圆弧应生成各家圆弧指令
+for rb, kw in [("abb_irb120", "Circle"), ("kuka_kr_agilus", "CIRC"),
+               ("efort_estar", "MOVC")]:
+    prog = LadderGenerator.generate("glue", {"shape": "circle", "radius": 50},
+                                    robot=rb)
+    hit = any(kw in l for l in prog["robot_program"])
+    check(f"  {rb} 圆弧生成 {kw}", hit)
 
 # ---------- 异常输入不崩 ----------
 try:
