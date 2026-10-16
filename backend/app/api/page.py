@@ -278,6 +278,58 @@ PAGE_HTML = """<!DOCTYPE html>
   .dev-msg.bad{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
   @media(max-width:640px){.dev-grid{grid-template-columns:1fr}}
 
+  /* 三层校验与冲突展示 */
+  .ag-layer{
+    display:flex;align-items:center;gap:8px;
+    padding:6px 9px;border-radius:6px;margin-bottom:5px;
+    background:#f3f4f6;border-left:3px solid #9ca3af;
+  }
+  .ag-layer.pass{background:#ecfdf5;border-left-color:#16a34a}
+  .ag-layer.fail{background:#fef2f2;border-left-color:#dc2626}
+  .ag-layer.warn{background:#fffbeb;border-left-color:#f59e0b}
+  .ag-layer-name{font-size:12px;font-weight:600;flex-shrink:0}
+  .ag-layer-desc{
+    font-size:11px;color:var(--muted);flex:1;min-width:0;
+    overflow-wrap:anywhere;
+  }
+  .ag-layer-mark{font-size:12px;font-weight:700;flex-shrink:0}
+  .ag-layer.pass .ag-layer-mark{color:#16a34a}
+  .ag-layer.fail .ag-layer-mark{color:#dc2626}
+  .ag-layer.warn .ag-layer-mark{color:#d97706}
+  .ag-deploy{
+    margin-top:8px;padding:8px 10px;border-radius:7px;
+    font-size:12px;font-weight:600;text-align:center;
+  }
+  .ag-deploy.ok{background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
+  .ag-deploy.bad{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+  .ag-cf{
+    border:1px solid #fecaca;border-radius:6px;
+    padding:8px 10px;margin-bottom:6px;background:#fef7f7;
+  }
+  .ag-cf.warn{background:#fffbeb;border-color:#fde68a}
+  .ag-cf-head{
+    display:flex;align-items:center;gap:6px;
+    font-size:12px;font-weight:700;margin-bottom:3px;
+  }
+  .ag-cf-tag{
+    font-size:10px;padding:1px 6px;border-radius:8px;
+    background:#fee2e2;color:#991b1b;
+  }
+  .ag-cf.warn .ag-cf-tag{background:#fef3c7;color:#92400e}
+  .ag-cf-msg{font-size:11px;color:#374151;line-height:1.5;overflow-wrap:anywhere}
+  .ag-cf-fix{
+    font-size:11px;color:#6b7280;margin-top:3px;
+    padding-left:11px;border-left:2px solid #e5e7eb;
+  }
+  .ag-io-tb{width:100%;border-collapse:collapse;font-size:11px}
+  .ag-io-tb th,.ag-io-tb td{
+    padding:3px 6px;border-bottom:1px solid #f0f0f0;text-align:left;
+  }
+  .ag-io-tb th{color:var(--muted);font-weight:600}
+  .ag-io-tb td:first-child{
+    font-family:ui-monospace,monospace;font-weight:600;color:#2563eb;
+  }
+
   /* 知识问答区 */
   .ask-box{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
   .ask-input{
@@ -501,8 +553,21 @@ PAGE_HTML = """<!DOCTYPE html>
       <div class="code-box" id="agCode">待生成</div>
     </div>
     <div class="ag-stage">
-      <div class="ag-stage-title"><span class="ag-num">4</span>机器人指令 + 语法校验</div>
+      <div class="ag-stage-title"><span class="ag-num">4</span>机器人指令</div>
       <div class="ag-box" id="agRobot2">待生成</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">5</span>三层校验</div>
+      <div class="ag-box" id="agLayers">待校验</div>
+      <div id="agConflicts"></div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title">
+        <span class="ag-num">6</span>IO 端口映射表
+        <span style="font-weight:400;font-size:11px;color:var(--muted)">
+          现场照此接线</span>
+      </div>
+      <div class="ag-box" id="agIoMap">待生成</div>
     </div>
   </div>
 
@@ -1223,18 +1288,99 @@ function renderAgent(r){
   }).join(NL);
   document.getElementById('agCode').innerHTML = code;
 
-  // ---- 4. 机器人指令 + 语法校验 ----
+  // ---- 4. 机器人指令 ----
   const el4 = document.getElementById('agRobot2');
   const rprog = prog.robot_program.map(x => `<div>· ${esc(x)}</div>`).join('')
                 || '<div style="color:#9ca3af">无</div>';
-  el4.className = 'ag-box ' + (s.valid ? 'ok' : 'bad');
-  el4.innerHTML = `<div style="margin-bottom:6px">${rprog}</div>`
-    + `<div style="border-top:1px dashed #e5e7eb;padding-top:6px">`
-    + `语法校验 <b>${(s.score * 100).toFixed(0)}%</b>`
-    + ` <span style="color:#6b7280">（${s.passed}/${s.total} 行 · ${s.plc_name}）</span>`
-    + `　生成耗时 <b>${r.cost_ms}ms</b>`
-    + ` <span style="color:#16a34a">${r.metric_ok ? '达标' : '超标'}</span>`
-    + `</div>`;
+  el4.className = 'ag-box';
+  el4.innerHTML = rprog;
+
+  // ---- 5. 三层校验 ----
+  renderLayers(r);
+
+  // ---- 6. IO 端口映射表 ----
+  renderIoMap(r);
+}
+
+// 三层校验渲染：安全 → 语法 → 逻辑与 IO 冲突
+function renderLayers(r) {
+  const L = r.layers || {};
+  const el = document.getElementById('agLayers');
+  const cf = document.getElementById('agConflicts');
+  if (!el || !L.syntax) return;
+
+  const rows = [];
+  // 安全校验
+  const sv = L.safety.valid;
+  rows.push('<div class="ag-layer ' + (sv ? 'pass' : 'fail') + '">'
+    + '<span class="ag-layer-name">安全校验</span>'
+    + '<span class="ag-layer-desc">' + esc(L.safety.desc) + '</span>'
+    + '<span class="ag-layer-mark">' + (sv ? '通过' : '越界') + '</span></div>');
+
+  // 语法校验
+  const yv = L.syntax.valid;
+  rows.push('<div class="ag-layer ' + (yv ? 'pass' : 'fail') + '">'
+    + '<span class="ag-layer-name">语法校验</span>'
+    + '<span class="ag-layer-desc">' + esc(L.syntax.desc) + '</span>'
+    + '<span class="ag-layer-mark">' + (yv ? '通过' : '有错') + '</span></div>');
+
+  // 逻辑与 IO 冲突
+  const lc = L.logic;
+  const cls = lc.valid ? 'pass' : 'fail';
+  rows.push('<div class="ag-layer ' + cls + '">'
+    + '<span class="ag-layer-name">逻辑与 IO 冲突</span>'
+    + '<span class="ag-layer-desc">' + esc(lc.desc) + '</span>'
+    + '<span class="ag-layer-mark">'
+    + (lc.error_count ? lc.error_count + ' 错误' : '通过')
+    + (lc.warning_count ? ' / ' + lc.warning_count + ' 警告' : '')
+    + '</span></div>');
+
+  // 可否下发现场
+  rows.push('<div class="ag-deploy ' + (r.deployable ? 'ok' : 'bad') + '">'
+    + (r.deployable ? '✓ 三层校验全过，可直接下发现场设备'
+                    : '✗ 存在未通过项，修正后再下发')
+    + '</div>');
+
+  el.className = 'ag-box';
+  el.innerHTML = rows.join('');
+
+  // 冲突明细
+  const issues = (lc.issues || []).concat(
+    (L.syntax.issues || []).slice(0, 3)).concat(
+    (L.safety.issues || []).slice(0, 3));
+  if (!issues.length) { cf.innerHTML = ''; return; }
+
+  cf.innerHTML = issues.map(c => {
+    const isWarn = c.level === 'WARNING';
+    const cat = c.category || (c.level === 'ERROR' ? '逻辑冲突' : '语法错误');
+    return '<div class="ag-cf' + (isWarn ? ' warn' : '') + '">'
+      + '<div class="ag-cf-head"><span class="ag-cf-tag">'
+      + (isWarn ? '警告' : '错误') + '</span>' + esc(cat)
+      + (c.line ? ' · 第 ' + c.line + ' 行' : '') + '</div>'
+      + '<div class="ag-cf-msg">' + esc(c.message) + '</div>'
+      + (c.suggestion ? '<div class="ag-cf-fix">建议：'
+         + esc(c.suggestion) + '</div>' : '')
+      + '</div>';
+  }).join('');
+}
+
+// IO 端口映射表渲染：现场照此接线
+function renderIoMap(r) {
+  const el = document.getElementById('agIoMap');
+  const m = r.io_map;
+  if (!el || !m || !m.items) return;
+  const roleName = { in: '输入', out: '输出', bit: '中间位',
+                     word: '数据字', timer: '定时器', counter: '计数器' };
+  el.className = 'ag-box';
+  el.innerHTML = '<table class="ag-io-tb">'
+    + '<tr><th>地址</th><th>区</th><th>用途</th><th>说明</th></tr>'
+    + m.items.map(it => '<tr>'
+      + '<td>' + esc(it.key) + '</td>'
+      + '<td>' + esc(roleName[it.role] || it.role) + '</td>'
+      + '<td>' + esc(it.label) + '</td>'
+      + '<td>' + (it.size > 1 ? '占 ' + it.size + ' 字' : '—') + '</td>'
+      + '</tr>').join('')
+    + '</table>';
 }
 
 function esc(s){

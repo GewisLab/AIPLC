@@ -83,7 +83,18 @@ PLC_DIALECTS = {
             "MOV", "ADD", "SUB", "MUL", "DIV", "CMP",
             "TON", "CTU",
         ],
-        "notes": "西门子 S7-1200，TIA Portal 编程，A/= 语法，数据块 DB",
+                # 硬件容量（IO 冲突检测的依据，取各型号实际规格的保守值）
+        "capacity": {
+            "input_points": 256,    # 本机数字量输入点
+            "output_points": 256,# 本机数字量输出点
+            "bit_memory": 1024,     # M 位存储区
+            "words": 2048,          # 数据块字数
+            "timers": 256,
+            "counters": 256,
+            "power": "8.7kW",
+            "io_modules_max": 8,
+        },
+"notes": "西门子 S7-1200，TIA Portal 编程，A/= 语法，数据块 DB",
     },
     "siemens_s7_1500": {
         "name": "西门子 S7-1500",
@@ -101,7 +112,18 @@ PLC_DIALECTS = {
             "MOV", "ADD", "SUB", "MUL", "DIV", "CMP",
             "TON", "CTU",
         ],
-        "notes": "西门子 S7-1500，指令集与 1200 基本一致，运算更丰富",
+                # 硬件容量（取CP CPU 的保守值）
+        "capacity": {
+            "input_points": 512,
+            "output_points": 512,
+            "bit_memory": 4096,
+            "words": 8192,
+            "timers": 512,
+            "counters": 512,
+            "power": "14.5kW",
+            "io_modules_max": 16,
+        },
+"notes": "西门子 S7-1500，指令集与 1200 基本一致，运算更丰富",
     },
     "mitsubishi_fx5u": {
         "name": "三菱 FX5U",
@@ -119,7 +141,18 @@ PLC_DIALECTS = {
             "MOV", "ADD", "SUB", "MUL", "DIV", "CMP",
             "TMR", "CNT", "END",
         ],
-        "notes": "三菱 FX5U，GX Works3 编程，LD/OUT 语法，D 寄存器",
+                # 硬件容量（FX5U 基本规格）
+        "capacity": {
+            "input_points": 256,
+            "output_points": 256,
+            "bit_memory": 2048,
+            "words": 8000,
+            "timers": 512,
+            "counters": 512,
+            "power": "无（FX5U 为小型PLC，需配模块）",
+            "io_modules_max": 16,
+        },
+"notes": "三菱 FX5U，GX Works3 编程，LD/OUT 语法，D 寄存器",
     },
     "inovance_h3u": {
         "name": "汇川 H3U",
@@ -137,7 +170,18 @@ PLC_DIALECTS = {
             "MOV", "ADD", "SUB", "MUL", "DIV", "CMP",
             "TMR", "CNT", "END",
         ],
-        "notes": "汇川 H3U，AutoShop 编程，语法兼容三菱但部分指令为 H3U 扩展",
+                # 硬件容量（H3U 基本规格）
+        "capacity": {
+            "input_points": 256,
+            "output_points": 256,
+            "bit_memory": 2048,
+            "words": 8000,
+            "timers": 512,
+            "counters": 512,
+            "power": "无（H3U 为小型PLC，需配模块）",
+            "io_modules_max": 16,
+        },
+"notes": "汇川 H3U，AutoShop 编程，语法兼容三菱但部分指令为 H3U 扩展",
     },
 }
 
@@ -1301,8 +1345,20 @@ class IndustrialAgent:
             action=parsed["action"], params=checked["params"],
             plc=plc, robot=robot)
 
-        # 4. 语法校验
+        # 4. 语法校验（助记符/操作数格式）
         vresult = LadderValidator.validate(prog["ladder"], plc=plc)
+
+        # 4b. 逻辑冲突 + IO 端口冲突校验（官方 2.2.1 明文要求）
+        # 语法正确 ≠ 程序能跑，工业现场的事故多是这两类。
+        # 延迟导入避免循环依赖：logic_validator 依赖本文件的 PLC_DIALECTS。
+        from backend.app.services.logic_validator import (
+            LogicValidator,
+            standard_io_map,
+        )
+        io_alloc = standard_io_map(plc=plc, action=parsed["action"])
+        lresult = LogicValidator.validate(
+            prog["ladder"], io_alloc.items, plc=plc,
+            action=parsed["action"], params=checked["params"])
 
         # 5. 耗时只统计到「程序可用」为止，这才是官方指标的含义
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -1311,6 +1367,38 @@ class IndustrialAgent:
             self._stats["blocked_total"] += 1
         if vresult["valid"]:
             self._stats["validate_pass"] += 1
+        # 三层校验全过才算「程序可上设备」
+        if vresult["valid"] and lresult["valid"]:
+            self._stats["conflict_free"] = (
+                self._stats.get("conflict_free", 0) + 1)
+
+        # 三层校验汇总：官方 2.2.1 要求的三类检测
+        layers = {
+            "safety": {
+                "name": "安全校验",
+                "valid": checked["level"] in ("OK", "INFO"),
+                "level": checked["level"],
+                "issues": checked["violations"],
+                "desc": "参数是否越界（AI 输出的第一道关）",
+            },
+            "syntax": {
+                "name": "语法校验",
+                "valid": vresult["valid"],
+                "score": vresult["score"],
+                "issues": vresult["errors"],
+                "desc": "助记符与操作数格式是否符合该PLC 指令集",
+            },
+            "logic": {
+                "name": "逻辑与 IO 冲突校验",
+                "valid": lresult["valid"],
+                "error_count": lresult["error_count"],
+                "warning_count": lresult["warning_count"],
+                "issues": lresult["conflicts"],
+                "desc": "官方 2.2.1 明文要求：逻辑冲突 + IO 端口冲突",
+            },
+        }
+        # 全部通过才算可上设备
+        all_pass = all(x["valid"] for x in layers.values())
 
         return {
             "ok": True,
@@ -1319,6 +1407,13 @@ class IndustrialAgent:
             "validation": checked,
             "program": prog,
             "syntax": vresult,
+            "logic": lresult,
+            "io_map": io_alloc.to_dict(),
+            "layers": layers,
+            "deployable": all_pass,
+            "deploy_note": ("三层校验全过，可直接下发现场设备"
+                            if all_pass else
+                            "存在未通过项，需修正后再下发"),
             "cost_ms": round(elapsed_ms, 2),
             "metric_ok": elapsed_ms <= 5000,   # 官方要求 ≤5 秒
             "metric_limit_ms": 5000,
