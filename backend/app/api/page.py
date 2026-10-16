@@ -219,7 +219,7 @@ PAGE_HTML = """<!DOCTYPE html>
       物料信号 material_arrived：<b id="mat">--</b>
     </div>
 
-    <h2 style="margin-top:16px">中文口令（AI 大模型）</h2>
+    <h2 style="margin-top:16px">中文口令</h2>
     <div class="metric" style="margin-bottom:8px" id="aiBadge">AI 状态加载中…</div>
     <input id="speech" class="speech" placeholder="试试说：那台机器赶紧停下来吧"
            onkeydown="if(event.key==='Enter') speak()">
@@ -230,10 +230,10 @@ PAGE_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h2>报警面板（三级分级报警）</h2>
+    <h2>报警面板</h2>
     <div id="alarmList"><div class="empty-ok">✅ 暂无活动报警</div></div>
 
-    <h2 style="margin-top:14px">故障演示（答辩用·不触碰硬件）</h2>
+    <h2 style="margin-top:14px">故障演示</h2>
     <div class="metric" style="margin-bottom:6px">
       一键注入模拟故障，验证诊断与报警链路
     </div>
@@ -253,12 +253,12 @@ PAGE_HTML = """<!DOCTYPE html>
       <button class="sim-btn" onclick="resetAlarms()">清空历史</button>
     </div>
 
-    <h2 style="margin-top:14px">诊断算法（4 类）</h2>
+    <h2 style="margin-top:14px">诊断算法</h2>
     <div id="ruleList" class="metric">加载中…</div>
   </div>
 
   <div class="card">
-    <h2>地址表（全项目唯一标准）</h2>
+    <h2>地址表</h2>
     <table>
       <thead><tr><th>变量名</th><th>类型</th><th>地址</th><th>方向</th><th>含义</th></tr></thead>
       <tbody id="addrBody"></tbody>
@@ -468,7 +468,7 @@ async function speak(){
     // 显示识别来源与置信度，让评委看到 AI 确实在工作
     const src = d.source === 'llm'
       ? `<span class="ok">AI 识别</span> 置信度 ${d.confidence} · 解析 ${d.parse_ms}ms`
-      : `<span class="bad">关键词兜底</span>（大模型未响应）`;
+      : `<span class="bad">关键词兜底</span>，大模型未响应`;
     el.innerHTML = d.reply + '<br>' + src;
     el.className = 'metric ' + (d.ok ? 'ok' : 'bad');
 
@@ -567,11 +567,11 @@ async function loadRules(){
   try{
     const r = await (await fetch('/api/diagnostics/rules')).json();
     const box = document.getElementById('ruleList');
-    let html = `<b>已实装 ${r.count} 类诊断算法</b>（官方要求 ≥2 类）<br>`;
+    let html = `<b>已实装 ${r.count} 类诊断算法</b>，官方要求 ≥2 类<br>`;
     r.algorithms.forEach((a,i) => {
       html += `<div style="margin:5px 0">`
         + `<span style="color:#2563eb;font-weight:600">${i+1}. ${a.name}</span>`
-        + ` <span style="color:#6b7280">（${a.category}）</span></div>`;
+        + ` <span style="color:#6b7280">${a.category}</span></div>`;
     });
     html += `<div style="margin-top:8px;padding-top:6px;border-top:1px dashed #e5e7eb;color:#6b7280">`
       + `抗误报机制：${r.design.debounce}；${r.design.hysteresis}</div>`;
