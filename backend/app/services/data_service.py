@@ -28,6 +28,11 @@ from backend.app.services.storage import storage
 
 logger = logging.getLogger(__name__)
 
+# 关节角采集频率（Hz）。
+# 官方要求「数据采集频率 >=10Hz」是硬指标，关节角读取会多发一次 FC03，
+# 所以必须限频。机械臂人工拖动也就每秒几次，2Hz 完全够用。
+JOINT_SAMPLE_INTERVAL = 0.5
+
 
 class DataService:
     """
@@ -67,6 +72,10 @@ class DataService:
         self._stop_flag = threading.Event()
         self._lock = threading.Lock()
         self._thread_alive = False    # 采集线程是否在运行
+
+        # 关节角采集状态（限频读取，见 _collect_loop 里的说明）
+        self._last_joint_ts = 0.0
+        self._last_joints: dict | None = None
 
         self._started = True
         logger.info("DataService 初始化完成")
@@ -145,6 +154,29 @@ class DataService:
                 frame["connected"] = True
                 frame["sample_index"] = self._sample_count
                 frame["sample_hz"] = round(self._sample_hz, 1)
+
+                # 机械臂关节角（官方模块4 要求「实时显示机器人位置」）。
+                #
+                # 【为什么要限频而不是每帧都读】
+                # 关节角要额外发一次 FC03，等于把 10Hz 变成 5Hz，
+                # 直接影响「数据采集频率 >=10Hz」这个硬指标。
+                # 而机械臂关节的变化频率远低于 10Hz——
+                # 人工拖动也就每秒几次，2Hz 足够。
+                # 所以按时间间隔读取，代价可忽略。
+                now = time.time()
+                if now - self._last_joint_ts >= JOINT_SAMPLE_INTERVAL:
+                    self._last_joint_ts = now
+                    try:
+                        frame["joints"] = device_client.read_joints()
+                    except Exception as e:       # noqa: BLE001
+                        # 关节读失败不该影响主采集：
+                        # 没接孪生软件时这是常态，不是异常。
+                        frame["joints"] = None
+                        if self._sample_count % 100 == 0:
+                            logger.debug("关节角读取失败（可能未接孪生）：%s", e)
+                else:
+                    frame["joints"] = self._last_joints
+                self._last_joints = frame["joints"]
 
                 # 故障诊断：每帧都跑一遍四类诊断算法。
                 # 实测单帧耗时 0.007ms，远低于「异常识别 <=1 秒」的要求，

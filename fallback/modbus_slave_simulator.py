@@ -16,15 +16,18 @@
   Coil 0读  material_arrived
   Coil 1     写  robot_running
   Coil 2     写  gripper_close
-  HR 0~1         temp_1 (REAL)
-  HR 2~3         voltage_1 (REAL)
-  HR 4~5         current_1 (REAL)
+  HR 0~11        joint_a1~a6 (REAL，Sim IPT 写入，本模拟器不碰)
+  HR 100~101     temp_1 (REAL)
+  HR 102~103     voltage_1 (REAL)
+  HR 104~105     current_1 (REAL)
+  HR 110~115     波动区（空区，随便写）
 
 运行方式：双击 D:\\ai-robot-competition\\start_simulator.bat
 """
 
 import math
 import struct
+import sys
 import threading
 import time
 
@@ -78,6 +81,17 @@ def encode_real(value, order=BYTE_ORDER):
 
 
 def main():
+    # 端口可通过命令行第一个参数覆盖。
+    # 为什么需要：数字孪生软件 Sim IPT 作为 Modbus 主站来连我们时，
+    # 可能指定了 1502 等非默认端口。此时用它填的那个端口起从站即可，
+    # 不必改代码、不必同步改config.py——端口由对端决定，我们跟着走。
+    global PORT
+    if len(sys.argv) > 1:
+        try:
+            PORT = int(sys.argv[1])
+        except ValueError:
+            print(f"[警告] 参数 {sys.argv[1]!r} 不是合法端口，沿用默认 {PORT}")
+
     print("=" * 62)
     print("本地 Modbus 从站模拟器（pymodbus 版，全功能码+ 多从站）")
     print("=" * 62)
@@ -91,9 +105,11 @@ def main():
     print("  Coil 2     写  gripper_close    夹爪闭合")
     print("  Coil 3     写  indicator_light  现场指示灯")
     print("  Coil 4     写  fan              风扇")
+    print("  HR 110~115波动区（不影响地址表）")
     print("  HR 0~1读  temp_1     温度 C")
-    print("  HR 2~3         voltage_1  电压 V")
-    print("  HR 4~5         current_1  电流 A")
+    print("  HR 100~101     读  temp_1     温度 C")
+    print("  HR 102~103     读  voltage_1  电压 V")
+    print("  HR 104~105     读  current_1  电流 A")
     print()
     print("各从站初始值（便于确认没串号）:")
     for sid, cfg in SLAVE_DEVICES.items():
@@ -112,9 +128,12 @@ def main():
     devices_ctx = {}
     for sid, cfg in SLAVE_DEVICES.items():
         init_hr = [0] * COUNT
-        init_hr[0:6] = (encode_real(cfg["temp"])
-                        + encode_real(cfg["volt"])
-                        + encode_real(cfg["curr"]))
+        # 温压流写到 100/102/104（与 config.py 一致）。
+        # HR 0~11 留给 Sim IPT 写六关节角度，我们不碰，
+        # 否则会把孪生软件的位置反馈冲掉。
+        init_hr[100:106] = (encode_real(cfg["temp"])
+                            + encode_real(cfg["volt"])
+                            + encode_real(cfg["curr"]))
         init_di = [0] * COUNT
         init_di[0] = cfg["material"]
         init_co = [0] * COUNT
@@ -143,7 +162,10 @@ def main():
     #       gripper_close / temp / volt / curr），自测脚本要往这里写已知值来验证字节序，
     #       如果波动线程也往这里写，就会把测试值冲掉，导致读数错位。
     #       HR 8 之后是空闲区，随便写，不影响任何约定。
-    FLUCT_ADDR = 8
+    # 波动写到 110~115，避开三处占用区：
+    # 00000~00011 关节（Sim IPT 写）、00000~00004 线圈、
+    # 00100~00105 传感器额定值。
+    FLUCT_ADDR = 110
 
     stop_flag = {"stop": False}
 

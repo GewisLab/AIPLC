@@ -36,9 +36,21 @@ ADDR_ROBOT_RUNNING = 1       # 写
 ADDR_GRIPPER_CLOSE = 2       # 写
 
 # 保持寄存器区（HR）：浮点传感器读数，每项占 2 个寄存器（16 位）
-ADDR_TEMP = 0                # HR 0~1
-ADDR_VOLTAGE = 2             # HR 2~3
-ADDR_CURRENT = 4             # HR 4~5
+#
+# 【2026-10-16 孪生对接】传感器从 0/2/4 移到 100/102/104。
+# 起因（实测）：Sim IPT 每个「read」模式信号会读取指定地址并把值当作关节角，
+# 原来 00000~00005 存温压流，导致「电压 220.0」被当成 A2 关节角，
+# 机械臂直接被甩到异常姿态。现六个信号统一 write，
+# 00000~00011 归Sim IPT 写六关节角度，我们只读，故传感器让位。
+ADDR_TEMP = 100              # HR 100~101
+ADDR_VOLTAGE = 102           # HR 102~103
+ADDR_CURRENT = 104           # HR 104~105
+
+# 机械臂六关节角度（Sim IPT 写入，我们读取）
+# 每个关节占 2 个寄存器存一个 REAL，间隔 2，与 Sim IPT 信号表一一对应。
+ADDR_JOINT_BASE = 0          # HR 0~11
+JOINT_COUNT = 6
+ADDR_JOINTS = [ADDR_JOINT_BASE + i * 2 for i in range(JOINT_COUNT)]
 
 # 各占用的寄存器数量
 REG_COUNT_PER_REAL = 2

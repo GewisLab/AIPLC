@@ -457,6 +457,32 @@ def _builtin_profiles() -> list[DeviceProfile]:
     ]
 
 
+def build_twin_profiles(port: int = 1502, slave_id: int = 1) -> list:
+    """
+    构造数字孪生软件（Sim IPT）的设备档案。
+
+    【为什么孪生单独用 1502 而不是 502】
+    端口唯一，两个从站不能抢同一个端口。Sim IPT 默认要 502，
+    而自研模拟器也在 502。若都用 502 就只能二选一，
+    答辩时想「模拟器与孪生来回切」就得先关掉另一个。
+
+    分端口后**两个从站可以同时在线**，页面上一键切换即可，
+    这本身就是「支持多台设备」的直接演示。
+
+    站号默认 1（Sim IPT 指导视频里显示的就是 ID: 1  F: 03），
+    若软件里改过站号，传参覆盖即可。
+    """
+    return [
+        DeviceProfile(
+            name="数字孪生产线",
+            host="127.0.0.1", port=port, slave_id=slave_id,
+            role=ROLE_PLC, model="siemens_s7_1200",
+            note=f"Sim IPT 数字孪生仿真软件，从站端口 {port}、站号 {slave_id}。"
+                 f"与自研模拟器（502）并行在线，可一键切换演示。",
+        ),
+    ]
+
+
 # 模块级单例
 profile_store = ProfileStore()
 

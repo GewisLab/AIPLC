@@ -61,6 +61,21 @@ PAGE_HTML = """<!DOCTYPE html>
     min-width:0;   /* 允许卡片在 grid 中收缩，配合上面的 minmax 使用 */
   }
   .card h2{font-size:14px;color:var(--muted);font-weight:600;margin-bottom:10px}
+
+  /* 机械臂六关节角 */
+  .joint-row{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px}
+  @media(max-width:900px){.joint-row{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(max-width:520px){.joint-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .joint{
+    display:flex;align-items:baseline;gap:3px;min-width:0;
+    background:var(--bg); border:1px solid var(--border);
+    border-radius:8px; padding:9px 11px;
+  }
+  .joint-name{font-size:12px;color:var(--muted);flex-shrink:0}
+  .joint-val{
+    font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;
+    min-width:0;overflow-wrap:anywhere;
+  }
   .value{font-size:30px;font-weight:700;color:var(--primary)}
   .unit{font-size:14px;color:var(--muted);margin-left:4px;font-weight:400}
   canvas{width:100%;height:150px;display:block}
@@ -498,20 +513,33 @@ PAGE_HTML = """<!DOCTYPE html>
     <h2>温度 temp_1</h2>
     <div><span class="value" id="temp">--</span><span class="unit">℃</span></div>
     <canvas id="cTemp" height="150"></canvas>
-    <div class="metric">HR 0~1 · REAL · 只读</div>
+    <div class="metric">HR 100~101 · REAL · 只读</div>
   </div>
   <div class="card">
     <h2>电压 voltage_1</h2>
     <div><span class="value" id="volt">--</span><span class="unit">V</span></div>
     <canvas id="cVolt" height="150"></canvas>
-    <div class="metric">HR 2~3 · REAL · 只读</div>
+    <div class="metric">HR 102~103 · REAL · 只读</div>
   </div>
   <div class="card">
     <h2>电流 current_1</h2>
     <div><span class="value" id="curr">--</span><span class="unit">A</span></div>
     <canvas id="cCurr" height="150"></canvas>
-    <div class="metric">HR 4~5 · REAL · 只读</div>
+    <div class="metric">HR 104~105 · REAL · 只读</div>
   </div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <h2>机械臂关节位置</h2>
+  <div class="joint-row" id="jointRow">
+    <div class="joint"><span class="joint-name">A1</span><span class="joint-val" id="j1">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A2</span><span class="joint-val" id="j2">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A3</span><span class="joint-val" id="j3">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A4</span><span class="joint-val" id="j4">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A5</span><span class="joint-val" id="j5">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A6</span><span class="joint-val" id="j6">--</span><span class="unit">°</span></div>
+  </div>
+  <div class="metric" id="jointMeta">HR 0~11 · 孪生软件写入 · 2Hz 采集</div>
 </div>
 
 <div class="alarm-bar" id="alarmBar">
@@ -1911,6 +1939,11 @@ function drawHistChart(canvasId, pts, key, color, unit){
 }
 
 async function loadHistory(hours){
+  // 兜底：hours 必须是 1 / 24 / 168 之一。
+  // 页面其它地方若误传（最典型是 setInterval 直接传函数，
+  // 定时器句柄会变成第一个参数），这里拦住，避免请求发出
+  // /api/history?hours=undefined 让后端返回 422、历史曲线空白。
+  if ([1, 24, 168].indexOf(hours) < 0) hours = histRange || 1;
   histRange = hours;
   // 按钮高亮
   [1,24,168].forEach(h => {
@@ -2028,6 +2061,17 @@ function connectWS(){
     mat.textContent = f.material_arrived ? '已到位' : '未到位';
     mat.className = f.material_arrived ? 'ok' : '';
 
+    // 机械臂六关节角（孪生软件写入，2Hz 采集）
+    const jt = f.joints;
+    if(jt && jt.joints && jt.joints.length === 6){
+      for(let i = 0; i < 6; i++){
+        const el = document.getElementById('j' + (i + 1));
+        if(el) el.textContent = jt.joints[i].toFixed(2);
+      }
+      const meta = document.getElementById('jointMeta');
+      if(meta) meta.textContent = 'HR 0~11 · 孪生软件写入 · 2Hz 采集 · 实时跟随';
+    }
+
     // 曲线
     if(s.temp_1 !== undefined){
       push(history.temp, s.temp_1);
@@ -2084,10 +2128,15 @@ loadAgStat();
 loadDevices();
 connectWS();
 refreshStatus();
-setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
-setTimeout(loadTrend, 2500);        // 趋势分析需要多点数据，稍等再算
-setInterval(loadHistory, 30000);      // 历史曲线每 30 秒刷新
-setInterval(loadTrend, 120000);       // 趋势分析每 2 分钟刷新
+// 自动刷新必须显式传时间范围。
+// 直接 setInterval(loadHistory, 30000) 会把定时器句柄当第一个参数传进 hours，
+// 请求变成 /api/history?hours=undefined → 后端 422，历史曲线永远空白。
+// refreshHistory() 沿用用户当前选择的范围（histRange），
+// 用户点过「24 小时」后自动刷新就保持 24 小时，不会被重置回 1 小时。
+setTimeout(function(){ loadHistory(histRange); }, 800);   // 等首帧数据落库后再查历史
+setTimeout(function(){ loadTrend(histRange, 30); }, 2500); // 趋势分析需要多点数据，稍等再算
+setInterval(function(){ loadHistory(histRange); }, 30000);  // 历史曲线每 30 秒刷新
+setInterval(function(){ loadTrend(histRange, 30); }, 120000); // 趋势分析每 2 分钟刷新
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次

@@ -185,6 +185,8 @@ class ModbusDeviceClient:
             ("holding_regs", "temp"): config.ADDR_TEMP,
             ("holding_regs", "voltage"): config.ADDR_VOLTAGE,
             ("holding_regs", "current"): config.ADDR_CURRENT,
+            # 机械臂六关节：只有 base，其余按间隔 2 推算
+            ("holding_regs", "joint_a1"): config.ADDR_JOINT_BASE,
         }
         if (kind, key) in fallback:
             return fallback[(kind, key)]
@@ -319,12 +321,18 @@ class ModbusDeviceClient:
                 address=addr_t, count=6, device_id=self._slave_id)
             regs = rr.registers
             bo = self._byte_order()
+            # ⚠️ 切片必须用**相对偏移**，不能直接用绝对地址。
+            # 原写法 regs[addr_t:addr_t+2] 在 addr_t=0 时碰巧正确，
+            # 但地址移到 100 之后就越界（读到空列表 → decode_real 报
+            # 「收到 0 个寄存器」）。这种bug只在改地址时才暴露，
+            # 属于典型的「默认值掩盖了逻辑错误」。
+            off_t = 0
+            off_v = addr_v - addr_t
+            off_c = addr_c - addr_t
             return {
-                "temp_1": round(decode_real(regs[addr_t:addr_t + 2], bo), 2),
-                "voltage_1": round(decode_real(
-                    regs[addr_v - addr_t:addr_v - addr_t + 2], bo), 2),
-                "current_1": round(decode_real(
-                    regs[addr_c - addr_t:addr_c - addr_t + 2], bo), 2),
+                "temp_1": round(decode_real(regs[off_t:off_t + 2], bo), 2),
+                "voltage_1": round(decode_real(regs[off_v:off_v + 2], bo), 2),
+                "current_1": round(decode_real(regs[off_c:off_c + 2], bo), 2),
                 "raw_registers": regs,
             }
 
@@ -337,6 +345,46 @@ class ModbusDeviceClient:
                 address=addr, count=2, device_id=self._slave_id)
             out[key] = round(
                 decode_real(rr.registers[:2], self._byte_order()), 2)
+        return out
+
+    def read_joints(self) -> dict:
+        """
+        读取机械臂六关节角度（HR 0~11）。
+
+        【为什么单独一个方法】
+        官方模块4 明文要求「实时显示机器人位置、运行速度」，
+        这六项一直缺数据源。Sim IPT 的六个 write 模式信号
+        会把实际关节角写回这 12 个寄存器，我们读它即可。
+
+        六个关节连续（间隔 2），所以一次 FC03 读 12 个寄存器就够，
+        和 read_sensors 一样只发 1 个报文，不影响 10Hz 采集指标。
+
+        返回：
+            {"joint_a1": 12.34, ..., "joint_a6": -5.67}
+            另附 joints 数组便于直接画图。
+        全 0 说明孪生软件还没连上，或信号没绑地址。
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读取关节角")
+
+        base = self._map("holding_regs", "joint_a1")
+        if base is None:
+            base = config.ADDR_JOINT_BASE
+
+        count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
+        rr = self._timed(
+            self._client.read_holding_registers,
+            address=base, count=count, device_id=self._slave_id)
+        bo = self._byte_order()
+
+        out: dict = {}
+        angles = []
+        for i in range(config.JOINT_COUNT):
+            off = i * 2
+            deg = round(decode_real(rr.registers[off:off + 2], bo), 2)
+            out[f"joint_a{i + 1}"] = deg
+            angles.append(deg)
+        out["joints"] = angles
         return out
 
     # ================= 读物料信号 =================
