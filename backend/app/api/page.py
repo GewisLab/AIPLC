@@ -94,6 +94,74 @@ PAGE_HTML = """<!DOCTYPE html>
   .speech:focus{outline:none;border-color:var(--primary)}
   #speechReply.ok{color:var(--success)}
   #speechReply.bad{color:var(--danger)}
+
+  /* ===== 报警面板：三级配色+ 紧急级闪烁 ===== */
+  .alarm-bar{
+    display:flex; align-items:center; gap:10px;
+    padding:12px 16px; border-radius:10px; margin-bottom:16px;
+    border:2px solid var(--success); background:var(--success-light);
+    transition:all .3s;
+  }
+  .alarm-bar.lv1{border-color:#eab308;background:#fef9c3}
+  .alarm-bar.lv2{border-color:#f97316;background:#ffedd5}
+  .alarm-bar.lv3{border-color:#dc2626;background:#fee2e2;
+    animation:blink 1s steps(2,start) infinite}
+  /* 紧急级红闪：现场最醒目的告警方式 */
+  @keyframes blink{
+    0%,100%{background:#fee2e2;box-shadow:0 0 0 0 rgba(220,38,38,.45)}
+    50%{background:#dc2626;box-shadow:0 0 0 12px rgba(220,38,38,0)}
+  }
+  .alarm-bar.lv3 .alarm-title,.alarm-bar.lv3 .alarm-sub{color:#fff}
+  .alarm-icon{font-size:26px;line-height:1}
+  .alarm-title{font-size:17px;font-weight:700;color:var(--success)}
+  .alarm-sub{font-size:13px;color:var(--muted);margin-top:1px}
+  .alarm-count{
+    margin-left:auto; font-size:13px; font-weight:700;
+    padding:5px 12px; border-radius:16px;
+    background:var(--success); color:#fff;
+  }
+  .alarm-bar.lv1 .alarm-count{background:#eab308}
+  .alarm-bar.lv2 .alarm-count{background:#f97316}
+  .alarm-bar.lv3 .alarm-count{background:#fff;color:#dc2626}
+
+  /* 报警条目 */
+  .alarm-item{
+    border-left:4px solid var(--border); border-radius:6px;
+    padding:9px 12px; margin-bottom:8px; background:#fafbfc;
+    font-size:13px;
+  }
+  .alarm-item.lv1{border-left-color:#eab308;background:#fefce8}
+  .alarm-item.lv2{border-left-color:#f97316;background:#fff7ed}
+  .alarm-item.lv3{border-left-color:#dc2626;background:#fef2f2}
+  .alarm-item .ai-top{
+    display:flex; align-items:center; gap:8px; margin-bottom:4px;
+  }
+  .alarm-item .ai-name{font-weight:700;font-size:13px}
+  .alarm-item .ai-detail{color:#4b5563;line-height:1.5}
+  .alarm-item .ai-guide{
+    margin-top:6px; padding-top:6px; border-top:1px dashed #e5e7eb;
+    font-size:12px; color:var(--muted); white-space:pre-line;
+  }
+  .alarm-item .ai-meta{
+    font-size:11px; color:var(--muted); margin-top:4px;
+  }
+  .lvl-tag{
+    padding:2px 8px; border-radius:4px; font-size:11px;
+    font-weight:700; color:#fff;
+  }
+  .empty-ok{color:var(--success);font-size:13px;padding:10px 0}
+  /* 演示按钮组 */
+  .sim-grid{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .sim-btn{
+    padding:6px 11px; border:1px solid var(--border); border-radius:6px;
+    background:#fff; cursor:pointer; font-size:12px; font-family:inherit;
+    color:var(--text); transition:all .2s;
+  }
+  .sim-btn:hover{border-color:var(--primary);color:var(--primary)}
+  .sim-btn.danger:hover{border-color:var(--danger);color:var(--danger)}
+  /* 报警历史表格 */
+  .hist-table{font-size:12px;max-height:180px;overflow-y:auto}
+  .hist-table th,.hist-table td{padding:5px 8px}
 </style>
 </head>
 <body>
@@ -130,6 +198,15 @@ PAGE_HTML = """<!DOCTYPE html>
   </div>
 </div>
 
+<div class="alarm-bar" id="alarmBar">
+  <span class="alarm-icon" id="alarmIcon">✅</span>
+  <div>
+    <div class="alarm-title" id="alarmTitle">系统正常</div>
+    <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
+  </div>
+  <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
 <div class="grid">
   <div class="card">
     <h2>控制面板</h2>
@@ -153,6 +230,34 @@ PAGE_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>报警面板（三级分级报警）</h2>
+    <div id="alarmList"><div class="empty-ok">✅ 暂无活动报警</div></div>
+
+    <h2 style="margin-top:14px">故障演示（答辩用·不触碰硬件）</h2>
+    <div class="metric" style="margin-bottom:6px">
+      一键注入模拟故障，验证诊断与报警链路
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="sim('warm')">温度 75℃ 提示级</button>
+      <button class="sim-btn" onclick="sim('hot')">温度 85℃ 警告级</button>
+      <button class="sim-btn danger" onclick="sim('overheat')">温度 100℃ 紧急级</button>
+      <button class="sim-btn danger" onclick="sim('overload')">电流 22A 过载</button>
+      <button class="sim-btn danger" onclick="sim('lowvolt')">电压 175V 欠压</button>
+      <button class="sim-btn danger" onclick="sim('collide')">电流突升 碰撞</button>
+      <button class="sim-btn danger" onclick="sim('commbreak')">通信中断</button>
+      <button class="sim-btn" onclick="sim('recover')">✓ 恢复</button>
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="toggleSound()" id="soundBtn">🔇 声音报警：关</button>
+      <button class="sim-btn" onclick="loadAlarmHistory()">刷新报警历史</button>
+      <button class="sim-btn" onclick="resetAlarms()">清空历史</button>
+    </div>
+
+    <h2 style="margin-top:14px">诊断算法（4 类）</h2>
+    <div id="ruleList" class="metric">加载中…</div>
+  </div>
+
+  <div class="card">
     <h2>地址表（全项目唯一标准）</h2>
     <table>
       <thead><tr><th>变量名</th><th>类型</th><th>地址</th><th>方向</th><th>含义</th></tr></thead>
@@ -172,6 +277,22 @@ PAGE_HTML = """<!DOCTYPE html>
       采集频率（要求 ≥10Hz）：<b id="hz2">--</b> <span id="hz2Ok"></span>
     </div>
     <div class="metric">总采样数：<b id="total">0</b>　错误数：<b id="errs">0</b></div>
+    <h2 style="margin-top:14px">报警指标</h2>
+    <div class="metric">
+      异常识别耗时（要求 ≤1000ms）：<b id="diagMs">--</b>
+    </div>
+    <div class="metric">
+      报警总数：<b id="alarmTotal">0</b>　自动停机：<b id="autoStop">0</b> 次
+    </div>
+    <h2 style="margin-top:14px">报警历史</h2>
+    <div class="hist-table">
+      <table>
+        <thead><tr><th>时间</th><th>级别</th><th>故障</th><th>说明</th></tr></thead>
+        <tbody id="histBody">
+          <tr><td colspan="4" style="color:var(--muted)">暂无记录</td></tr>
+        </tbody>
+      </table>
+    </div>
     <h2 style="margin-top:14px">指令日志</h2>
     <div id="log"></div>
   </div>
@@ -182,6 +303,53 @@ PAGE_HTML = """<!DOCTYPE html>
 let ws = null;                 // WebSocket 连接
 const history = { temp:[], volt:[], curr:[] };  // 曲线数据，最多 60 点
 const MAX_POINTS = 60;
+
+/* ---- 报警相关状态 ---- */
+let soundOn = false;           // 声音报警开关（默认关，避免扰民）
+let lastWorst = 'NORMAL';      // 上一次的最高报警级别，用于边沿触发声音
+let audioCtx = null;           // Web Audio 上下文
+
+/* ================= 声音报警 =================
+   用 Web Audio 现场合成警报音，不依赖任何音频文件，
+   这样整个项目依然是零依赖单文件。 */
+function beep(freq, dur, type){
+  try{
+    if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || 'sine';
+    o.frequency.value = freq;
+    g.gain.value = 0.15;
+    o.connect(g); g.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    g.gain.setValueAtTime(0.15, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    o.start(now); o.stop(now + dur);
+  }catch(e){ /* 浏览器不支持音频时静默降级 */ }
+}
+
+function playAlarmSound(level){
+  if(!soundOn || level === 'NORMAL') return;
+  if(level === 'HINT'){
+    beep(660, 0.15);                        // 提示级：短促一声
+  } else if(level === 'WARNING'){
+    beep(520, 0.22); beep(520, 0.22);       // 警告级：两声，节拍平缓
+  } else if(level === 'CRITICAL'){
+    // 紧急级：高频连续急促鸣叫，最醒目
+    beep(950, 0.12); setTimeout(()=>beep(950,0.12), 150);
+    setTimeout(()=>beep(950,0.12), 300);
+  }
+}
+
+function toggleSound(){
+  soundOn = !soundOn;
+  const b = document.getElementById('soundBtn');
+  b.textContent = soundOn ? '🔊 声音报警：开' : '🔇 声音报警：关';
+  b.style.borderColor = soundOn ? '#dc2626' : '';
+  b.style.color = soundOn ? '#dc2626' : '';
+  if(soundOn){ audioCtx = null; beep(700, 0.08); }
+  addLog(soundOn ? '声音报警已开启' : '声音报警已关闭', true);
+}
 
 /* ================= 工具函数 ================= */
 function drawChart(canvasId, data, color, unit){
@@ -312,6 +480,135 @@ async function speak(){
   }
 }
 
+/* ================= 报警渲染 ================= */
+const LV_META = {
+  NORMAL:{level:0, icon:'✅', title:'系统正常', color:'#16a34a'},
+  HINT:  {level:1, icon:'⚠️', title:'提示级报警', color:'#eab308'},
+  WARNING:{level:2, icon:'🔶', title:'警告级报警', color:'#f97316'},
+  CRITICAL:{level:3,icon:'🚨', title:'紧急级报警', color:'#dc2626'},
+};
+
+function renderAlarms(st){
+  if(!st) return;
+  const worst = st.worst || 'NORMAL';
+  const meta = LV_META[worst] || LV_META.NORMAL;
+  const alarms = st.alarms || [];
+
+  // ---- 顶部状态条：颜色随等级变化，紧急级闪烁由 CSS 完成 ----
+  const bar = document.getElementById('alarmBar');
+  bar.className = 'alarm-bar' + (meta.level ? ' lv' + meta.level : '');
+  document.getElementById('alarmIcon').textContent = meta.icon;
+  document.getElementById('alarmTitle').textContent = meta.title;
+
+  // 副标题：最严重那条的说明，评委一眼看清发生了什么
+  let sub = '全部参数在正常范围内，无活动报警';
+  if(alarms.length){
+    sub = alarms[0].detail;
+    if(alarms.length > 1) sub += `　等 ${alarms.length} 条`;
+  }
+  document.getElementById('alarmSub').textContent = sub;
+  document.getElementById('alarmCount').textContent = alarms.length + ' 条报警';
+
+  // ---- 报警条目列表 ----
+  const box = document.getElementById('alarmList');
+  if(!alarms.length){
+    box.innerHTML = '<div class="empty-ok">✅ 暂无活动报警</div>';
+  } else {
+    box.innerHTML = '';
+    alarms.forEach(a => {
+      const lv = a.level || 1;
+      const d = document.createElement('div');
+      d.className = 'alarm-item lv' + lv;
+      const snap = a.sensors || {};
+      const meta2 = `<span class="ai-meta">${a.started_at_text} · 温度 ${snap.temp_1}℃ · 电压 ${snap.voltage_1}V · 电流 ${snap.current_1}A</span>`;
+      const action = a.action
+        ? `<div class="ai-meta" style="color:#dc2626">⚡ ${a.action}</div>` : '';
+      d.innerHTML =
+        `<div class="ai-top">`
+        + `<span class="lvl-tag" style="background:${a.color}">${a.level_name}</span>`
+        + `<span class="ai-name">${a.name}</span>`
+        + `<span style="margin-left:auto;font-size:11px;color:#6b7280">${a.method}</span>`
+        + `</div>`
+        + `<div class="ai-detail">${a.detail}</div>`
+        + meta2 + action
+        + `<div class="ai-guide">处置指引：${a.guidance}</div>`;
+      box.appendChild(d);
+    });
+  }
+
+  // ---- 边沿触发声音：只在等级升级那一刻响，避免持续鸣叫 ----
+  const rank = {NORMAL:0, HINT:1, WARNING:2, CRITICAL:3};
+  if((rank[worst]||0) > (rank[lastWorst]||0)){
+    playAlarmSound(worst);
+    addLog(`触发${meta.title}：${sub}`, worst === 'CRITICAL');
+  }
+  lastWorst = worst;
+}
+
+async function sim(fault){
+  try{
+    const r = await fetch('/api/diagnostics/simulate', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({fault: fault})
+    });
+    const d = await r.json();
+    if(d.ok){
+      addLog(fault === 'recover'
+        ? '已清除模拟故障，恢复真实数据'
+        : `注入模拟故障：${d.desc}`, fault !== 'recover');
+    }else{
+      addLog('注入失败：' + (d.error || d), false);
+    }
+  }catch(e){ addLog('注入请求异常：' + e, false); }
+}
+
+async function loadRules(){
+  try{
+    const r = await (await fetch('/api/diagnostics/rules')).json();
+    const box = document.getElementById('ruleList');
+    let html = `<b>已实装 ${r.count} 类诊断算法</b>（官方要求 ≥2 类）<br>`;
+    r.algorithms.forEach((a,i) => {
+      html += `<div style="margin:5px 0">`
+        + `<span style="color:#2563eb;font-weight:600">${i+1}. ${a.name}</span>`
+        + ` <span style="color:#6b7280">（${a.category}）</span></div>`;
+    });
+    html += `<div style="margin-top:8px;padding-top:6px;border-top:1px dashed #e5e7eb;color:#6b7280">`
+      + `抗误报机制：${r.design.debounce}；${r.design.hysteresis}</div>`;
+    box.innerHTML = html;
+  }catch(e){ /* 规则加载失败不阻塞页面 */ }
+}
+
+async function loadAlarmHistory(){
+  try{
+    const d = await (await fetch('/api/alarms/history?limit=20')).json();
+    const body = document.getElementById('histBody');
+    if(!d.items || !d.items.length){
+      body.innerHTML = '<tr><td colspan="4" style="color:var(--muted)">暂无记录</td></tr>';
+      return;
+    }
+    body.innerHTML = '';
+    d.items.forEach(h => {
+      const tr = document.createElement('tr');
+      const dur = h.ended_at ? (h.duration_ms/1000).toFixed(1) + 's'
+                             : '持续中';
+      tr.innerHTML = `<td>${h.started_at_text}</td>`
+        + `<td><span class="lvl-tag" style="background:${h.color}">${h.level_name}</span></td>`
+        + `<td>${h.name}<br><span style="color:#6b7280">${dur}</span></td>`
+        + `<td>${h.detail}</td>`;
+      body.appendChild(tr);
+    });
+  }catch(e){ /* 历史加载失败不阻塞页面 */ }
+}
+
+async function resetAlarms(){
+  try{
+    await fetch('/api/alarms/reset', {method:'POST'});
+    loadAlarmHistory();
+    addLog('报警历史已清空', true);
+  }catch(e){ addLog('清空失败：' + e, false); }
+}
+
 /* ================= 状态刷新 ================= */
 async function refreshStatus(){
   try{
@@ -331,6 +628,16 @@ async function refreshStatus(){
       ? '<span class="ok">达标</span>' : '';
     document.getElementById('hz2Ok').innerHTML = s.sample_hz_ok
       ? '<span class="ok">达标</span>' : '';
+
+    // 报警状态（每 2 秒刷新，与诊断结果保持同步）
+    if(s.alarm){
+      renderAlarms(s.alarm);
+      const st = s.alarm.stats || {};
+      document.getElementById('alarmTotal').textContent = st.alarms_total || 0;
+      document.getElementById('autoStop').textContent = st.auto_stops || 0;
+      document.getElementById('diagMs').textContent =
+        (st.diagnosis_ms_last || 0) + ' ms';
+    }
   }catch(e){ /* 状态刷新失败不阻塞主流程 */ }
 }
 
@@ -382,6 +689,11 @@ function connectWS(){
     if(f.sample_hz){
       document.getElementById('hz').textContent = f.sample_hz;
     }
+
+    // 报警：数据帧自带报警结论，10Hz 即时反映，不等 2 秒轮询
+    if(f.alarms !== undefined && f.alarm_worst !== undefined){
+      renderAlarms({worst: f.alarm_worst, alarms: f.alarms});
+    }
   };
 }
 
@@ -410,10 +722,13 @@ async function loadAddressMap(){
 /* ================= 启动 ================= */
 loadAddressMap();
 loadAiStatus();
+loadRules();
+loadAlarmHistory();
 connectWS();
 refreshStatus();
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
+setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次
 </script>
 </body>
 </html>
