@@ -113,11 +113,17 @@ PAGE_HTML = """<!DOCTYPE html>
   }
   .alarm-bar.lv3 .alarm-title,.alarm-bar.lv3 .alarm-sub{color:#fff}
   .alarm-icon{font-size:26px;line-height:1}
+  /* 关键：中间的文本块必须 flex:1 且 min-width:0。
+     flex:1 让它占据剩余空间，min-width:0 允许它在空间不足时正常收缩。
+     缺任何一个，长报警文案都会把 flex 子项压到内容宽度以下，
+     中文会逐字换行，文字被挤成一条竖线。 */
+  .alarm-info{flex:1;min-width:0}
   .alarm-title{font-size:17px;font-weight:700;color:var(--success)}
-  .alarm-sub{font-size:13px;color:var(--muted);margin-top:1px}
+  .alarm-sub{font-size:13px;color:var(--muted);margin-top:1px;
+    word-break:break-word;overflow-wrap:anywhere}
   .alarm-count{
     margin-left:auto; font-size:13px; font-weight:700;
-    padding:5px 12px; border-radius:16px;
+    padding:5px 12px; border-radius:16px; white-space:nowrap;
     background:var(--success); color:#fff;
   }
   .alarm-bar.lv1 .alarm-count{background:#eab308}
@@ -135,12 +141,22 @@ PAGE_HTML = """<!DOCTYPE html>
   .alarm-item.lv3{border-left-color:#dc2626;background:#fef2f2}
   .alarm-item .ai-top{
     display:flex; align-items:center; gap:8px; margin-bottom:4px;
+    flex-wrap:wrap;
   }
   .alarm-item .ai-name{font-weight:700;font-size:13px}
-  .alarm-item .ai-detail{color:#4b5563;line-height:1.5}
+  /* 报警方式标签靠右但不参与压缩，长文本时自动换行到下一行 */
+  .alarm-item .ai-method{
+    margin-left:auto; font-size:11px; color:#6b7280; text-align:right;
+    flex-shrink:0; max-width:100%;
+  }
+  /* 长文案（故障说明、处置指引）必须能正常断行，
+     否则在窄屏或长文本下会被 flex 压成竖条 */
+  .alarm-item .ai-detail{color:#4b5563;line-height:1.5;
+    word-break:break-word;overflow-wrap:anywhere}
   .alarm-item .ai-guide{
     margin-top:6px; padding-top:6px; border-top:1px dashed #e5e7eb;
     font-size:12px; color:var(--muted); white-space:pre-line;
+    word-break:break-word;overflow-wrap:anywhere;
   }
   .alarm-item .ai-meta{
     font-size:11px; color:var(--muted); margin-top:4px;
@@ -200,7 +216,7 @@ PAGE_HTML = """<!DOCTYPE html>
 
 <div class="alarm-bar" id="alarmBar">
   <span class="alarm-icon" id="alarmIcon">✅</span>
-  <div>
+  <div class="alarm-info">
     <div class="alarm-title" id="alarmTitle">系统正常</div>
     <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
   </div>
@@ -527,7 +543,7 @@ function renderAlarms(st){
         `<div class="ai-top">`
         + `<span class="lvl-tag" style="background:${a.color}">${a.level_name}</span>`
         + `<span class="ai-name">${a.name}</span>`
-        + `<span style="margin-left:auto;font-size:11px;color:#6b7280">${a.method}</span>`
+        + `<span class="ai-method">${a.method}</span>`
         + `</div>`
         + `<div class="ai-detail">${a.detail}</div>`
         + meta2 + action
