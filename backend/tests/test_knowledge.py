@@ -1,0 +1,190 @@
+"""
+知识库与智能问答测试
+
+验证官方两项指标：
+  - 内置知识条目 ≥20 条，涵盖控制原理/操作流程/常见故障排查
+  - 知识问答响应 ≤3 秒
+
+另验证检索准确率（目标 ≥85%）与降级兜底能力。
+
+运行：
+    cd D:\\ai-robot-competition
+    .venv\\Scripts\\python.exe backend\\tests\\test_knowledge.py
+"""
+
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+
+from backend.app.services.knowledge_base import knowledge_base as kb
+
+PASS = "\033[92m PASS \033[0m"
+FAIL = "\033[91m FAIL \033[0m"
+results = []
+
+
+def check(name, cond, extra=""):
+    results.append((name, cond))
+    print(f"[{PASS if cond else FAIL}] {name}" + (f"  {extra}" if extra else ""))
+
+
+print("=" * 64)
+print("知识库与智能问答测试")
+print("=" * 64)
+
+# ---------- 1. 条目数量（官方要求 ≥20）----------
+check("知识条目 ≥20 条（官方要求）",
+      len(kb.entries) >= 20, f"实装 {len(kb.entries)} 条")
+
+# ---------- 2. 三类覆盖（官方要求「涵盖」）----------
+cats = {}
+for e in kb.entries:
+    cats[e["category"]] = cats.get(e["category"], 0) + 1
+need = ["控制原理", "操作流程", "故障排查"]
+missing = [c for c in need if cats.get(c, 0) == 0]
+check("三大类全覆盖（控制原理/操作流程/故障排查）",
+      not missing, f"{cats}" + (f" 缺{missing}" if missing else ""))
+
+# ---------- 3. 字段完整性 ----------
+bad = [e["id"] for e in kb.entries
+       if not all(k in e for k in ("id", "category", "title", "keywords", "content"))]
+check("所有条目字段完整", not bad, f"缺字段: {bad}" if bad else "")
+
+empty_kw = [e["id"] for e in kb.entries if not e["keywords"]]
+check("所有条目都有检索关键词", not empty_kw)
+
+# ---------- 4. ID 唯一 ----------
+ids = [e["id"] for e in kb.entries]
+check("条目 ID 唯一", len(ids) == len(set(ids)))
+
+# ---------- 5. 检索准确率（目标 ≥85%）----------
+# 用「期望命中标题关键词」的方式判定
+CASES = [
+    ("伺服电机坏了怎么办", ["伺服"]),
+    ("程序跑飞了", ["跑飞", "偏移"]),
+    ("报警码AL.E001是什么意思", ["报警码"]),
+    ("怎么从手动切到自动", ["手动", "自动"]),
+    ("夹爪不动作", ["夹爪"]),
+    ("温度过高怎么办", ["温度"]),
+    ("Modbus TCP和RTU有什么区别", ["Modbus"]),
+    ("什么是闭环控制", ["闭环"]),
+    ("通信中断怎么排查", ["通信", "通讯"]),
+    ("电机过载报警", ["过载"]),
+    ("怎么回零", ["原点", "回零"]),
+    ("IO和AI有什么区别", ["IO", "模拟量"]),
+    ("梯形图怎么执行", ["梯形图", "PLC"]),
+    ("急停后怎么复位", ["急停"]),
+    ("程序下载流程", ["下载", "调试"]),
+    ("换型生产怎么调", ["换型"]),
+    ("碰撞了怎么办", ["碰撞"]),
+    ("编码器有什么作用", ["编码器"]),
+    ("开环和闭环区别", ["开环", "闭环"]),
+    ("夹持力怎么调", ["夹爪", "夹持"]),
+]
+
+hit = 0
+misses = []
+for q, expect in CASES:
+    r = kb.search(q, limit=3)
+    titles = " ".join(x["title"] for x in r)
+    ok = any(k in titles for k in expect)
+    if ok:
+        hit += 1
+    else:
+        misses.append((q, titles[:40] or "无结果"))
+
+rate = hit / len(CASES) * 100
+check("检索准确率 ≥85%",
+      rate >= 85, f"{hit}/{len(CASES)} = {rate:.0f}%")
+if misses:
+    print("       未命中：")
+    for q, t in misses:
+        print(f"        - {q}  ->  {t}")
+
+# ---------- 6. 检索耗时 ----------
+t0 = time.perf_counter()
+for _ in range(100):
+    kb.search("电机过载报警怎么处理", limit=3)
+sr = (time.perf_counter() - t0) / 100 * 1000
+check("检索耗时 <50ms", sr < 50, f"{sr:.2f} ms/次")
+
+# ---------- 7. 问答总耗时（官方 ≤3 秒）----------
+# 先测不走 LLM 的降级路径（不依赖网络）
+r = kb.ask("报警码AL.E001是什么意思", use_llm=False)
+check("降级路径响应 ≤3 秒（官方要求）",
+      r["cost_ms"] <= 3000, f"{r['cost_ms']} ms")
+check("降级路径有答案", bool(r["answer"]), f"{len(r['answer'])} 字")
+check("降级来源标记为 keyword", r["source"] == "keyword")
+
+# ---------- 7b. 异步模式：连问 5 次也不能被大模型拖慢 ----------
+t0 = time.perf_counter()
+for q in ["伺服报警怎么办", "程序跑飞", "通信中断", "夹爪不动作", "温度过高"]:
+    kb.ask(q, use_llm=True)
+multi_ms = (time.perf_counter() - t0) * 1000
+check("连续 5 次提问总耗时 ≤3 秒（异步不阻塞）",
+      multi_ms <= 3000, f"{multi_ms:.1f} ms")
+r3 = kb.ask("伺服报警怎么办", use_llm=True)
+check("异步模式仍立即返回答案",
+      r3["cost_ms"] <= 100 and bool(r3["answer"]),
+      f"{r3['cost_ms']} ms")
+check("异步模式标记 ai_pending", r3["ai_pending"] is True)
+
+# ---------- 8. 步骤图解（官方要求「文字+步骤图解」）----------
+withsteps = [e for e in kb.entries if e.get("steps")]
+check("带步骤图解的条目 ≥15 条",
+      len(withsteps) >= 15, f"{len(withsteps)} 条有 steps")
+r2 = kb.ask("急停后怎么复位", use_llm=False)
+check("问答返回步骤图解", len(r2["steps"]) > 0,
+      f"{len(r2['steps'])} 步：{r2['steps'][0][:24] if r2['steps'] else ''}")
+
+# ---------- 9. 引用来源可追溯 ----------
+check("返回引用条目", len(r2["references"]) > 0,
+      f"{len(r2['references'])} 条")
+check("引用含标题与分类",
+      all("title" in x and "category" in x for x in r2["references"]))
+
+# ---------- 10. 异常输入不崩 ----------
+try:
+    empty = kb.ask("", use_llm=False)
+    junk = kb.ask("!!!???###", use_llm=False)
+    longq = kb.ask("电" * 500, use_llm=False)
+    ok = True
+except Exception as e:
+    ok = False
+    print("异常:", type(e).__name__, e)
+check("空问题/乱码/超长输入不崩溃", ok)
+check("空问题返回错误提示",
+      empty.get("ok") is False and "不能为空" in empty.get("error", ""))
+check("乱码问题不抛异常", junk.get("ok") is True)
+check("超长问题不抛异常", longq.get("ok") is True)
+
+# ---------- 11. 统计接口 ----------
+st = kb.get_stats()
+need_keys = ["total_entries", "requirement", "meets_requirement",
+             "by_category", "queries", "hit_rate"]
+miss = [k for k in need_keys if k not in st]
+check("统计字段完整", not miss, f"缺: {miss}" if miss else "")
+check("meets_requirement 为真", st["meets_requirement"] is True)
+
+# ---------- 12. get_all 结构 ----------
+allk = kb.get_all()
+check("get_all 返回分组统计",
+      set(allk["by_category"].keys()) >= {"控制原理", "操作流程", "故障排查"},
+      str(allk["by_category"]))
+
+print("=" * 64)
+passed = sum(1 for _, c in results if c)
+total = len(results)
+print(f"结果：{passed}/{total} 通过")
+print("=" * 64)
+
+if passed < total:
+    print("未通过项：")
+    for n, c in results:
+        if not c:
+            print(f"  - {n}")
+    sys.exit(1)
+print("全部通过")

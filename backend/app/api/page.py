@@ -152,6 +152,50 @@ PAGE_HTML = """<!DOCTYPE html>
   .hist-stat b{color:var(--text)}
   canvas.hist{height:180px}
 
+  /* 知识问答区 */
+  .ask-box{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  .ask-input{
+    flex:1;min-width:200px;padding:8px 10px;
+    border:1px solid var(--border); border-radius:6px;
+    font-size:13px; font-family:inherit;
+  }
+  .ask-input:focus{outline:none;border-color:var(--primary)}
+  .ans-box{
+    border:1px solid var(--border); border-radius:8px;
+    padding:12px 14px; background:#fafbfc; margin-bottom:10px;
+  }
+  .ans-box.empty{color:var(--muted);text-align:center;padding:22px 14px}
+  .ans-title{font-size:14px;font-weight:600;margin-bottom:6px;color:var(--text)}
+  .ans-text{font-size:13px;line-height:1.7;white-space:pre-wrap;
+    color:#374151;word-break:break-word;overflow-wrap:anywhere}
+  .ans-steps{
+    margin-top:10px; padding-top:10px;
+    border-top:1px dashed var(--border);
+  }
+  .ans-steps .st-title{font-size:12px;font-weight:600;color:var(--primary);
+    margin-bottom:6px}
+  .ans-steps ol{margin:0;padding-left:20px;font-size:13px;line-height:1.8}
+  .ans-refs{margin-top:8px;font-size:11px;color:var(--muted)}
+  .ai-badge{
+    display:inline-block; margin-top:8px; padding:3px 9px;
+    border-radius:10px; font-size:11px; font-weight:600;
+    background:var(--primary-light); color:var(--primary);
+  }
+  .ai-badge.wait{background:#fef3c7;color:#b45309}
+  .kb-list{max-height:300px;overflow-y:auto;font-size:12px}
+  .kb-item{
+    padding:7px 9px; border-bottom:1px solid var(--border);
+    cursor:pointer; transition:background .15s;
+  }
+  .kb-item:hover{background:#f0f7ff}
+  .kb-cat{
+    display:inline-block;padding:1px 6px;border-radius:3px;
+    font-size:10px;font-weight:600;margin-right:5px;
+  }
+  .kb-cat.c1{background:#dbeafe;color:#2563eb}
+  .kb-cat.c2{background:#dcfce7;color:#16a34a}
+  .kb-cat.c3{background:#fee2e2;color:#dc2626}
+
   /* 报警条目 */
   .alarm-item{
     border-left:4px solid var(--border); border-radius:6px;
@@ -243,6 +287,27 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
   </div>
   <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>知识问答</h2>
+    <div class="ask-box">
+      <input id="askInput" class="ask-input"
+             placeholder="问点专业的，比如：伺服报警 AL.E001 怎么办"
+             onkeydown="if(event.key==='Enter') doAsk()">
+      <button class="btn" onclick="doAsk()">提问</button>
+    </div>
+    <div class="ans-box empty" id="ansBox">
+      输入问题，或点击右侧知识条目快速查看
+    </div>
+    <div class="metric" id="kbStat">加载中…</div>
+  </div>
+
+  <div class="card">
+    <h2>知识条目</h2>
+    <div class="kb-list" id="kbList">加载中…</div>
+  </div>
 </div>
 
 <div class="grid">
@@ -693,6 +758,172 @@ async function resetAlarms(){
   }catch(e){ addLog('清空失败：' + e, false); }
 }
 
+/* ================= 知识库问答 ================= */
+let aiPollTimer = null;   // AI 答案轮询定时器
+
+async function doAsk(){
+  const box = document.getElementById('askInput');
+  const q = box.value.trim();
+  if(!q){ box.focus(); return; }
+
+  const ans = document.getElementById('ansBox');
+  ans.className = 'ans-box empty';
+  ans.textContent = '检索中…';
+
+  try{
+    const r = await (await fetch('/api/knowledge/ask', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text: q, use_llm: true})
+    })).json();
+
+    if(!r.ok){
+      ans.className = 'ans-box empty';
+      ans.textContent = r.error || '提问失败';
+      return;
+    }
+
+    renderAnswer(r, q);
+    box.value = '';
+
+    // AI 答案异步生成中，轮询取回
+    if(r.ai_pending) pollAiResult(q);
+    loadKbStat();
+
+  }catch(e){
+    ans.className = 'ans-box empty';
+    ans.textContent = '请求异常：' + e;
+  }
+}
+
+function renderAnswer(r, question){
+  const ans = document.getElementById('ansBox');
+  ans.className = 'ans-box';
+
+  let html = '';
+  // 标题取引用条目标题，让用户一眼知道答的是什么
+  const topTitle = r.references && r.references[0]
+                   ? r.references[0].title : '知识库答案';
+  html += `<div class="ans-title">${topTitle}</div>`;
+  html += `<div class="ans-text">${r.answer}</div>`;
+
+  // 步骤图解（官方要求「文字+步骤图解」）
+  if(r.steps && r.steps.length){
+    html += `<div class="ans-steps"><div class="st-title">操作步骤</div><ol>`;
+    r.steps.forEach(s => html += `<li>${s}</li>`);
+    html += `</ol></div>`;
+  }
+
+  // 引用来源，增强可信度
+  if(r.references && r.references.length > 1){
+    html += `<div class="ans-refs">相关条目：`
+      + r.references.map(x => x.title).join(' / ') + `</div>`;
+  }
+
+  // AI 状态标签
+  if(r.ai_pending){
+    html += `<span class="ai-badge wait" id="aiBadgeKb">AI 正在润色，稍候自动更新…</span>`;
+  }
+
+  ans.innerHTML = html;
+
+  // 记录检索耗时，证明响应快
+  addLog(`知识问答「${question}」→ ${r.cost_ms}ms`, true);
+}
+
+function pollAiResult(question){
+  // 先清掉上一次的定时器，避免多个轮询并行
+  if(aiPollTimer) clearInterval(aiPollTimer);
+
+  let tried = 0;
+  aiPollTimer = setInterval(async () => {
+    tried++;
+    // 最多轮询 15 秒（每 500ms 一次）
+    if(tried > 30){
+      clearInterval(aiPollTimer);
+      aiPollTimer = null;
+      return;
+    }
+    try{
+      const d = await (await fetch(
+        '/api/knowledge/ai-result?q=' + encodeURIComponent(question))).json();
+      if(d.ready){
+        clearInterval(aiPollTimer);
+        aiPollTimer = null;
+        // 用 AI 版答案替换正文，保留步骤与引用
+        const el = document.querySelector('#ansBox .ans-text');
+        if(el){
+          el.textContent = d.answer;
+          // 标注这是 AI 生成并显示后台耗时
+          const badge = document.getElementById('aiBadgeKb');
+          if(badge){
+            badge.className = 'ai-badge';
+            badge.textContent = `AI 润色完成（后台 ${d.elapsed_ms}ms）`;
+          }
+        }
+        loadKbStat();
+      }
+    }catch(e){ /* 轮询失败忽略 */ }
+  }, 500);
+}
+
+async function loadKnowledge(){
+  try{
+    const d = await (await fetch('/api/knowledge')).json();
+    const box = document.getElementById('kbList');
+    box.innerHTML = '';
+
+    const catCls = {'控制原理':'c1', '操作流程':'c2', '故障排查':'c3'};
+    const order = ['控制原理', '操作流程', '故障排查'];
+
+    order.forEach(cat => {
+      const items = d.entries.filter(e => e.category === cat);
+      if(!items.length) return;
+      const h = document.createElement('div');
+      h.style.cssText = 'padding:6px 9px;background:#f3f4f6;font-weight:600;'
+                      + 'font-size:12px;position:sticky;top:0;z-index:1';
+      h.textContent = `${cat}（${items.length} 条）`;
+      box.appendChild(h);
+
+      items.forEach(e => {
+        const d2 = document.createElement('div');
+        d2.className = 'kb-item';
+        d2.title = '点击查看详情';
+        d2.innerHTML = `<span class="kb-cat ${catCls[e.category] || 'c1'}">`
+                     + `${e.id}</span>${e.title}`;
+        d2.onclick = () => showKbDetail(e);
+        box.appendChild(d2);
+      });
+    });
+  }catch(e){ /* 加载失败不阻塞 */ }
+}
+
+function showKbDetail(e){
+  const ans = document.getElementById('ansBox');
+  ans.className = 'ans-box';
+  let html = `<div class="ans-title">${e.title}</div>`
+           + `<div class="ans-text">${e.content}</div>`;
+  if(e.steps && e.steps.length){
+    html += `<div class="ans-steps"><div class="st-title">操作步骤</div><ol>`;
+    e.steps.forEach(s => html += `<li>${s}</li>`);
+    html += `</ol></div>`;
+  }
+  html += `<div class="ans-refs">分类：${e.category}　编号：#${e.id}</div>`;
+  ans.innerHTML = html;
+}
+
+async function loadKbStat(){
+  try{
+    const s = await (await fetch('/api/knowledge/stats')).json();
+    const el = document.getElementById('kbStat');
+    el.innerHTML = `已收录 <b>${s.total_entries}</b> 条知识`
+      + `（要求 ≥${s.requirement} 条${s.meets_requirement ? '，达标' : ''}）`
+      + `　提问 <b>${s.queries}</b> 次`
+      + `　检索命中率 <b>${s.hit_rate}%</b>`
+      + `　AI 润色 <b>${s.llm_answers}</b> 次`;
+  }catch(e){ /* 统计失败不阻塞 */ }
+}
+
 /* ================= 历史曲线与存储 ================= */
 let histRange = 1;         // 当前查看的时间范围（小时）
 
@@ -964,6 +1195,8 @@ loadAiStatus();
 loadRules();
 loadAlarmHistory();
 loadStorageStats();
+loadKnowledge();
+loadKbStat();
 connectWS();
 refreshStatus();
 setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
@@ -971,6 +1204,7 @@ setInterval(loadHistory, 30000);      // 历史曲线每 30 秒刷新
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次
+setInterval(loadKbStat, 15000);    // 知识库统计每 15 秒刷新一次
 </script>
 </body>
 </html>
