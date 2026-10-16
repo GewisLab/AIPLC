@@ -50,11 +50,15 @@ PAGE_HTML = """<!DOCTYPE html>
   .badge.off{background:var(--danger-light); color:var(--danger)}
   .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
 
-  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:16px}
-  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  /* 用 minmax(0,1fr) 而不是 1fr：1fr 的隐式最小尺寸是 auto，
+     遇到长中文内容时列宽会被内容顶开/压缩，导致文字挤成竖条。
+     minmax(0,1fr) 允许列收缩到 0，配合卡片的 min-width:0 才能正常断行。 */
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px}
+  @media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr)}}
   .card{
     background:var(--card); border:1px solid var(--border);
     border-radius:10px; padding:16px;
+    min-width:0;   /* 允许卡片在 grid 中收缩，配合上面的 minmax 使用 */
   }
   .card h2{font-size:14px;color:var(--muted);font-weight:600;margin-bottom:10px}
   .value{font-size:30px;font-weight:700;color:var(--primary)}
@@ -78,6 +82,8 @@ PAGE_HTML = """<!DOCTYPE html>
   .tag.read{background:var(--primary-light); color:var(--primary)}
   .tag.write{background:var(--success-light); color:var(--success)}
   .metric{font-size:13px;color:var(--muted);margin-top:4px}
+  /* 卡片内所有长文本都要能正常断行，防止中文被挤成竖条 */
+  .card h2,.card .metric,.card td,.card th,.card div{overflow-wrap:anywhere}
   .metric b{color:var(--text)}
   .ok{color:var(--success);font-weight:600}
   .bad{color:var(--danger);font-weight:600}
@@ -583,9 +589,9 @@ async function loadRules(){
   try{
     const r = await (await fetch('/api/diagnostics/rules')).json();
     const box = document.getElementById('ruleList');
-    let html = `<b>已实装 ${r.count} 类诊断算法</b>，官方要求 ≥2 类<br>`;
+    let html = `<b>已实装 ${r.count} 类诊断算法</b><br>`;
     r.algorithms.forEach((a,i) => {
-      html += `<div style="margin:5px 0">`
+      html += `<div style="margin:5px 0;overflow-wrap:anywhere">`
         + `<span style="color:#2563eb;font-weight:600">${i+1}. ${a.name}</span>`
         + ` <span style="color:#6b7280">${a.category}</span></div>`;
     });
