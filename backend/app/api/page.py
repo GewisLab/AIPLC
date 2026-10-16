@@ -209,6 +209,75 @@ PAGE_HTML = """<!DOCTYPE html>
   }
   .caps-card b{color:var(--primary)}
 
+  /* 设备联调区（官方 2.2.2 手动输入IP+一键断连 / 2.2.3 ≥3台设备） */
+  .dev-toolbar{
+    display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+    margin-bottom:10px;
+  }
+  .dev-list{display:flex;flex-direction:column;gap:7px}
+  .dev-item{
+    display:flex;align-items:center;gap:9px;
+    padding:8px 10px;border:1px solid var(--border);
+    border-radius:7px;background:#fafbfc;
+  }
+  .dev-item.cur{border-color:var(--primary);background:#eff6ff}
+  .dev-dot{
+    width:9px;height:9px;border-radius:50%;
+    background:#cbd5e1;flex-shrink:0;
+  }
+  .dev-dot.on{background:var(--success);box-shadow:0 0 0 3px rgba(22,163,74,.15)}
+  .dev-info{flex:1;min-width:0}
+  .dev-name{font-size:13px;font-weight:600}
+  .dev-target{
+    font-size:11px;color:var(--muted);font-family:ui-monospace,monospace;
+    overflow-wrap:anywhere;
+  }
+  .dev-role{
+    font-size:10px;padding:2px 6px;border-radius:9px;
+    background:#e0e7ff;color:#3730a3;flex-shrink:0;
+  }
+  .dev-lat{font-size:11px;color:var(--muted);flex-shrink:0}
+  .dev-btn{
+    padding:5px 10px;font-size:11px;border-radius:5px;
+    border:1px solid var(--border);background:#fff;
+    cursor:pointer;font-family:inherit;flex-shrink:0;
+  }
+  .dev-btn:hover{border-color:var(--primary);color:var(--primary)}
+  .dev-btn.pri{background:var(--primary);color:#fff;border-color:var(--primary)}
+  .dev-btn.warn{border-color:#f59e0b;color:#b45309}
+  .dev-btn:disabled{opacity:.5;cursor:not-allowed}
+  .dev-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px}
+  .dev-field{display:flex;flex-direction:column;gap:3px}
+  .dev-field label{font-size:11px;color:var(--muted)}
+  .dev-field input{
+    padding:6px 8px;border:1px solid var(--border);
+    border-radius:5px;font-size:12px;font-family:inherit;
+  }
+  .dev-field input:focus{outline:none;border-color:var(--primary)}
+  .dev-sw{
+    display:flex;align-items:center;justify-content:space-between;
+    padding:8px 10px;border:1px solid var(--border);
+    border-radius:7px;background:#fafbfc;
+  }
+  .dev-sw-name{font-size:12px;font-weight:600}
+  .dev-sw-hint{font-size:10px;color:var(--muted);margin-top:1px}
+  .dev-stat{
+    display:flex;gap:14px;flex-wrap:wrap;margin-top:9px;
+    padding-top:9px;border-top:1px dashed var(--border);
+    font-size:11px;color:var(--muted);
+  }
+  .dev-stat b{color:var(--text)}
+  .dev-ok{color:var(--success);font-weight:600}
+  .dev-bad{color:var(--danger);font-weight:600}
+  .dev-msg{
+    margin-top:8px;padding:7px 9px;border-radius:6px;
+    font-size:12px;display:none;
+  }
+  .dev-msg.show{display:block}
+  .dev-msg.ok{background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
+  .dev-msg.bad{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+  @media(max-width:640px){.dev-grid{grid-template-columns:1fr}}
+
   /* 知识问答区 */
   .ask-box{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
   .ask-input{
@@ -344,6 +413,57 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
   </div>
   <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
+<div class="grid">
+  <div class="card" style="grid-column:1/-1">
+    <h2>设备联调</h2>
+    <div class="dev-toolbar">
+      <button class="dev-btn pri" onclick="connectAllDevs()">一键连接全部</button>
+      <button class="dev-btn warn" onclick="disconnectAllDevs()">一键断开全部</button>
+      <button class="dev-btn" onclick="sendCoordinated()">多设备协同动作</button>
+      <button class="dev-btn" onclick="showAddProfile()">新增设备档案</button>
+    </div>
+    <div class="dev-list" id="devList">加载中…</div>
+    <div class="dev-stat" id="devStat"></div>
+    <div class="dev-msg" id="devMsg"></div>
+
+    <div id="devAddBox" style="display:none;margin-top:11px;padding-top:11px;border-top:1px dashed var(--border)">
+      <div class="dev-grid">
+        <div class="dev-field"><label>设备名称</label><input id="pfName" placeholder="如 现场西门子PLC"></div>
+        <div class="dev-field"><label>IP 地址</label><input id="pfHost" placeholder="192.168.1.10" value="127.0.0.1"></div>
+        <div class="dev-field"><label>端口</label><input id="pfPort" placeholder="502" value="502"></div>
+        <div class="dev-field"><label>从站号</label><input id="pfSlave" placeholder="1" value="1"></div>
+        <div class="dev-field"><label>设备角色</label>
+          <select id="pfRole" class="ag-select">
+            <option value="plc">PLC 控制单元</option>
+            <option value="robot">工业机器人</option>
+            <option value="sensor">传感器</option>
+          </select>
+        </div>
+        <div class="dev-field"><label>备注</label><input id="pfNote" placeholder="可选"></div>
+      </div>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button class="dev-btn pri" onclick="saveProfile()">保存档案</button>
+        <button class="dev-btn" onclick="showAddProfile(false)">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>现场外设</h2>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <div class="dev-sw">
+        <div><div class="dev-sw-name">现场指示灯</div><div class="dev-sw-hint">写 Coil 3</div></div>
+        <button class="dev-btn" id="swLight" onclick="togglePeripheral('indicator_light')">OFF</button>
+      </div>
+      <div class="dev-sw">
+        <div><div class="dev-sw-name">风扇</div><div class="dev-sw-hint">写 Coil 4</div></div>
+        <button class="dev-btn" id="swFan" onclick="togglePeripheral('fan')">OFF</button>
+      </div>
+    </div>
+    <div class="dev-stat" id="periStat"></div>
+  </div>
 </div>
 
 <div class="grid">
@@ -864,6 +984,165 @@ async function resetAlarms(){
     loadAlarmHistory();
     addLog('报警历史已清空', true);
   }catch(e){ addLog('清空失败：' + e, false); }
+}
+
+/* ================= 设备联调 ================= */
+// 外设开关状态（与服务端不同步，每次刷新时重新读）
+const periState = { indicator_light: false, fan: false };
+
+function devMsg(text, ok) {
+  const el = document.getElementById('devMsg');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'dev-msg show ' + (ok ? 'ok' : 'bad');
+  clearTimeout(devMsg._t);
+  devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+}
+
+//设备档案 id 可能含中文（历史数据），拼接前要编码
+function devUrl(id) {
+  return '/api/connection/profiles/' + encodeURIComponent(id);
+}
+
+function renderDevices(d) {
+  const list = document.getElementById('devList');
+  const cur = d.current_id;
+  list.innerHTML = d.profiles.map(p => {
+    const dev = (d.devices.devices || []).find(x => x.id === p.id) || {};
+    const on = !!dev.connected;
+    const lat = dev.latency && dev.latency.avg_ms
+      ? dev.latency.avg_ms + 'ms' : '-';
+    // 档案 id 可能含中文，直接拼进 onclick 会在 HTML 属性里截断。
+    // 改成把 id 放进 data-* 属性，由事件委托读取，彻底避开引号嵌套问题。
+    const pid = esc(p.id);
+    return '<div class="dev-item' + (p.id === cur ? ' cur' : '') + '" data-pid="' + pid + '">'
+      + '<span class="dev-dot' + (on ? ' on' : '') + '"></span>'
+      + '<div class="dev-info">'
+      + '<div class="dev-name">' + esc(p.name)
+      + (p.id === cur ? '（当前）' : '') + '</div>'
+      + '<div class="dev-target">' + esc(p.target)
+      + ' · ' + esc(p.byte_order_desc) + '</div>'
+      + '</div>'
+      + '<span class="dev-role">' + esc(p.role_name) + '</span>'
+      + '<span class="dev-lat">' + lat + '</span>'
+      + '<button class="dev-btn" onclick="switchDev(this)">切换</button>'
+      + '<button class="dev-btn" onclick="delProfile(this)">删</button>'
+      + '</div>';
+  }).join('');
+
+  // 统计条：这是官方 2.2.3 的「≥3 台设备」指标
+  const st = document.getElementById('devStat');
+  const ok = d.devices.connected;
+  st.innerHTML = '<span>设备档案 <b>' + d.profiles.length + '</b> 个</span>'
+    + '<span>在线 <b class="' + (d.devices.meets_min ? 'dev-ok' : 'dev-bad') + '">'
+    + ok + '</b> 台</span>'
+    + '<span>达标线≥3 台：<b class="'
+    + (d.devices.meets_min ? 'dev-ok' : 'dev-bad') + '">'
+    + (d.devices.meets_min ? '已达标' : '未达标') + '</b></span>'
+    + '<span>当前目标 <b>' + esc(d.current_target) + '</b></span>';
+}
+
+async function loadDevices() {
+  try {
+    const d = await api('/api/connection/status');
+    renderDevices(d);
+  } catch (e) { /* 状态刷新失败不阻塞主流程 */ }
+}
+
+async function connectAllDevs() {
+  devMsg('正在连接全部设备…', true);
+  const r = await api('/api/connection/connect-all', 'POST', {});
+  devMsg('连接完成：' + r.connected + '/' + r.total + ' 台在线'
+    + (r.meets_min ? '，已达官方≥3 台要求' : '，未达 3 台'),
+    r.connected > 0);
+  await loadDevices();
+}
+
+async function disconnectAllDevs() {
+  const r = await api('/api/connection/disconnect?all_devices=true', 'POST', {});
+  devMsg('已断开 ' + r.disconnected + ' 台设备，观察采集页报警与自动重连', true);
+  await loadDevices();
+}
+
+// 从按钮所在的设备行读取档案 id。
+// 不用 onclick="fn('id')" 的写法：档案 id 可能含中文或引号，
+// 拼进 HTML 属性会被截断，本页又整体位于 Python 三引号内，转义层层叠加极易出错。
+async function switchDev(btn) {
+  const pid = btn.closest('.dev-item').dataset.pid;
+  const r = await api(devUrl(pid) + '/switch', 'POST', {});
+  if (!r.ok) { devMsg(r.error || '切换失败', false); return; }
+  devMsg('已切换到「' + r.profile.name + '」' + r.current_target, true);
+  await loadDevices();
+}
+
+async function delProfile(btn) {
+  const pid = btn.closest('.dev-item').dataset.pid;
+  if (!confirm('确定删除该设备档案？现场演示前请谨慎。')) return;
+  const r = await api(devUrl(pid), 'DELETE');
+  devMsg(r.message || (r.error || '操作完成'), !!r.ok);
+  await loadDevices();
+}
+
+function showAddProfile(show) {
+  const box = document.getElementById('devAddBox');
+  if (box) box.style.display = show === false ? 'none' : 'block';
+}
+
+async function saveProfile() {
+  const body = {
+    name: document.getElementById('pfName').value.trim(),
+    host: document.getElementById('pfHost').value.trim(),
+    port: parseInt(document.getElementById('pfPort').value) || 502,
+    slave_id: parseInt(document.getElementById('pfSlave').value) || 1,
+    role: document.getElementById('pfRole').value,
+    note: document.getElementById('pfNote').value.trim(),
+  };
+  if (!body.name) { devMsg('请填写设备名称', false); return; }
+  const r = await api('/api/connection/profiles', 'POST', body);
+  if (!r.ok) { devMsg(r.error, false); return; }
+  devMsg('已' + (r.action === 'created' ? '新增' : '更新') + '档案：'
+    + r.profile.name + '（' + r.profile.target + '），共 ' + r.count + ' 个', true);
+  document.getElementById('pfName').value = '';
+  document.getElementById('pfNote').value = '';
+  showAddProfile(false);
+  await loadDevices();
+}
+
+// 多设备协同：下发动作并显示各设备的实际到达时刻与时序误差
+async function sendCoordinated() {
+  const d = await api('/api/connection/profiles');
+  const acts = d.profiles.map(p => ({
+    profile_id: p.id, coil: 'robot_running', value: true }));
+  devMsg('正在向 ' + acts.length + ' 台设备同时下发…', true);
+  const r = await api('/api/devices/coordinated', 'POST', { actions: acts });
+  if (r.errors && r.errors.length) {
+    devMsg('部分设备失败：' + r.errors.join('；'), false);
+  } else {
+    devMsg('已向 ' + r.device_count + ' 台设备下发，动作时序误差 '
+      + r.timing_spread_ms + 'ms（要求≤' + r.limit_ms + 'ms）'
+      + (r.meets_limit ? '，已达标' : '，超标'), r.meets_limit);
+  }
+  await loadDevices();
+}
+
+async function togglePeripheral(device) {
+  const on = !periState[device];
+  const r = await api('/api/connection/peripheral', 'POST',
+    { device: device, on: on });
+  if (!r.ok) { devMsg(r.error || '控制失败', false); return; }
+  periState[device] = on;
+  const btn = document.getElementById(device === 'indicator_light' ? 'swLight' : 'swFan');
+  if (btn) {
+    btn.textContent = on ? 'ON' : 'OFF';
+    btn.className = 'dev-btn' + (on ? ' pri' : '');
+  }
+  const el = document.getElementById('periStat');
+  if (el) {
+    el.innerHTML = '上次控制：' + r.device_name + ' -> ' + r.state
+      + '，耗时 ' + r.cost_ms + 'ms'
+      + ' <span class="' + (r.metric_ok ? 'dev-ok' : 'dev-bad') + '">'
+      + (r.metric_ok ? '达标' : '超标') + '</span>';
+  }
 }
 
 /* ================= 工业智能体 ================= */
@@ -1482,6 +1761,7 @@ loadKnowledge();
 loadKbStat();
 loadAgentCaps();
 loadAgStat();
+loadDevices();
 connectWS();
 refreshStatus();
 setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
@@ -1490,6 +1770,7 @@ setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次
 setInterval(loadKbStat, 15000);    // 知识库统计每 15 秒刷新一次
+setInterval(loadDevices, 5000);    // 设备在线状态每 5 秒刷新
 </script>
 </body>
 </html>

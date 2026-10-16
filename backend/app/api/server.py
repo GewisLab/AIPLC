@@ -15,15 +15,30 @@
 """
 
 import logging
+import time
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 from backend.app.device import config
-from backend.app.device.modbus_client import ModbusError, device_client
+from backend.app.device.device_profile import (
+    ROLE_PLC,
+    ROLE_ROBOT,
+    ROLE_SENSOR,
+    DeviceProfile,
+    describe_profiles,
+    profile_store,
+)
+from backend.app.device.modbus_client import (
+    ModbusDeviceClient,
+    ModbusError,
+    device_client,
+    device_manager,
+    describe_connection,
+)
 from backend.app.services.data_service import data_service
 
 # 配置日志格式，便于排查现场问题
@@ -123,6 +138,304 @@ async def latest():
 async def status():
     """取连接状态、采集频率、操作耗时等运行指标。"""
     return data_service.get_status()
+
+
+# ================= 设备档案与连接管理接口 =================
+# 对应官方 2.2.2：「支持手动输入设备 IP 地址，一键建立/断开通信连接」
+# 对应官方 2.2.3：「支持同时连接至少 3 台工业设备」
+
+def _resolve_profile(pid: str):
+    """
+    按 id 取档案，失败时按「名称精确匹配」兜底。
+
+    为什么需要兜底：档案 id 会出现在 URL 路径里，
+    如果 id 含中文或特殊字符，浏览器/客户端可能没做URL 编码，
+    接口就会找不到。现场时间宝贵，不能因为编码问题就调不通——
+    所以按名称再找一次，兼容「人工输入设备名」的场景。
+    """
+    p = profile_store.get(pid)
+    if p is not None:
+        return p
+    target = pid.strip()
+    for item in profile_store.list_all():
+        if item.name == target or item.id.lower() == target.lower():
+            return item
+    return None
+
+
+class ProfileRequest(BaseModel):
+    """设备档案请求体（新增/修改设备档案）。"""
+    name: str                    # 设备名称
+    host: str = "127.0.0.1"      # IP 地址或主机名
+    port: int = 502# Modbus TCP 端口
+    slave_id: int = 1            # 从站号 1~247
+    role: str = "plc"            # plc / robot / sensor
+    model: str = "siemens_s7_1200"   # 型号 key
+    byte_order: str = "ABCD"     # REAL 字节序
+    address_map: Optional[dict] = None   # 寄存器映射，缺省用默认
+    enabled: bool = True         # 是否参与调度
+    note: str = ""               # 备注
+
+
+class ConnectRequest(BaseModel):
+    """连接指定设备的请求体。"""
+    profile_id: Optional[str] = None      # 空=当前档案
+    host: Optional[str] = None            # 直接指定 IP（临时连一台）
+    port: Optional[int] = None
+    slave_id: Optional[int] = None
+
+
+class PeripheralRequest(BaseModel):
+    """基础外设控制请求体（官方 2.2.2：指示灯开关、风扇启停）。"""
+    device: str                # 外设名：indicator_light / fan
+    on: bool                   # True=开 False=关
+    profile_id: Optional[str] = None   # 空=当前设备
+
+
+class CoordinatedRequest(BaseModel):
+    """多设备协同下发请求体。"""
+    actions: list[dict]         # [{"profile_id":"..","coil":"..","value":true}]
+
+
+@app.get("/api/connection/profiles", summary="设备档案列表")
+async def get_profiles():
+    """
+    列出全部设备档案，含各自IP:端口#站号 与型号。
+
+    官方 2.2.2 要求「手动输入设备 IP」，
+    本系统把它做成「设备档案」而非裸输入框——
+    一个设备一组参数（IP+端口+站号+型号+地址映射），
+    赛前配好锁定，现场点一下就切换。
+    """
+    return describe_profiles()
+
+
+@app.post("/api/connection/profiles", summary="新增/更新设备档案")
+async def upsert_profile(req: ProfileRequest):
+    """
+    新增或更新一条设备档案。
+
+    参数校验失败会返回 400 并带明确原因——
+    现场调试时间宝贵，参数填错要立刻看到，不能等30 秒超时。
+    """
+    try:
+        p = DeviceProfile(
+            name=req.name, host=req.host, port=req.port,
+            slave_id=req.slave_id, role=req.role, model=req.model,
+            byte_order=req.byte_order, address_map=req.address_map,
+            enabled=req.enabled, note=req.note)
+    except ValueError as e:
+        return {"ok": False, "error": f"参数不合法：{e}"}
+
+    existed = profile_store.get(p.id) is not None
+    profile_store.add(p)
+    return {
+        "ok": True,
+        "action": "updated" if existed else "created",
+        "profile": p.to_dict(),
+        "count": profile_store.count(),
+    }
+
+
+@app.delete("/api/connection/profiles/{pid}", summary="删除设备档案")
+async def delete_profile(pid: str):
+    """删除一条档案。至少保留一台，删当前档案会自动切到另一台。"""
+    p = _resolve_profile(pid)
+    if p is None:
+        return {"ok": False, "count": profile_store.count(),
+                "error": f"档案不存在：{pid}"}
+    ok = profile_store.remove(p.id)
+    return {
+        "ok": ok,
+        "count": profile_store.count(),
+        "message": f"已删除设备「{p.name}」" if ok else "删除失败",
+    }
+
+
+@app.post("/api/connection/profiles/{pid}/switch", summary="切换当前设备")
+async def switch_profile(pid: str):
+    """
+    把某个档案设为当前设备（IP/端口/站号随之切换）。
+
+    这就是「手动输入设备 IP」的落点：切换档案 = 换设备。
+    """
+    p = _resolve_profile(pid)
+    if p is None:
+        return {"ok": False, "error": f"档案不存在：{pid}"}
+    profile_store.switch(p.id)
+    return {
+        "ok": True,
+        "profile": p.to_dict(),
+        "current_target": device_client.target,
+    }
+
+
+@app.post("/api/connection/connect", summary="建立通信连接")
+async def connect_device(req: ConnectRequest):
+    """
+    一键建立通信连接。
+
+    两种用法：
+      1. 传 profile_id → 连接该档案对应的设备
+      2. 传 host/port/slave_id → 临时直连一台（现场应急用，不落盘）
+
+    对应官方 2.2.2「一键建立通信连接」。
+    """
+    if req.profile_id is None and req.host is None:
+        # 都没传就用当前档案
+        ok = device_client.connect()
+        return {
+            "ok": ok,
+            "target": device_client.target,
+            "name": device_client.name,
+            "latency": device_client.get_latency_stats(),
+        }
+
+    if req.profile_id:
+        p = _resolve_profile(req.profile_id)
+        if p is None:
+            return {"ok": False, "error": f"档案不存在：{req.profile_id}"}
+        cli = device_manager.client_for(p)
+        ok = cli.connect()
+        return {
+            "ok": ok,
+            "id": p.id,
+            "name": p.name,
+            "target": cli.target,
+            "latency": cli.get_latency_stats(),
+        }
+
+    # 临时直连（不落盘）
+    try:
+        tmp = DeviceProfile(
+            name="临时连接", host=req.host,
+            port=req.port or 502, slave_id=req.slave_id or 1)
+    except ValueError as e:
+        return {"ok": False, "error": f"参数不合法：{e}"}
+    cli = ModbusDeviceClient(tmp)
+    ok = cli.connect()
+    return {
+        "ok": ok,
+        "name": tmp.name,
+        "target": cli.target,
+        "note": "临时连接，未保存为档案",
+        "latency": cli.get_latency_stats(),
+    }
+
+
+@app.post("/api/connection/disconnect", summary="一键断开通信连接")
+async def disconnect_device(all_devices: bool = False):
+    """
+    一键断开通信连接。
+
+    all_devices=True 时断开全部设备，否则只断当前设备。
+
+    对应官方 2.2.2「一键断开通信连接」。
+    断开后可现场演示「通信中断自动恢复 ≤3 秒」。
+    """
+    if all_devices:
+        return {"ok": True, **device_manager.disconnect_all()}
+    device_client.disconnect()
+    return {
+        "ok": True,
+        "target": device_client.target,
+        "name": device_client.name,
+        "message": "已断开，可观察采集页报警与自动重连",
+    }
+
+
+@app.get("/api/connection/status", summary="连接状态总览")
+async def connection_status():
+    """
+    返回连接状态总览：当前设备、档案列表、多设备在线情况。
+
+    前端设备面板渲染这个即可，不用自己拼。
+    """
+    return describe_connection()
+
+
+@app.post("/api/connection/connect-all", summary="连接全部设备")
+async def connect_all_devices():
+    """
+    批量连接全部启用的设备档案。
+
+    对应官方 2.2.3「支持同时连接至少 3 台工业设备」。
+    部分失败也返回，让现场看到是哪台没连上。
+    """
+    return device_manager.connect_all()
+
+
+@app.post("/api/connection/peripheral", summary="基础外设控制")
+async def control_peripheral(req: PeripheralRequest):
+    """
+    控制现场基础外设：指示灯开关、风扇启停。
+
+    对应官方 2.2.2「实现基础外设控制（如语音控制现场指示灯开关、
+    风扇启停）」。写线圈实现，响应 ≤100ms。
+    """
+    valid = ("indicator_light", "fan")
+    if req.device not in valid:
+        return {"ok": False,
+                "error": f"不支持的外设：{req.device}，"
+                         f"仅支持 {'/'.join(valid)}"}
+    try:
+        if req.profile_id:
+            p = profile_store.get(req.profile_id)
+            if p is None:
+                return {"ok": False, "error": f"档案不存在：{req.profile_id}"}
+            cli = device_manager.client_for(p)
+        else:
+            cli = device_client
+
+        t0 = time.perf_counter()
+        if req.device == "indicator_light":
+            cli.set_indicator_light(req.on)
+        else:
+            cli.set_fan(req.on)
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+    except ModbusError as e:
+        return {"ok": False, "error": f"外设控制失败：{e}"}
+
+    return {
+        "ok": True,
+        "device": req.device,
+        "device_name": "指示灯" if req.device == "indicator_light" else "风扇",
+        "state": "ON" if req.on else "OFF",
+        "target": cli.target,
+        "cost_ms": ms,
+        "metric_limit_ms": config.METRIC_CMD_MAX_MS,
+        "metric_ok": ms <= config.METRIC_CMD_MAX_MS,
+    }
+
+
+# ================= 多设备协同接口 =================
+
+@app.get("/api/devices", summary="多设备状态列表")
+async def list_devices():
+    """
+    列出全部设备的在线状态与耗时统计。
+
+    对应官方 2.2.3「支持同时连接至少 3 台工业设备」。
+    """
+    return device_manager.list_status()
+
+
+@app.post("/api/devices/coordinated", summary="多设备协同动作")
+async def coordinated_send(req: CoordinatedRequest):
+    """
+    向多台设备同时下发指令，并测量动作时序误差。
+
+    对应官方 2.2.3「实现多设备协同调度，确保 PLC 与机器人的动作
+    时序精准匹配」，指标为表3「多设备动作时序误差 ≤50ms」。
+    """
+    result = device_manager.coordinated_send(req.actions)
+    return result
+
+
+@app.get("/api/devices/stats", summary="多设备调度统计")
+async def device_stats():
+    """多设备调度统计，含时序误差历史，用于答辩取证。"""
+    return device_manager.get_stats()
 
 
 # ================= 工业控制 AI 智能体接口 =================

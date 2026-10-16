@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from backend.app.device import config
+from backend.app.device.device_profile import profile_store
 from backend.app.device.modbus_client import ModbusError, device_client
 from backend.app.services.diagnostics import diagnostics
 from backend.app.services.storage import storage
@@ -243,9 +244,12 @@ class DataService:
         # 把报警状态并入系统状态，前端一个接口就能拿到全部运行信息
         return {
             "connected": device_client.connected,
-            "protocol": config.HOST and "Modbus TCP",
-            "target": f"{config.HOST}:{config.PORT}",
-            "slave_id": config.SLAVE_ID,
+            "protocol": "Modbus TCP",
+            # Step26：不再写死 config.HOST/PORT，改读当前档案。
+            # 这样用户在页面切档案后，状态栏显示的才是真实连接目标。
+            "target": device_client.target,
+            "device_name": device_client.name,
+            "profile_count": profile_store.count(),
             "sample_hz": round(self._sample_hz, 1),
             "sample_hz_ok": hz_ok,
             "total_samples": self._sample_count,

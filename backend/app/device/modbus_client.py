@@ -1,65 +1,201 @@
 """
-Modbus 设备通信层 —— 封装 pymodbus，提供业务语义方法
+Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
 
 这个文件是「后端」与「现场设备」之间的唯一通道。
 上层业务逻辑（services）和接口层（api）都只调用这里的方法，
 不直接碰 pymodbus，这样将来换协议、换库只改这一个文件。
 
+【Step26 改造说明】
+原版是单例单设备（IP/端口/站号全部读 config.py）。
+为满足官方 2.2.3「支持同时连接至少 3 台工业设备」，改为：
+
+  1. ModbusDeviceClient 去单例化→ 一个实例 = 一台设备，
+     由 DeviceProfile 决定连哪台（IP/端口/站号/地址映射）
+  2. **向后兼容**：模块级仍导出 `device_client`（绑定当前档案），
+     现有 data_service.py 的调用方式一行都不用改
+  3. 新增 DeviceManager 管理多台设备，负责连接、并发指令、时序测量
+
+为什么这样拆：
+  - 单设备逻辑（读写线圈、解码REAL、耗时统计）本来就该复用
+  - 「连哪台」是配置问题，交给档案，不该硬编码在通信层
+  - 向后兼容保证改动不引入回归风险
+
 职责：
   1. 连接管理（连接、断开、重连）
   2. 读传感器：温度 / 电压 / 电流（REAL 双寄存器，自动解码）
-  3. 写控制：机器人启停 / 夹爪闭合（线圈）
+  3. 写控制：机器人启停 / 夹爪闭合 / 指示灯 / 风扇（线圈）
   4. 读物料到位信号
   5. 统计每次操作的耗时，用于验证大赛的三个性能指标
 """
 
 import logging
+import threading
 import time
 from typing import Optional
 
 from backend.app.device import config
 from backend.app.device.codec import decode_real
+from backend.app.device.device_profile import (
+    ROLE_PLC,
+    ROLE_ROBOT,
+    DeviceProfile,
+    describe_profiles,
+    profile_store,
+)
 
 logger = logging.getLogger(__name__)
 
 
+class ModbusError(Exception):
+    """Modbus 通信异常（连接失败、从站返回异常等）。"""
+
+
 class ModbusDeviceClient:
     """
-    Modbus TCP 客户端封装（单例模式）
+    单台设备的 Modbus TCP 客户端。
 
-    用法：
-        client = ModbusDeviceClient()
-        client.connect()
-        data = client.read_sensors()
-        client.write_coil(config.ADDR_ROBOT_RUNNING, True)
-        client.disconnect()
+    一个实例对应一台设备（由DeviceProfile 描述）。
+
+    用法（多设备）：
+        p = DeviceProfile(name="现场PLC", host="192.168.1.10", slave_id=1)
+        cli = ModbusDeviceClient(p)
+        cli.connect()
+        data = cli.read_sensors()
+
+    用法（单设备，向后兼容）：
+        device_client.read_sensors()      # 内部绑定当前档案
     """
 
-    # 类级单例：整个后端共用一个连接，避免反复建链
-    _instance: Optional["ModbusDeviceClient"] = None
+    def __init__(self, profile: Optional[DeviceProfile] = None):
+        """
+        初始化。
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-
-    def __init__(self):
-        """初始化，只跑一次。"""
-        if getattr(self, "_initialized", False):
-            return
+        参数：
+            profile: 设备档案。传None 表示「跟随当前激活档案」，
+                      这样 device_client 会在每次连接时读最新配置，
+                      用户在页面上切换档案后无需重启后端。
+        """
         from pymodbus.client import ModbusTcpClient
 
-        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
-        self._client = ModbusTcpClient(
-            config.HOST, port=config.PORT, timeout=config.TIMEOUT
-        )
+        self._profile = profile            # None = 跟随当前档案
+        self._client: Optional[object] = None
         self._connected = False
-        # 耗时统计：记录最近若干次操作耗时（毫秒）
+        self._lock = threading.Lock()      # 同一设备的操作串行化
         self._latencies: list[float] = []
-        self._initialized = True
-        logger.info("ModbusDeviceClient 初始化完成: %s:%s",
-                    config.HOST, config.PORT)
+        self._connected_target = ""# 记录实际连到哪，便于排查
+        self._rebuild_client(self._resolve_target())
+
+    # ================= 档案解析 =================
+
+    def _resolve_target(self) -> tuple:
+        """
+        解析出实际要连的 (host, port, slave_id)。
+
+        有档案用档案的，没有就读当前激活档案，
+        都没有才退回 config.py 的默认值（保证后端永远能起来）。
+        """
+        if self._profile is not None:
+            p = self._profile
+            return p.host, p.port, p.slave_id
+        cur = profile_store.current()
+        if cur is not None:
+            return cur.host, cur.port, cur.slave_id
+        return config.HOST, config.PORT, config.SLAVE_ID
+
+    def _rebuild_client(self, target: Optional[tuple] = None) -> None:
+        """
+        （重）创建底层 pymodbus 客户端。
+
+        换设备或改IP 后必须重建——pymodbus 的连接参数在构造时固定。
+        """
+        host, port, slave_id = target or self._resolve_target()
+        from pymodbus.client import ModbusTcpClient
+
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
+        self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
+        self._host, self._port, self._slave_id = host, port, slave_id
+        self._connected = False
+        self._connected_target = f"{host}:{port}#{slave_id}"
+
+    # ---------- 档案访问 ----------
+
+    @property
+    def profile(self) -> Optional[DeviceProfile]:
+        """绑定的档案（可能为 None 表示跟随当前档案）。"""
+        return self._profile
+
+    @property
+    def target(self) -> str:
+        """
+        当前连接目标字符串，格式 host:port#slave_id。
+
+        实时从档案解析，而不是读上次连接的缓存——
+        否则用户在页面切换档案后，状态栏会还显示旧设备的目标，
+        现场会以为切换没生效（这是实测踩到的坑）。
+        底层实际用的 host/port/slave_id 见 _host/_port/_slave_id。
+        """
+        host, port, slave_id = self._resolve_target()
+        return f"{host}:{port}#{slave_id}"
+
+    @property
+    def link_target(self) -> str:
+        """
+        底层连接真正建立到的目标（未连接时为上次尝试值）。
+
+        与 target 的区别：target 是「应该连哪」，link_target 是「实际连上了哪」。
+        两者不一致说明连接未成功或尚未重建。
+        """
+        return self._connected_target
+
+    @property
+    def name(self) -> str:
+        """设备显示名。"""
+        if self._profile is not None:
+            return self._profile.name
+        cur = profile_store.current()
+        return cur.name if cur else "未命名设备"
+
+    def _map(self, kind: str, key: str) -> int:
+        """
+        查地址映射。
+
+        优先用绑定档案的映射；没有档案时读当前档案；
+        再不行退回 config.py 默认值（向后兼容兜底）。
+
+        kind: "coils" 或 "holding_regs"
+        key : 业务键名，如 robot_running / temp
+        """
+        p = self._profile
+        if p is None:
+            p = profile_store.current()
+        if p is not None:
+            table = p.address_map.get(kind, {})
+            if key in table:
+                return int(table[key])
+        # 兜底：config.py 的默认地址
+        fallback = {
+            ("coils", "material_arrived"): config.ADDR_MATERIAL_ARRIVED,
+            ("coils", "robot_running"): config.ADDR_ROBOT_RUNNING,
+            ("coils", "gripper_close"): config.ADDR_GRIPPER_CLOSE,
+            ("holding_regs", "temp"): config.ADDR_TEMP,
+            ("holding_regs", "voltage"): config.ADDR_VOLTAGE,
+            ("holding_regs", "current"): config.ADDR_CURRENT,
+        }
+        if (kind, key) in fallback:
+            return fallback[(kind, key)]
+        raise KeyError(f"设备 {self.name} 没有配置 {kind}.{key}")
+
+    def _byte_order(self) -> str:
+        """取该设备的 REAL 字节序。"""
+        p = self._profile
+        if p is None:
+            p = profile_store.current()
+        return p.byte_order if p is not None else config.BYTE_ORDER
 
     # ================= 连接管理 =================
 
@@ -73,24 +209,52 @@ class ModbusDeviceClient:
         if self._connected:
             return True
 
-        ok = self._client.connect()
+        host, port, slave_id = self._resolve_target()
+        # 目标变了（用户切了档案或改了 IP）→ 重建再连
+        if self._connected_target != f"{host}:{port}#{slave_id}":
+            logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
+                        self._connected_target, host, port, slave_id)
+            self._rebuild_client((host, port, slave_id))
+
+        ok = False
+        try:
+            ok = bool(self._client.connect())
+        except Exception as e:
+            logger.error("连接异常 %s：%s", self._connected_target, e)
+            ok = False
+
         self._connected = ok
         if ok:
-            logger.info("已连接到 Modbus 从站 %s:%s", config.HOST, config.PORT)
+            logger.info("已连接设备「%s」%s", self.name, self._connected_target)
         else:
             logger.error(
-                "连接失败 %s:%s —— 请确认："
-                "1) 从站模拟器是否已启动；"
-                "2) 端口是否为 %s；3) 防火墙是否拦截",
-                config.HOST, config.PORT, config.PORT
-            )
+                "连接失败 %s（设备：%s）—— 请确认："
+                "1) 从站是否已启动（双击 1_start_slave.bat）；"
+                "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
+                self._connected_target, self.name)
         return ok
 
     def disconnect(self) -> None:
         """断开连接，释放 socket。"""
-        self._client.close()
+        try:
+            if self._client is not None:
+                self._client.close()
+        except Exception:
+            pass
         self._connected = False
-        logger.info("已断开与 Modbus 从站的连接")
+        logger.info("已断开设备「%s」%s", self.name, self._connected_target)
+
+    def switch_profile(self, profile: DeviceProfile) -> bool:
+        """
+        换一台设备（先断后连）。
+
+        这是「切换当前档案」的底层实现：
+        页面点「连接」时调用，后端无需重启即可换设备。
+        """
+        self.disconnect()
+        self._profile = profile
+        self._rebuild_client((profile.host, profile.port, profile.slave_id))
+        return self.connect()
 
     @property
     def connected(self) -> bool:
@@ -133,8 +297,8 @@ class ModbusDeviceClient:
         """
         一次读取三个传感器值（温度/电压/电流）。
 
-        实现方式：一次 FC03 读 6 个寄存器，再按REAL 规则拆成三组。
-        好处：只用1 个报文就能拿全三个值，减少通信次数、满足高频采集指标。
+        实现方式：一次 FC03 读 6 个寄存器，再按 REAL 规则拆成三组。
+        好处：只用 1 个报文就能拿全三个值，减少通信次数、满足高频采集指标。
 
         返回：
             {"temp_1": 25.5, "voltage_1": 220.0, "current_1": 3.75}
@@ -142,27 +306,38 @@ class ModbusDeviceClient:
             连接失败或 Modbus 异常时抛 ModbusError
         """
         if not self._ensure_connected():
-            raise ModbusError("未连接到从站，无法读取传感器")
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读取传感器")
 
-        # 一次读 6 个寄存器：HR0~1 温度、HR2~3 电压、HR4~5 电流
-        rr = self._timed(
-            self._client.read_holding_registers,
-            address=config.ADDR_TEMP, count=6, device_id=config.SLAVE_ID
-        )
-        regs = rr.registers
+        addr_t = self._map("holding_regs", "temp")
+        addr_v = self._map("holding_regs", "voltage")
+        addr_c = self._map("holding_regs", "current")
 
-        return {
-            "temp_1": round(decode_real(
-                regs[config.ADDR_TEMP: config.ADDR_TEMP + 2],
-                config.BYTE_ORDER), 2),
-            "voltage_1": round(decode_real(
-                regs[config.ADDR_VOLTAGE: config.ADDR_VOLTAGE + 2],
-                config.BYTE_ORDER), 2),
-            "current_1": round(decode_real(
-                regs[config.ADDR_CURRENT: config.ADDR_CURRENT + 2],
-                config.BYTE_ORDER), 2),
-            "raw_registers": regs,
-        }
+        # 三项必须连续才能一次读完；若被映射成不连续地址则退化为分开读
+        if addr_v == addr_t + 2 and addr_c == addr_v + 2:
+            rr = self._timed(
+                self._client.read_holding_registers,
+                address=addr_t, count=6, device_id=self._slave_id)
+            regs = rr.registers
+            bo = self._byte_order()
+            return {
+                "temp_1": round(decode_real(regs[addr_t:addr_t + 2], bo), 2),
+                "voltage_1": round(decode_real(
+                    regs[addr_v - addr_t:addr_v - addr_t + 2], bo), 2),
+                "current_1": round(decode_real(
+                    regs[addr_c - addr_t:addr_c - addr_t + 2], bo), 2),
+                "raw_registers": regs,
+            }
+
+        # 非连续映射：分三次读（慢一点但正确）
+        out = {}
+        for key, addr in (("temp_1", addr_t), ("voltage_1", addr_v),
+                          ("current_1", addr_c)):
+            rr = self._timed(
+                self._client.read_holding_registers,
+                address=addr, count=2, device_id=self._slave_id)
+            out[key] = round(
+                decode_real(rr.registers[:2], self._byte_order()), 2)
+        return out
 
     # ================= 读物料信号 =================
 
@@ -173,13 +348,12 @@ class ModbusDeviceClient:
         返回 True 表示物料已到位。
         """
         if not self._ensure_connected():
-            raise ModbusError("未连接到从站，无法读取物料信号")
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读取物料信号")
 
         rr = self._timed(
             self._client.read_coils,
-            address=config.ADDR_MATERIAL_ARRIVED, count=1,
-            device_id=config.SLAVE_ID
-        )
+            address=self._map("coils", "material_arrived"), count=1,
+            device_id=self._slave_id)
         return bool(rr.bits[0])
 
     # ================= 写控制 =================
@@ -189,27 +363,48 @@ class ModbusDeviceClient:
         写单个线圈（FC05）。
 
         参数：
-            address : 线圈地址，取 config.ADDR_ROBOT_RUNNING / ADDR_GRIPPER_CLOSE
+            address : 线圈地址
             value   : True=ON， False=OFF
         返回：True 表示写成功
         """
         if not self._ensure_connected():
-            raise ModbusError("未连接到从站，无法写线圈")
+            raise ModbusError(f"未连接到设备「{self.name}」，无法写线圈")
 
         self._timed(
             self._client.write_coil,
-            address=address, value=value, device_id=config.SLAVE_ID
-        )
-        logger.info("写线圈 address=%s -> %s", address, value)
+            address=address, value=value, device_id=self._slave_id)
+        logger.info("设备「%s」写线圈 address=%s -> %s",
+                    self.name, address, value)
         return True
+
+    def write_coil_named(self, key: str, value: bool) -> bool:
+        """
+        按业务名写线圈（走该设备的地址映射）。
+
+        比直接给地址更安全：换设备时地址映射变了，
+        但业务名 robot_running 不变，调用方不用改。
+        """
+        return self.write_coil(self._map("coils", key), value)
 
     def set_robot_running(self, running: bool) -> bool:
         """机器人启停。指标：指令下发 <=100ms。"""
-        return self.write_coil(config.ADDR_ROBOT_RUNNING, running)
+        return self.write_coil_named("robot_running", running)
 
     def set_gripper_close(self, closed: bool) -> bool:
         """夹爪闭合 / 张开。"""
-        return self.write_coil(config.ADDR_GRIPPER_CLOSE, closed)
+        return self.write_coil_named("gripper_close", closed)
+
+    def set_indicator_light(self, on: bool) -> bool:
+        """
+        现场指示灯开关（官方 2.2.2 基础外设控制）。
+        """
+        return self.write_coil_named("indicator_light", on)
+
+    def set_fan(self, on: bool) -> bool:
+        """
+        风扇启停（官方 2.2.2 基础外设控制）。
+        """
+        return self.write_coil_named("fan", on)
 
     # ================= 性能统计 =================
 
@@ -251,9 +446,272 @@ class ModbusDeviceClient:
         }
 
 
-class ModbusError(Exception):
-    """Modbus 通信异常（连接失败、从站返回异常等）。"""
+# ============================================================
+# 多设备管理器（官方 2.2.3：同时连接至少 3 台工业设备）
+# ============================================================
+class DeviceManager:
+    """
+    管理多台设备的连接与协同调度。
+
+    为什么需要它：
+    官方 2.2.3 要求「支持同时连接至少 3 台工业设备（PLC、机器人、传感器），
+    实现多设备协同调度，确保 PLC 与机器人的动作时序精准匹配」。
+
+    这两件事分别对应：
+      - connect_all()          至少 3 台同时在线
+      - coordinated_send()     多设备动作时序误差 <=50ms
+
+    线程安全：每个设备有自己的锁，不会互相阻塞。
+    """
+
+    def __init__(self):
+        self._clients: dict[str, ModbusDeviceClient] = {}
+        self._lock = threading.Lock()
+        self._stats = {
+            "connect_ok": 0,
+            "connect_fail": 0,
+            "coordinated_total": 0,
+            "timing_errors": [],
+        }
+
+    # ---------- 连接管理 ----------
+
+    def client_for(self, profile: DeviceProfile) -> ModbusDeviceClient:
+        """取（或建）某台设备的客户端。同档案复用同一实例。"""
+        with self._lock:
+            cli = self._clients.get(profile.id)
+            if cli is None:
+                cli = ModbusDeviceClient(profile)
+                self._clients[profile.id] = cli
+            return cli
+
+    def connect_all(self) -> dict:
+        """
+        连接全部启用的设备档案。
+
+        返回每台设备的连接结果——哪怕部分失败也继续，
+        这样现场能看到「哪台没连上」而不是笼统的「连接失败」。
+        """
+        results = []
+        for p in profile_store.enabled_profiles():
+            t0 = time.perf_counter()
+            cli = self.client_for(p)
+            ok = cli.connect()
+            ms = round((time.perf_counter() - t0) * 1000, 2)
+            if ok:
+                self._stats["connect_ok"] += 1
+            else:
+                self._stats["connect_fail"] += 1
+            results.append({
+                "id": p.id,
+                "name": p.name,
+                "role": p.role,
+                "target": cli.target,
+                "connected": ok,
+                "connect_ms": ms,
+                "latency": cli.get_latency_stats(),
+            })
+            # 串行连接会拖慢首屏，且工业现场不建议同时冲击多台设备
+            # 逐台连接日志更清晰，便于排查是哪台卡住
+        ok_count = sum(1 for r in results if r["connected"])
+        logger.info("批量连接完成：%d/%d 台在线", ok_count, len(results))
+        return {
+            "total": len(results),
+            "connected": ok_count,
+            "meets_min": ok_count >= 3,
+            "devices": results,
+        }
+
+    def disconnect_all(self) -> dict:
+        """断开全部设备（一键断开，官方 2.2.2 要求）。"""
+        count = 0
+        with self._lock:
+            clients = list(self._clients.values())
+        for cli in clients:
+            if cli.connected:
+                cli.disconnect()
+                count += 1
+        logger.info("已断开 %d 台设备", count)
+        return {"disconnected": count}
+
+    def list_status(self) -> dict:
+        """
+        列出所有设备的在线状态 + 耗时统计。
+
+        前端设备面板直接渲染这个，前端不用自己算。
+        """
+        items = []
+        with self._lock:
+            clients = dict(self._clients)
+        for p in profile_store.list_all():
+            cli = clients.get(p.id)
+            if cli is None:
+                items.append({
+                    "id": p.id, "name": p.name, "role": p.role,
+                    "target": f"{p.host}:{p.port}#{p.slave_id}",
+                    "model": p.model,
+                    "enabled": p.enabled,
+                    "connected": False,
+                    "latency": {"avg_ms": 0, "max_ms": 0, "count": 0},
+                })
+            else:
+                items.append({
+                    "id": p.id, "name": p.name, "role": p.role,
+                    "target": cli.target, "model": p.model,
+                    "enabled": p.enabled,
+                    "connected": cli.connected,
+                    "latency": cli.get_latency_stats(),
+                })
+        ok = sum(1 for i in items if i["connected"])
+        return {
+            "total": len(items),
+            "connected": ok,
+            "min_required": 3,
+            "meets_min": ok >= 3,
+            "requirement_desc": "官方 2.2.3：同时连接至少 3 台工业设备",
+            "devices": items,
+        }
+
+    # ---------- 多设备协同（时序指标） ----------
+
+    def coordinated_send(self, actions: list[dict]) -> dict:
+        """
+        向多台设备同时下发指令，测量动作时序误差。
+
+        官方表3 指标：「多设备动作时序误差 <=50ms」
+        官方 2.2.3：「确保 PLC 与机器人的动作时序精准匹配」
+
+        参数 actions：
+            [{"profile_id": "xxx", "coil": "robot_running", "value": True}, ...]
+
+        实现要点：
+          1. **先连接所有设备**（连接耗时不计入时序误差，
+             因为现场「动作时序」指的是设备收到指令的时间差，
+             不是指令发起的时间差）
+          2. **用同一基准时刻** 逐个下发，记录每台的实际完成时刻
+          3. 时序误差 = 各设备完成时刻的最大值 - 最小值
+
+        这样测出来的误差反映的是「设备间响应离散度」，
+        正是官方要考的东西。
+        """
+        if not actions:
+            return {"ok": False, "error": "没有要下发的指令"}
+
+        # ---- 第1 步：确保所有目标设备在线（不计入时序）----
+        targets = []
+        for a in actions:
+            p = profile_store.get(a.get("profile_id", ""))
+            if p is None:
+                return {"ok": False,
+                        "error": f"设备档案不存在：{a.get('profile_id')}"}
+            cli = self.client_for(p)
+            if not cli.connected and not cli.connect():
+                return {"ok": False,
+                        "error": f"设备「{p.name}」{cli.target} 连接失败"}
+            targets.append((p, cli))
+
+        # ---- 第 2 步：以同一基准时刻下发 ----
+        base = time.perf_counter()
+        marks: list[dict] = []
+        errors: list[str] = []
+        for p, cli in targets:
+            try:
+                addr = cli._map("coils", a["coil"])
+                cli._timed(cli._client.write_coil,
+                           address=addr, value=bool(a["value"]),
+                           device_id=cli._slave_id)
+                marks.append({
+                    "id": p.id,
+                    "name": p.name,
+                    "role": p.role,
+                    "coil": a["coil"],
+                    "value": bool(a["value"]),
+                    "at_ms": round((time.perf_counter() - base) * 1000, 3),
+                })
+            except Exception as e:
+                errors.append(f"{p.name}: {e}")
+
+        # ---- 第 3 步：算时序误差 ----
+        if len(marks) >= 2:
+            times = [m["at_ms"] for m in marks]
+            spread = max(times) - min(times)
+        else:
+            spread = 0.0
+
+        self._stats["coordinated_total"] += 1
+        self._stats["timing_errors"].append(round(spread, 3))
+        if len(self._stats["timing_errors"]) > 100:
+            self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
+
+        logger.info("多设备协同下发 %d 台，时序误差 %.3fms", len(marks), spread)
+        return {
+            "ok": not errors,
+            "devices": marks,
+            "device_count": len(marks),
+            "timing_spread_ms": round(spread, 3),
+            "limit_ms": 50,
+            "meets_limit": spread <= 50,
+            "errors": errors,
+            "metric_desc": "官方表3：多设备动作时序误差 <=50ms",
+        }
+
+    def get_stats(self) -> dict:
+        """调度统计，供答辩取证。"""
+        errs = self._stats["timing_errors"]
+        return {
+            "connect_ok": self._stats["connect_ok"],
+            "connect_fail": self._stats["connect_fail"],
+            "coordinated_total": self._stats["coordinated_total"],
+            "timing_last_ms": errs[-1] if errs else None,
+            "timing_max_ms": max(errs) if errs else None,
+            "timing_avg_ms": round(sum(errs) / len(errs), 3) if errs else None,
+            "limit_ms": 50,
+            "all_within_limit": all(e <= 50 for e in errs) if errs else None,
+        }
 
 
-# 模块级单例，供全项目复用
+# ============================================================
+# 模块级导出
+# ============================================================
+# 单设备客户端（向后兼容：现有代码一行不用改）
+#绑定 profile=None → 每次连接时读「当前激活档案」，
+#   所以页面上切换档案后无需重启后端。
 device_client = ModbusDeviceClient()
+
+# 多设备管理器
+device_manager = DeviceManager()
+
+
+def describe_connection() -> dict:
+    """
+    给前端 / 答辩用的连接信息结构化描述。
+
+    含当前连接目标、档案列表、多设备在线情况。
+    """
+    cur = profile_store.current()
+    return {
+        "protocol": "Modbus TCP",
+        "current_target": device_client.target,
+        "current_name": device_client.name,
+        "current_profile": cur.to_dict() if cur else None,
+        "connected": device_client.connected,
+        "latency": device_client.get_latency_stats(),
+        "profiles": describe_profiles(),
+        "devices": device_manager.list_status(),
+    }
+
+
+# 从device_profile 导入的常量在此转出，方便上层统一引用
+__all__ = [
+    "ModbusDeviceClient",
+    "ModbusError",
+    "DeviceManager",
+    "device_client",
+    "device_manager",
+    "describe_connection",
+    "ROLE_PLC",
+    "ROLE_ROBOT",
+    "DeviceProfile",
+    "profile_store",
+    "describe_profiles",
+]

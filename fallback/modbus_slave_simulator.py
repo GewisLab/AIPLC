@@ -38,12 +38,36 @@ from pymodbus.datastore import (
 # ============ 唯一地址标准（禁止与此处冲突）============
 HOST = "127.0.0.1"
 PORT = 502          # 502 若被 Modbus Slave 占用则用 1502，并同步更新 AGENTS.md
-SLAVE_ID = 1
 
 BYTE_ORDER = "ABCD"
 
 # 各区大小
 COUNT = 10000
+
+# ============ 多从站配置（Step26 新增）============
+# 官方 2.2.3 要求「支持同时连接至少 3 台工业设备」。
+# Modbus TCP 的标准做法是同一端口挂多个从站号（unit_id），
+# 与现场「一台 PLC 一个 IP」等价：现场把host 改掉即可，本机用站号区分。
+#
+# 三台设备模拟官方点名的三类设备，各给不同初值——
+# 这样在页面上能一眼看出「读到的是哪台设备」，不会串号。
+SLAVE_DEVICES = {
+    1: {
+        "name": "PLC 控制单元",
+        "temp": 25.0, "volt": 220.0, "curr": 3.5,
+        "material": 1,
+    },
+    2: {
+        "name": "工业机器人",
+        "temp": 32.0, "volt": 219.0, "curr": 5.8,
+        "material": 0,
+    },
+    3: {
+        "name": "传感器单元",
+        "temp": 28.0, "volt": 221.0, "curr": 2.4,
+        "material": 1,
+    },
+}
 
 
 def encode_real(value, order=BYTE_ORDER):
@@ -55,47 +79,59 @@ def encode_real(value, order=BYTE_ORDER):
 
 def main():
     print("=" * 62)
-    print("本地 Modbus 从站模拟器（pymodbus 版，全功能码）")
+    print("本地 Modbus 从站模拟器（pymodbus 版，全功能码+ 多从站）")
     print("=" * 62)
-    print(f"监听: {HOST}:{PORT}   从站 ID: {SLAVE_ID}   字节序: {BYTE_ORDER}")
+    print(f"监听: {HOST}:{PORT}   从站数: {len(SLAVE_DEVICES)}   "
+          f"字节序: {BYTE_ORDER}")
     print()
     print("支持功能码: FC01/02/03/04/05/06/15/16")
-    print("地址表:")
+    print("地址表（每台从站相同）:")
     print("  Coil 0     读  material_arrived 物料到位")
     print("  Coil 1     写  robot_running    机器人启停")
     print("  Coil 2     写  gripper_close    夹爪闭合")
+    print("  Coil 3     写  indicator_light  现场指示灯")
+    print("  Coil 4     写  fan              风扇")
     print("  HR 0~1读  temp_1     温度 C")
     print("  HR 2~3         voltage_1  电压 V")
     print("  HR 4~5         current_1  电流 A")
     print()
+    print("各从站初始值（便于确认没串号）:")
+    for sid, cfg in SLAVE_DEVICES.items():
+        print(f"  从站 {sid} {cfg['name']:14} "
+              f"temp={cfg['temp']}C  volt={cfg['volt']}V  "
+              f"curr={cfg['curr']}A  material={cfg['material']}")
+    print()
 
-    # ---------- 构造设备与四个数据区 ----------
+    # ---------- 构造每台设备与四个数据区 ----------
     # 注意：ModbusSequentialDataBlock 的起始地址会内部 -1，
     #      所以想从地址 0 开始必须传 1，传 0 会触发 "0 <= address < 65535" 报错。
     # 四区分别对应：线圈(FC01,05,15) / 离散输入(FC02) / 保持寄存器(FC03,06,16) / 输入寄存器(FC04)
     #
     # 关键：初值必须在构造时就写进列表。服务器启动时会对上下文做 deepcopy，
     #      之后再改原对象的values 不会影响服务器读到的那份副本。
-    init_hr = [0] * COUNT
-    init_hr[0:6] = encode_real(25.0) + encode_real(220.0) + encode_real(3.5)
-    init_di = [0] * COUNT
-    init_di[0] = 1# 物料到位信号，初始为 1
+    devices_ctx = {}
+    for sid, cfg in SLAVE_DEVICES.items():
+        init_hr = [0] * COUNT
+        init_hr[0:6] = (encode_real(cfg["temp"])
+                        + encode_real(cfg["volt"])
+                        + encode_real(cfg["curr"]))
+        init_di = [0] * COUNT
+        init_di[0] = cfg["material"]
+        init_co = [0] * COUNT
+        init_co[0] = cfg["material"]
 
-    coils = ModbusSequentialDataBlock(1, [0] * COUNT)
-    discrete_inputs = ModbusSequentialDataBlock(1, init_di)
-    holding_regs = ModbusSequentialDataBlock(1, init_hr)
-    input_regs = ModbusSequentialDataBlock(1, list(init_hr))
+        devices_ctx[sid] = ModbusDeviceContext(
+            di=ModbusSequentialDataBlock(1, init_di),
+            co=ModbusSequentialDataBlock(1, init_co),
+            hr=ModbusSequentialDataBlock(1, init_hr),
+            ir=ModbusSequentialDataBlock(1, list(init_hr)),
+        )
 
-    device_ctx = ModbusDeviceContext(
-        di=discrete_inputs,
-        co=coils,
-        hr=holding_regs,
-        ir=input_regs,
-    )
-    server_ctx = ModbusServerContext(devices={SLAVE_ID: device_ctx}, single=True)
+    server_ctx = ModbusServerContext(devices=devices_ctx, single=True)
 
-    print("[初始化] temp=25.0C  voltage=220.0V  current=3.5A 已写入 HR 0~5")
-    print(f"[初始化] material_arrived=1 已写入 Coil 0")
+    print(f"[初始化] {len(devices_ctx)} 台从站已就绪，"
+          f"温压流初值各自不同（见上表）")
+    print(f"[初始化] material_arrived 已写入各从站 Coil 0")
     print()
 
     # ---------- 后台线程：模拟传感器波动 ----------
@@ -116,6 +152,9 @@ def main():
         模拟传感器数据波动，让实时曲线看起来像真的在工作。
         温度在 25 度附近缓慢上下浮动，电压电流做小幅正弦波动。
         写入空闲区 HR 8~13，不干扰地址表。
+
+        Step26：每台从站各写一份波动值（相位错开），
+        这样页面上三台设备的曲线形状不同，能直观看出不是同一台。
         """
         from pymodbus.client import ModbusTcpClient
 
@@ -127,15 +166,18 @@ def main():
         t = 0.0
         while not stop_flag["stop"]:
             t += 0.5
-            temp = 25.0 + 3.0 * math.sin(t / 10.0)
-            volt = 220.0 + 2.0 * math.sin(t / 5.0)
-            curr = 3.5 + 0.8 * math.sin(t / 3.0)
-            # 一次写全6 个寄存器：温度2 + 电压2 + 电流2，
-            # 不能拆成两次写，否则两次之间读数会错位。
-            regs = (encode_real(temp) + encode_real(volt)
-                    + encode_real(curr))
             try:
-                writer.write_registers(FLUCT_ADDR, regs, device_id=SLAVE_ID)
+                for idx, (sid, cfg) in enumerate(SLAVE_DEVICES.items()):
+                    # 相位按从站序号错开，三台曲线形状不同
+                    ph = t + idx * 3.0
+                    temp = cfg["temp"] + 3.0 * math.sin(ph / 10.0)
+                    volt = cfg["volt"] + 2.0 * math.sin(ph / 5.0)
+                    curr = cfg["curr"] + 0.8 * math.sin(ph / 3.0)
+                    # 一次写全 6 个寄存器：温度2 + 电压2 + 电流2，
+                    # 不能拆成两次写，否则两次之间读数会错位。
+                    regs = (encode_real(temp) + encode_real(volt)
+                            + encode_real(curr))
+                    writer.write_registers(FLUCT_ADDR, regs, device_id=sid)
             except Exception:
                 break
             time.sleep(0.5)
