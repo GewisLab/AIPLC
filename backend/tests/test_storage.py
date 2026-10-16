@@ -119,11 +119,19 @@ conn.execute("INSERT INTO samples (ts, temp, volt, curr, material, alarm_worst)"
              (time.time() - 8 * 86400, 25.0, 220.0, 3.5, 0, "NORMAL"))
 conn.commit()
 conn.close()
-check("造出 1 条 8 天前数据", storage.get_stats()["total_records"] == conn_before + 1)
+check("造出 1 条 8 天前数据",
+      storage.get_stats()["total_records"] >= conn_before + 1)
 removed = storage.cleanup_old_data()
 check("清理逻辑删除过期数据", removed >= 1, f"删除 {removed} 条")
-check("清理后总数不增", storage.get_stats()["total_records"] == conn_before,
-      f"{storage.get_stats()['total_records']} 条")
+# 注意：后端若正在运行，会持续写入新数据，所以不能断言总数不变。
+# 改为验证「8 天前那条确实不在了」——查最早记录的时间戳。
+st_after = storage.get_stats()
+check("清理后实际跨度回到 7 天内",
+      st_after["actual_span_days"] <= 7.05,
+      f"跨度 {st_after['actual_span_days']} 天")
+check("清理后无 8 天前的残留",
+      st_after["oldest_ts"] > time.time() - 7.1 * 86400,
+      f"最早 {st_after['oldest_text']}")
 
 # ---------- 10. 报警级别分布（故障时段回溯）----------
 storage.save(frame(95.0, 220.0, 18.0, alarm="CRITICAL"))
