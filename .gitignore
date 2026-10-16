@@ -30,3 +30,9 @@ docs/_pdf_text.txt
 
 # 系统快捷方式（无关项目文件）
 *.lnk
+
+# 运行期生成的数据库（不要入库）
+data/
+*.db
+*.db-wal
+*.db-shm

@@ -136,6 +136,22 @@ PAGE_HTML = """<!DOCTYPE html>
   .alarm-bar.lv2 .alarm-count{background:#f97316}
   .alarm-bar.lv3 .alarm-count{background:#fff;color:#dc2626}
 
+  /* 历史曲线区块 */
+  .hist-ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .range-btn{
+    padding:5px 12px; border:1px solid var(--border); border-radius:6px;
+    background:#fff; cursor:pointer; font-size:12px; font-family:inherit;
+    color:var(--text); transition:all .2s;
+  }
+  .range-btn.on{background:var(--primary);border-color:var(--primary);color:#fff}
+  .range-btn:hover{border-color:var(--primary)}
+  .hist-stat{
+    font-size:12px; color:var(--muted); margin-top:8px;
+    display:flex; gap:16px; flex-wrap:wrap;
+  }
+  .hist-stat b{color:var(--text)}
+  canvas.hist{height:180px}
+
   /* 报警条目 */
   .alarm-item{
     border-left:4px solid var(--border); border-radius:6px;
@@ -227,6 +243,52 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
   </div>
   <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>历史曲线</h2>
+    <div class="hist-ctl">
+      <button class="range-btn on" onclick="loadHistory(1)" id="rb1">1 小时</button>
+      <button class="range-btn" onclick="loadHistory(24)" id="rb24">24 小时</button>
+      <button class="range-btn" onclick="loadHistory(168)" id="rb168">7 天</button>
+      <button class="range-btn" onclick="exportCsv()" style="margin-left:auto">导出 CSV</button>
+    </div>
+    <canvas id="cHistTemp" class="hist" height="180"></canvas>
+    <canvas id="cHistCurr" class="hist" height="180"></canvas>
+    <div class="hist-stat">
+      <span>数据点数 <b id="hPoints">0</b></span>
+      <span>查询耗时 <b id="hMs">--</b></span>
+      <span>已存时长 <b id="hSpan">--</b></span>
+      <span>数据库 <b id="hSize">--</b></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>存储状态</h2>
+    <div class="metric">
+      保留期<b id="stRetention">--</b> 天
+      <span id="stRetentionOk"></span>
+    </div>
+    <div class="metric">
+      已存记录 <b id="stRecords">--</b> 条
+    </div>
+    <div class="metric">
+      最早数据 <b id="stOldest">--</b>
+    </div>
+    <div class="metric">
+      最新数据 <b id="stNewest">--</b>
+    </div>
+    <div class="metric">
+      存储频率 <b id="stRate">--</b> Hz
+    </div>
+    <div class="metric" style="margin-top:8px">
+      故障时段分布 <b id="stAlarms">--</b>
+    </div>
+    <div class="metric">
+      丢弃条数 <b id="stDropped">0</b>
+    </div>
+  </div>
 </div>
 
 <div class="grid">
@@ -631,6 +693,161 @@ async function resetAlarms(){
   }catch(e){ addLog('清空失败：' + e, false); }
 }
 
+/* ================= 历史曲线与存储 ================= */
+let histRange = 1;         // 当前查看的时间范围（小时）
+
+/* 画带时间轴的历史曲线。
+   与实时曲线的区别：x 轴是时间戳，要显示成 HH:MM 而不是序号。*/
+function drawHistChart(canvasId, pts, key, color, unit){
+  const c = document.getElementById(canvasId);
+  if(!c) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = 180;
+  c.width = w * dpr; c.height = h * dpr;
+  const ctx = c.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const vals = pts.map(p => p[key]).filter(v => v !== null && v !== undefined);
+  if(vals.length < 2){
+    ctx.fillStyle = '#9ca3af'; ctx.font = '12px sans-serif';
+    ctx.fillText('暂无数据', w/2 - 30, h/2);
+    return;
+  }
+
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if(max - min < 1e-6){ min -= 1; max += 1; }
+  const pad = (max - min) * 0.12; min -= pad; max += pad;
+
+  const t0 = pts[0].ts, t1 = pts[pts.length-1].ts;
+  const span = Math.max(t1 - t0, 1);
+  const PAD_L = 44, PAD_B = 20;      // 左侧留Y轴标签，底部留时间标签
+  const plotW = w - PAD_L - 6, plotH = h - PAD_B - 8;
+
+  // 横向网格 + Y 轴刻度
+  ctx.strokeStyle = '#eef1f5'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#9ca3af'; ctx.font = '10px sans-serif';
+  ctx.textAlign = 'right';
+  for(let i = 0; i <= 4; i++){
+    const v = max - (max - min) * i / 4;
+    const y = 8 + plotH * i / 4;
+    ctx.beginPath(); ctx.moveTo(PAD_L, y); ctx.lineTo(w - 6, y); ctx.stroke();
+    ctx.fillText(v.toFixed(1), PAD_L - 4, y + 3);
+  }
+
+  // X 轴时间标签（最多 4 个，避免拥挤）
+  ctx.textAlign = 'center';
+  const nLab = Math.min(4, pts.length);
+  for(let i = 0; i < nLab; i++){
+    const idx = Math.floor(i * (pts.length - 1) / Math.max(nLab - 1, 1));
+    const ts = pts[idx].ts;
+    const x = PAD_L + plotW * idx / (pts.length - 1);
+    const spanH = histRange;
+    let label;
+    if(spanH >= 24){
+      const d = new Date(ts * 1000);
+      label = (d.getMonth()+1) + '/' + d.getDate() + ' '
+              + String(d.getHours()).padStart(2,'0') + ':'
+              + String(d.getMinutes()).padStart(2,'0');
+    } else {
+      label = new Date(ts*1000).toLocaleTimeString('zh-CN',
+                    {hour12:false, hour:'2-digit', minute:'2-digit'});
+    }
+    ctx.fillStyle = '#9ca3af';
+    ctx.fillText(label, x, h - 5);
+  }
+
+  // 曲线 + 报警区间标注
+  ctx.save();
+  ctx.beginPath(); ctx.rect(PAD_L, 8, plotW, plotH); ctx.clip();
+
+  // 把报警发生的时段用浅红底标出来，一眼看出故障窗口
+  const LV = {CRITICAL:'#dc2626', WARNING:'#f97316', HINT:'#eab308'};
+  let segStart = -1;
+  for(let i = 0; i < pts.length; i++){
+    const lv = pts[i].alarm_worst;
+    const bad = lv && lv !== 'NORMAL';
+    if(bad && segStart < 0) segStart = i;
+    if((!bad || i === pts.length-1) && segStart >= 0){
+      const x1 = PAD_L + plotW * segStart / (pts.length - 1);
+      const x2 = PAD_L + plotW * i / (pts.length - 1);
+      ctx.fillStyle = (pts[segStart].alarm_worst === 'CRITICAL'
+                        ? 'rgba(220,38,38,.12)'
+                        : 'rgba(249,115,22,.12)');
+      ctx.fillRect(x1, 8, Math.max(x2 - x1, 2), plotH);
+      segStart = -1;
+    }
+  }
+
+  ctx.strokeStyle = color; ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  let started = false;
+  pts.forEach((p, i) => {
+    const v = p[key];
+    if(v === null || v === undefined) return;
+    const x = PAD_L + plotW * i / (pts.length - 1);
+    const y = 8 + plotH * (1 - (v - min) / (max - min));
+    started ? ctx.lineTo(x, y) : (ctx.moveTo(x, y), started = true);
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // 单位标注
+  ctx.fillStyle = color; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(unit, PAD_L + 2, 8);
+}
+
+async function loadHistory(hours){
+  histRange = hours;
+  // 按钮高亮
+  [1,24,168].forEach(h => {
+    const b = document.getElementById('rb' + h);
+    if(b) b.className = 'range-btn' + (h === hours ? ' on' : '');
+  });
+  try{
+    const d = await (await fetch(`/api/history?hours=${hours}&limit=3000`)).json();
+    if(d.error){
+      document.getElementById('hPoints').textContent = '查询失败';
+      return;
+    }
+    const pts = d.points || [];
+    drawHistChart('cHistTemp', pts, 'temp', '#2563eb', '温度 ℃');
+    drawHistChart('cHistCurr', pts, 'curr', '#d97706', '电流 A');
+    document.getElementById('hPoints').textContent = d.count;
+    document.getElementById('hMs').textContent = d.elapsed_ms + ' ms';
+    loadStorageStats();
+  }catch(e){ /* 查询失败不阻塞页面 */ }
+}
+
+async function loadStorageStats(){
+  try{
+    const s = await (await fetch('/api/storage/stats')).json();
+    document.getElementById('hSize').textContent = s.db_size_mb + ' MB';
+    document.getElementById('hSpan').textContent = s.actual_span_days + ' 天';
+    document.getElementById('stRetention').textContent = s.retention_days;
+    document.getElementById('stRetentionOk').innerHTML = s.retention_ok
+      ? '<span class="ok">达标</span>' : '<span class="bad">不足</span>';
+    document.getElementById('stRecords').textContent = s.total_records;
+    document.getElementById('stOldest').textContent = s.oldest_text;
+    document.getElementById('stNewest').textContent = s.newest_text;
+    document.getElementById('stRate').textContent = s.sample_rate_hz;
+    document.getElementById('stDropped').textContent = s.dropped;
+    // 故障时段分布
+    const dist = s.alarm_distribution || {};
+    const abnormal = Object.entries(dist)
+      .filter(([k]) => k !== 'NORMAL')
+      .map(([k,v]) => `${k} ${v} 条`);
+    document.getElementById('stAlarms').textContent =
+      abnormal.length ? abnormal.join('，') : '无异常时段';
+  }catch(e){ /* 统计失败不阻塞页面 */ }
+}
+
+function exportCsv(){
+  // 直接跳转下载，浏览器会弹「保存为」
+  window.location.href = `/api/export/csv?hours=${histRange}`;
+  addLog(`导出 ${histRange} 小时历史数据为 CSV`, true);
+}
+
 /* ================= 状态刷新 ================= */
 async function refreshStatus(){
   try{
@@ -746,8 +963,11 @@ loadAddressMap();
 loadAiStatus();
 loadRules();
 loadAlarmHistory();
+loadStorageStats();
 connectWS();
 refreshStatus();
+setTimeout(loadHistory, 800);        // 等首帧数据落库后再查历史
+setInterval(loadHistory, 30000);      // 历史曲线每 30 秒刷新
 setInterval(refreshStatus, 2000);   // 状态每 2 秒刷新一次
 setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次

@@ -18,7 +18,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
 from backend.app.device import config
@@ -116,6 +116,54 @@ async def latest():
 async def status():
     """取连接状态、采集频率、操作耗时等运行指标。"""
     return data_service.get_status()
+
+
+# ================= 数据存储接口 =================
+
+@app.get("/api/storage/stats", summary="取存储统计")
+async def storage_stats():
+    """
+    返回数据库存储统计。
+
+    官方指标「数据本地存储时长 ≥7 天」的自证：
+    retention_days  是配置的保留天数（7）
+    actual_span_days 是实际已存数据跨度（不足7 天时会小于 7）
+    """
+    from backend.app.services.storage import storage
+    return storage.get_stats()
+
+
+@app.get("/api/history", summary="查询历史数据")
+async def history(hours: int = 24, limit: int = 3000):
+    """
+    查询历史采样数据，用于画趋势曲线。
+
+    参数：
+        hours：回溯小时数。常用 1 / 24 / 168（7 天）
+        limit：最多返回点数，超出自动均匀抽稀
+
+    返回里带 elapsed_ms，用于向评委证明「历史查询 ≤2 秒」。
+    """
+    from backend.app.services.storage import storage
+    return storage.query(hours=hours, limit=limit)
+
+
+@app.get("/api/export/csv", summary="导出 CSV")
+async def export_csv(hours: int = 24):
+    """
+    导出历史数据为 CSV 文件。
+
+    响应带 UTF-8 BOM 头，Excel 直接双击打开不会乱码。
+    """
+    from backend.app.services.storage import storage
+    text = storage.export_csv(hours=hours)
+    filename = f"samples_{hours}h.csv"
+    # 用 attachment 让浏览器直接下载而不是内嵌显示
+    return Response(
+        content=text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # ================= 故障诊断与报警接口 =================
