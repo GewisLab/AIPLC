@@ -19,7 +19,7 @@
     所以这里用桩（stub）替换 device_client，精确控制时序。
 
 运行：
-    cd D:\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_motion_integration.py
 """
 

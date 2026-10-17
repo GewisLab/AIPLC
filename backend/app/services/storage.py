@@ -50,7 +50,9 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # ============ 存储参数 ============
-DB_DIR = os.path.join(
+# 数据目录可用 AIPLC_DATA_DIR 覆盖，与设备档案共用同一个根。
+# 默认按仓库位置推导；覆盖用于便携安装与自动化测试（跑在临时目录）。
+DB_DIR = os.environ.get("AIPLC_DATA_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.abspath(__file__))))), "data")
 DB_PATH = os.path.join(DB_DIR, "samples.db")

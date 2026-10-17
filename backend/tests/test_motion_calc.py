@@ -12,7 +12,7 @@
 所以公式正确性与异常处理必须有测试背书。
 
 运行：
-    cd D:\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_motion_calc.py
 """
 

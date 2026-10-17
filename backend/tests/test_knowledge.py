@@ -8,7 +8,7 @@
 另验证检索准确率（目标 ≥85%）与降级兜底能力。
 
 运行：
-    cd D:\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_knowledge.py
 """
 

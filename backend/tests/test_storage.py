@@ -7,7 +7,7 @@
 另验证 CSV 导出可用性（Excel 能正常打开）。
 
 运行：
-    cd D:\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_storage.py
 """
 

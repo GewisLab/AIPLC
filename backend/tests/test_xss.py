@@ -22,7 +22,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 
-from backend.app.api.page import PAGE_HTML   # noqa: E402
+from backend.app.api.page import single_file_page   # noqa: E402
+
+# 测的是单文件版页面的内联脚本源码。
+# 不测 PAGE_HTML：项目存在 React 构建产物时，PAGE_HTML 是打包后的
+# dist/index.html，没有 esc()/addLog() 这些原始函数可供静态检查。
+# 单文件版与 React 版共用同一套 XSS 约定，且它是降级回退路径，
+# 必须保持与 React 版同等的转义纪律。
+PAGE_HTML = single_file_page()
 
 PASS = "\033[92m PASS \033[0m"
 FAIL = "\033[91m FAIL \033[0m"

@@ -34,11 +34,41 @@
           （Step52 实测教训）。
 """
 
+import logging
+import os
+
+logger = logging.getLogger(__name__)
+
 # ============ 通信参数 ============
-HOST = "127.0.0.1"
-PORT = 502              # 若被占用改 1502，并同步更新本文件与 AGENTS.md
-SLAVE_ID = 1
-TIMEOUT = 3             # 单次请求超时（秒）
+# 链路参数支持用环境变量覆盖，默认值保持与现场一致。
+# 这样换一台设备、换一个端口只改变量，不改代码 ——
+# 官方要求「比赛开始后不得擅自修改代码」，环境变量属于运行环境。
+#
+#   AIPLC_HOST       目标 IP 或主机名（默认 127.0.0.1）
+#   AIPLC_PORT       Modbus TCP 端口（默认 502）
+#   AIPLC_SLAVE_ID   从站号（默认 1）
+#   AIPLC_TIMEOUT    单次请求超时秒数（默认 3）
+#
+# 注意：孪生软件（Sim IPT）链路默认走 1502，见 integration/contract.py。
+# 本项目作为 Modbus 主站时，本文件的 HOST/PORT 描述当前激活的设备，
+# 具体目标由设备档案（device_profile）决定，这里的值是默认档案的初值。
+def _env_int(name: str, default: int) -> int:
+    """读一个整数环境变量，非法值回退默认并告警。"""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logger.warning("环境变量 %s=%r 不是整数，已回退默认值 %s",
+                       name, raw, default)
+        return default
+
+
+HOST = os.environ.get("AIPLC_HOST", "127.0.0.1").strip() or "127.0.0.1"
+PORT = _env_int("AIPLC_PORT", 502)   # 若被占用改 1502（孪生链路默认即此值）
+SLAVE_ID = _env_int("AIPLC_SLAVE_ID", 1)
+TIMEOUT = float(_env_int("AIPLC_TIMEOUT", 3))  # 单次请求超时（秒）
 
 # REAL 双寄存器字节序。
 # 【实测结论 2026-10-15】确认为 ABCD（高字在前），
@@ -106,7 +136,33 @@ def describe() -> dict:
 
     返回的字典会直接被FastAPI 序列化成 JSON，
     所以前端可以动态渲染，不需要把地址写死在HTML 里。
+
+    【数据来源】
+    寄存器清单由集成层契约（integration/contract.py）推导，
+    本文件只补充「当前激活设备」的链路参数（host/port/slave_id）。
+    契约是孪生链路的唯一数据源，页面显示的地址与后端实际使用的地址
+    永远一致 —— 不会出现「页面写着 HR 0~11，代码里读的是别处」。
+
+    返回结构与前端渲染约定保持一致：
+      registers[] 每项含 name / type / address / direction / unit / desc
+      type        取 "Coil" 或 "HR"
+      direction   取 "读" 或 "写"（前端按此渲染读写标签配色）
     """
+    from backend.app.integration import contract
+
+    registers = []
+    for item in contract.SIGNALS:
+        is_coil = item["kind"] == "coil"
+        registers.append({
+            "name": item["name"],
+            "type": "Coil" if is_coil else "HR",
+            "address": item["address"],
+            "direction": ("写" if item["direction"] == "platform_write"
+                          else "读"),
+            "unit": item["unit"],
+            "desc": item["desc"],
+        })
+
     return {
         "protocol": "Modbus TCP",
         "host": HOST,
@@ -115,35 +171,7 @@ def describe() -> dict:
         "byte_order": BYTE_ORDER,
         "byte_order_desc": "ABCD（高字在前）" if BYTE_ORDER == "ABCD"
                           else "CDAB（字交换）",
-        "registers": [
-            {"name": "material_arrived", "type": "Coil",
-             "address": ADDR_MATERIAL_ARRIVED, "direction": "读",
-             "unit": "", "desc": "物料到位"},
-            {"name": "robot_running", "type": "Coil",
-             "address": ADDR_ROBOT_RUNNING, "direction": "写",
-             "unit": "", "desc": "机器人启停"},
-            {"name": "gripper_close", "type": "Coil",
-             "address": ADDR_GRIPPER_CLOSE, "direction": "写",
-             "unit": "", "desc": "夹爪闭合"},
-            {"name": "temp_1", "type": "HR",
-             "address": ADDR_TEMP, "direction": "读",
-             "unit": "℃", "desc": "温度（REAL 双寄存器）"},
-            {"name": "voltage_1", "type": "HR",
-             "address": ADDR_VOLTAGE, "direction": "读",
-             "unit": "V", "desc": "电压（REAL 双寄存器）"},
-            {"name": "current_1", "type": "HR",
-             "address": ADDR_CURRENT, "direction": "读",
-             "unit": "A", "desc": "电流（REAL 双寄存器）"},
-            {"name": "joint_a1~a6", "type": "HR",
-             "address": ADDR_JOINT_BASE, "direction": "读",
-             "unit": "°", "desc": "六关节角度（HR 0~11，孪生软件写入）"},
-            {"name": "velocity", "type": "HR",
-             "address": ADDR_VELOCITY_BASE, "direction": "读",
-             "unit": "°/s", "desc": "原生速度信号（预留，主路径用差分解算）"},
-            {"name": "accel", "type": "HR",
-             "address": ADDR_ACCEL_BASE, "direction": "读",
-             "unit": "°/s²", "desc": "原生加速度信号（预留，主路径用差分解算）"},
-        ],
+        "registers": registers,
         "metrics": {
             "cmd_max_ms": METRIC_CMD_MAX_MS,
             "status_max_ms": METRIC_STATUS_MAX_MS,

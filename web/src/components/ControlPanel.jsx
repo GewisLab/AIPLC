@@ -1,0 +1,113 @@
+/**
+ * 控制面板 —— 机器人启停、夹爪、现场外设
+ *
+ * 数据来源：
+ *   POST /api/command                    机器人启停 / 夹爪
+ *   POST /api/connection/peripheral      指示灯 / 风扇
+ *
+ * 【为什么写操作要单独一个面板】
+ * 控制类按钮集中在一处、互不靠近，是为了降低误触概率 ——
+ * 工业现场误启动机器人不是「刷新一下页面」能挽回的事。
+ */
+
+import { useState } from "react";
+import { api } from "../api.js";
+import { Panel } from "./Panel.jsx";
+
+const COMMANDS = [
+  { key: "robot_on", label: "启动机器人", cls: "ok" },
+  { key: "robot_off", label: "停止机器人", cls: "danger" },
+  { key: "gripper_close", label: "夹爪闭合", cls: "primary" },
+  { key: "gripper_open", label: "夹爪张开", cls: "primary" },
+];
+
+const PERIPHERALS = [
+  { key: "indicator_light", label: "现场指示灯" },
+  { key: "fan", label: "风扇" },
+];
+
+export function ControlPanel() {
+  const [busy, setBusy] = useState("");
+  const [log, setLog] = useState([]);
+  const [peri, setPeri] = useState({});
+
+  function append(text, ok = true) {
+    const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    setLog((prev) => [{ t, text, ok }, ...prev].slice(0, 12));
+  }
+
+  async function send(cmd) {
+    setBusy(cmd.key);
+    try {
+      const r = await api.command(cmd.key);
+      append(r.error ? `${cmd.label} 失败：${r.error}` : `${cmd.label} 成功`, !r.error);
+    } catch (e) {
+      append(`${cmd.label} 异常：${e.message}`, false);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function togglePeripheral(device) {
+    const next = !peri[device];
+    setBusy(`p-${device}`);
+    try {
+      const r = await api.peripheral(device, next);
+      if (!r.error) {
+        setPeri((p) => ({ ...p, [device]: next }));
+        append(`${PERIPHERALS.find((x) => x.key === device)?.label} ${next ? "开启" : "关闭"}`);
+      } else {
+        append(`${device} 控制失败：${r.error}`, false);
+      }
+    } catch (e) {
+      append(`${device} 异常：${e.message}`, false);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return (
+    <Panel title="控制面板">
+      <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>机器人控制</p>
+      <div className="btn-row">
+        {COMMANDS.map((c) => (
+          <button key={c.key} className={c.cls} onClick={() => send(c)} disabled={busy === c.key}>
+            {c.label}
+          </button>
+        ))}
+      </div>
+
+      <p className="muted" style={{ margin: "16px 0 8px", fontSize: 12 }}>现场外设</p>
+      <div className="btn-row">
+        {PERIPHERALS.map((p) => (
+          <button
+            key={p.key}
+            className={peri[p.key] ? "ok" : ""}
+            onClick={() => togglePeripheral(p.key)}
+            disabled={busy === `p-${p.key}`}
+          >
+            {p.label}：{peri[p.key] ? "开" : "关"}
+          </button>
+        ))}
+      </div>
+
+      <h2 style={{ marginTop: 18 }}>操作日志</h2>
+      {log.length ? (
+        <div className="scroll">
+          <table>
+            <tbody>
+              {log.map((l, i) => (
+                <tr key={i}>
+                  <td className="mono muted" style={{ width: 84, fontSize: 12 }}>{l.t}</td>
+                  <td className={l.ok ? "" : "err"}>{l.text}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="muted" style={{ fontSize: 12.5 }}>暂无操作记录</p>
+      )}
+    </Panel>
+  );
+}

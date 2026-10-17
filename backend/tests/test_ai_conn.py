@@ -19,7 +19,8 @@ import sys
 import urllib.error
 import urllib.request
 
-ROOT = r"D:\ai-robot-competition"
+# 项目根目录由本文件位置向上推导，仓库可放在任意盘符与目录
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 API_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 
 

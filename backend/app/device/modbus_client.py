@@ -31,7 +31,7 @@ Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
 import logging
 import threading
 import time
-from typing import Optional
+from typing import List, Optional
 
 from backend.app.device import config
 from backend.app.device.codec import decode_real
@@ -164,11 +164,18 @@ class ModbusDeviceClient:
         """
         查地址映射。
 
-        优先用绑定档案的映射；没有档案时读当前档案；
-        再不行退回 config.py 默认值（向后兼容兜底）。
+        取值顺序（从具体到通用）：
+          1. 绑定档案的 address_map        —— 现场设备的真实映射
+          2. 当前激活档案的 address_map     —— 换设备后无需重启
+          3. 集成层契约 SIGNALS            —— 唯一数据源，旧档案自动获得新信号
+          4. config.py 的兜底字典          —— 兼容更早的调用方
 
-        kind: "coils" 或 "holding_regs"
-        key : 业务键名，如 robot_running / temp
+        为什么第 3 步不能省：
+        契约新增信号（如命令通道的 minglingma）后，磁盘上已有的
+        profiles.json 是旧版生成的，其 address_map 里没有这些键。
+        若只在契约里加而不在这里兜底，旧档案会直接 KeyError ——
+        用户看到的是「没有配置 xxx」，完全看不出是档案过期。
+        让契约兜底后，旧档案无需手动迁移即可用上新信号。
         """
         p = self._profile
         if p is None:
@@ -177,6 +184,12 @@ class ModbusDeviceClient:
             table = p.address_map.get(kind, {})
             if key in table:
                 return int(table[key])
+
+        # 兜底：集成层契约（唯一数据源）
+        contract_addr = self._contract_address(kind, key)
+        if contract_addr is not None:
+            return contract_addr
+
         # 兜底：config.py 的默认地址
         fallback = {
             ("coils", "material_arrived"): config.ADDR_MATERIAL_ARRIVED,
@@ -194,6 +207,25 @@ class ModbusDeviceClient:
         if (kind, key) in fallback:
             return fallback[(kind, key)]
         raise KeyError(f"设备 {self.name} 没有配置 {kind}.{key}")
+
+    @staticmethod
+    def _contract_address(kind: str, key: str) -> Optional[int]:
+        """
+        从集成层契约查一个信号的地址。
+
+        返回 None 表示契约里没有这个信号（交给后续兜底处理）。
+        契约导入失败时也返回 None —— 通信层不应因集成层问题而不可用。
+        """
+        try:
+            from backend.app.integration import contract
+        except Exception:  # noqa: BLE001 - 集成层异常不应阻断通信
+            return None
+
+        want = "coil" if kind == "coils" else "holding"
+        for item in contract.SIGNALS:
+            if item["kind"] == want and item["map_key"] == key:
+                return int(item["address"])
+        return None
 
     def _byte_order(self) -> str:
         """取该设备的 REAL 字节序。"""
@@ -459,6 +491,54 @@ class ModbusDeviceClient:
             device_id=self._slave_id)
         return bool(rr.bits[0])
 
+    # ================= 读寄存器 =================
+
+    def read_register(self, address: int) -> int:
+        """
+        读单个保持寄存器（FC03）。
+
+        为什么需要它：命令握手协议里「命令反馈」是一个寄存器值，
+        平台必须能单独读它才能判断命令是否被对端执行。
+        与 read_sensors / read_joints 不同，那两个是「一次读一段再拆」，
+        而这里只需要一个字的即时值。
+
+        参数：
+            address : 寄存器地址
+        返回：寄存器值（0~65535）
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读寄存器")
+
+        rr = self._timed(
+            self._client.read_holding_registers,
+            address=address, count=1, device_id=self._slave_id)
+        return int(rr.registers[0])
+
+    def read_register_named(self, key: str) -> int:
+        """
+        按业务名读寄存器（走该设备的地址映射）。
+
+        与 read_register 的分工：调用方用业务名（如命令反馈信号名），
+        不关心具体地址；换设备时地址映射变了也不用改调用代码。
+        """
+        return self.read_register(self._map("holding_regs", key))
+
+    def read_coil_named(self, key: str) -> bool:
+        """
+        按业务名读线圈（走该设备的地址映射）。
+
+        与 read_material_arrived 的分工：后者是写死 Coil 0 的业务语义，
+        本方法是通用的按名读线圈，用于读取任意开关量信号（如执行标志）。
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
+
+        rr = self._timed(
+            self._client.read_coils,
+            address=self._map("coils", key), count=1,
+            device_id=self._slave_id)
+        return bool(rr.bits[0])
+
     # ================= 写控制 =================
 
     def write_coil(self, address: int, value: bool) -> bool:
@@ -488,6 +568,63 @@ class ModbusDeviceClient:
         但业务名 robot_running 不变，调用方不用改。
         """
         return self.write_coil(self._map("coils", key), value)
+
+    def write_register(self, address: int, value: int) -> bool:
+        """
+        写单个保持寄存器（FC06）。
+
+        为什么需要它：线圈只能表达开关量，而「命令码」「命令附加值」
+        这类控制量是数值（如 minglingma=4001）。符号名寻址的命令通道
+        本质是「写寄存器下发参数 + 写标志位触发执行」两步，
+        缺了写寄存器就无法复刻孪生侧的命令握手协议。
+
+        参数：
+            address : 寄存器地址
+            value   : 16 位整数值（0~65535）
+        返回：True 表示写成功
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法写寄存器")
+
+        self._timed(
+            self._client.write_register,
+            address=address, value=int(value), device_id=self._slave_id)
+        logger.info("设备「%s」写寄存器 address=%s -> %s",
+                    self.name, address, value)
+        return True
+
+    def write_registers(self, address: int, values: List[int]) -> bool:
+        """
+        写一段保持寄存器（FC16）。
+
+        用途：一次下发改写多个相邻寄存器。例如同时刷新命令码与附加值
+        （若两者地址相邻），比分两次写更不容易出现「参数改了一半」的
+        中间态 —— 现场最怕的就是这种被设备读到的半截状态。
+
+        参数：
+            address : 起始寄存器地址
+            values  : 16 位整数列表
+        返回：True 表示写成功
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法写寄存器段")
+
+        payload = [int(v) for v in values]
+        self._timed(
+            self._client.write_registers,
+            address=address, values=payload, device_id=self._slave_id)
+        logger.info("设备「%s」写寄存器段 address=%s -> %s",
+                    self.name, address, payload)
+        return True
+
+    def write_register_named(self, key: str, value: int) -> bool:
+        """
+        按业务名写寄存器（走该设备的地址映射）。
+
+        与 write_coil_named 同一思路：调用方用业务名，不关心具体地址，
+        换设备时地址映射变了也不用改调用代码。
+        """
+        return self.write_register(self._map("holding_regs", key), value)
 
     def set_robot_running(self, running: bool) -> bool:
         """机器人启停。指标：指令下发 <=100ms。"""

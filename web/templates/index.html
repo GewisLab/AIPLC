@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI+工业机器人数智化监控平台</title>
+<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>AI+工业机器人数智化监控平台</h1>
+    <div class="sub" id="target">Modbus TCP · 从站 ID 1 · 字节序 ABCD</div>
+  </div>
+  <div style="text-align:right">
+    <span class="badge off" id="connBadge"><span class="dot"></span><span id="connText">连接中…</span></span>
+    <div class="metric">采集频率 <b id="hz">0.0</b> Hz<span id="hzOk"></span></div>
+  </div>
+</header>
+
+<div class="grid">
+  <div class="card">
+    <h2>温度 temp_1</h2>
+    <div><span class="value" id="temp">--</span><span class="unit">℃</span></div>
+    <canvas id="cTemp" height="150"></canvas>
+    <div class="metric">HR 100~101 · REAL · 只读</div>
+  </div>
+  <div class="card">
+    <h2>电压 voltage_1</h2>
+    <div><span class="value" id="volt">--</span><span class="unit">V</span></div>
+    <canvas id="cVolt" height="150"></canvas>
+    <div class="metric">HR 102~103 · REAL · 只读</div>
+  </div>
+  <div class="card">
+    <h2>电流 current_1</h2>
+    <div><span class="value" id="curr">--</span><span class="unit">A</span></div>
+    <canvas id="cCurr" height="150"></canvas>
+    <div class="metric">HR 104~105 · REAL · 只读</div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <h2>机械臂关节位置</h2>
+  <div class="joint-row" id="jointRow">
+    <div class="joint"><span class="joint-name">A1</span><span class="joint-val" id="j1">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A2</span><span class="joint-val" id="j2">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A3</span><span class="joint-val" id="j3">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A4</span><span class="joint-val" id="j4">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A5</span><span class="joint-val" id="j5">--</span><span class="unit">°</span></div>
+    <div class="joint"><span class="joint-name">A6</span><span class="joint-val" id="j6">--</span><span class="unit">°</span></div>
+  </div>
+  <div class="metric" id="jointMeta">HR 0~11 · 孪生软件写入 · 2Hz 采集</div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <h2>机械臂运行速度</h2>
+  <div class="motion-grid">
+    <div class="motion-box" id="boxSpeed">
+      <div class="motion-label">最大关节速度</div>
+      <div class="motion-num" id="spMax">--</div>
+    </div>
+    <div class="motion-box" id="boxSpeedSum">
+      <div class="motion-label">六关节速度合计</div>
+      <div class="motion-num" id="spSum">--</div>
+    </div>
+    <div class="motion-box" id="boxAccel">
+      <div class="motion-label">最大关节加速度</div>
+      <div class="motion-num" id="acMax">--</div>
+    </div>
+  </div>
+  <div class="spd-row">
+    <div class="spd-cell"><div class="spd-head"><span>A1</span><span class="spd-num" id="vs1">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb1"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A2</span><span class="spd-num" id="vs2">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb2"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A3</span><span class="spd-num" id="vs3">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb3"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A4</span><span class="spd-num" id="vs4">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb4"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A5</span><span class="spd-num" id="vs5">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb5"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A6</span><span class="spd-num" id="vs6">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb6"></div></div></div>
+  </div>
+  <div class="metric" id="motionMeta">有限差分法实时解算 · 2Hz · 不额外占用通信报文</div>
+</div>
+
+<div class="alarm-bar" id="alarmBar">
+  <span class="alarm-icon" id="alarmIcon">✅</span>
+  <div class="alarm-info">
+    <div class="alarm-title" id="alarmTitle">系统正常</div>
+    <div class="alarm-sub" id="alarmSub">全部参数在正常范围内，无活动报警</div>
+  </div>
+  <span class="alarm-count" id="alarmCount">0 条报警</span>
+</div>
+
+<div class="grid">
+  <div class="card" style="grid-column:1/-1">
+    <h2>设备联调</h2>
+    <div class="dev-toolbar">
+      <button class="dev-btn pri" onclick="connectAllDevs()">一键连接全部</button>
+      <button class="dev-btn warn" onclick="disconnectAllDevs()">一键断开全部</button>
+      <button class="dev-btn" onclick="sendCoordinated()">多设备协同动作</button>
+      <button class="dev-btn" onclick="showAddProfile()">新增设备档案</button>
+    </div>
+    <div class="dev-list" id="devList">加载中…</div>
+    <div class="dev-stat" id="devStat"></div>
+    <div class="dev-msg" id="devMsg"></div>
+
+    <div id="devAddBox" style="display:none;margin-top:11px;padding-top:11px;border-top:1px dashed var(--border)">
+      <div class="dev-grid">
+        <div class="dev-field"><label>设备名称</label><input id="pfName" placeholder="如 现场西门子PLC"></div>
+        <div class="dev-field"><label>IP 地址</label><input id="pfHost" placeholder="192.168.1.10" value="127.0.0.1"></div>
+        <div class="dev-field"><label>端口</label><input id="pfPort" placeholder="502" value="502"></div>
+        <div class="dev-field"><label>从站号</label><input id="pfSlave" placeholder="1" value="1"></div>
+        <div class="dev-field"><label>设备角色</label>
+          <select id="pfRole" class="ag-select">
+            <option value="plc">PLC 控制单元</option>
+            <option value="robot">工业机器人</option>
+            <option value="sensor">传感器</option>
+          </select>
+        </div>
+        <div class="dev-field"><label>备注</label><input id="pfNote" placeholder="可选"></div>
+      </div>
+      <div style="margin-top:8px;display:flex;gap:8px">
+        <button class="dev-btn pri" onclick="saveProfile()">保存档案</button>
+        <button class="dev-btn" onclick="showAddProfile(false)">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>现场外设</h2>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <div class="dev-sw">
+        <div><div class="dev-sw-name">现场指示灯</div><div class="dev-sw-hint">写 Coil 3</div></div>
+        <button class="dev-btn" id="swLight" onclick="togglePeripheral('indicator_light')">OFF</button>
+      </div>
+      <div class="dev-sw">
+        <div><div class="dev-sw-name">风扇</div><div class="dev-sw-hint">写 Coil 4</div></div>
+        <button class="dev-btn" id="swFan" onclick="togglePeripheral('fan')">OFF</button>
+      </div>
+    </div>
+    <div class="dev-stat" id="periStat"></div>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>工业智能体</h2>
+    <div class="ag-row">
+      <select class="ag-select" id="agPlc"></select>
+      <select class="ag-select" id="agRobot"></select>
+    </div>
+    <div class="ag-row">
+      <input id="agInput" class="ag-input"
+             placeholder="说工艺需求，比如：帮我把工件抓起来，速度150，夹持力45牛"
+             onkeydown="if(event.key==='Enter') runAgent()">
+      <button class="btn" onclick="runAgent()">生成程序</button>
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="quick('帮我把工件抓起来，速度150，夹持力45牛')">物料搬运</button>
+      <button class="sim-btn" onclick="quick('更换到3号工具，速度60')">机械手更换</button>
+      <button class="sim-btn" onclick="quick('给工件涂胶，胶量0.8毫升，半径50，圆形轨迹')">圆弧涂胶</button>
+      <button class="sim-btn" onclick="quick('给工件点焊，电流120安，时间0.5秒')">焊接</button>
+      <button class="sim-btn" onclick="quick('移动到x300 y100 z50')">移动</button>
+      <button class="sim-btn danger" onclick="quick('把速度调到 9999 抓取工件')">越界演示</button>
+    </div>
+
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">1</span>意图理解</div>
+      <div class="ag-box" id="agParse">待输入</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">2</span>安全校验</div>
+      <div class="ag-box" id="agSafe">待输入</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">3</span>PLC 程序</div>
+      <div class="code-box" id="agCode">待生成</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">4</span>机器人指令</div>
+      <div class="ag-box" id="agRobot2">待生成</div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title"><span class="ag-num">5</span>三层校验</div>
+      <div class="ag-box" id="agLayers">待校验</div>
+      <div id="agConflicts"></div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title">
+        <span class="ag-num">6</span>IO 端口映射表
+        <span style="font-weight:400;font-size:11px;color:var(--muted)">
+          现场照此接线</span>
+      </div>
+      <div class="ag-box" id="agIoMap">待生成</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>支持型号</h2>
+    <div class="caps-grid" id="agCaps">加载中…</div>
+    <h2 style="margin-top:14px">工艺动作与安全范围</h2>
+    <div class="metric" id="agActions" style="max-height:220px;overflow-y:auto">
+      加载中…
+    </div>
+    <div class="metric" style="margin-top:10px" id="agStat">—</div>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>知识问答</h2>
+    <div class="ask-box">
+      <input id="askInput" class="ask-input"
+             placeholder="问点专业的，比如：伺服报警 AL.E001 怎么办"
+             onkeydown="if(event.key==='Enter') doAsk()">
+      <button class="btn" onclick="doAsk()">提问</button>
+    </div>
+    <div class="ans-box empty" id="ansBox">
+      输入问题，或点击右侧知识条目快速查看
+    </div>
+    <div class="metric" id="kbStat">加载中…</div>
+  </div>
+
+  <div class="card">
+    <h2>知识条目</h2>
+    <div class="kb-list" id="kbList">加载中…</div>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>历史曲线</h2>
+    <div class="hist-ctl">
+      <button class="range-btn on" onclick="loadHistory(1)" id="rb1">1 小时</button>
+      <button class="range-btn" onclick="loadHistory(24)" id="rb24">24 小时</button>
+      <button class="range-btn" onclick="loadHistory(168)" id="rb168">7 天</button>
+      <button class="range-btn" onclick="exportCsv()" style="margin-left:auto">导出 CSV</button>
+    </div>
+    <canvas id="cHistTemp" class="hist" height="180"></canvas>
+    <canvas id="cHistCurr" class="hist" height="180"></canvas>
+    <div class="hist-stat">
+      <span>数据点数 <b id="hPoints">0</b></span>
+      <span>查询耗时 <b id="hMs">--</b></span>
+      <span>已存时长 <b id="hSpan">--</b></span>
+      <span>数据库 <b id="hSize">--</b></span>
+    </div>
+  </div>
+
+  <div class="card" style="grid-column:1/-1">
+    <h2>趋势分析</h2>
+    <div class="trend-ctl">
+      <span style="font-size:12px;color:var(--muted)">预测未来</span>
+      <button class="range-btn" onclick="loadTrend(6, 15)">15 分钟</button>
+      <button class="range-btn on" onclick="loadTrend(6, 30)">30 分钟</button>
+      <button class="range-btn" onclick="loadTrend(6, 60)">1 小时</button>
+      <button class="range-btn" onclick="loadTrend(24, 60)">6 小时数据</button>
+      <span id="trendLevel" class="trend-level"></span>
+    </div>
+    <div class="trend-grid" id="trendGrid">加载中…</div>
+    <div class="hist-stat" id="trendStat"></div>
+    <div id="trendAlerts"></div>
+  </div>
+
+  <div class="card">
+    <h2>存储状态</h2>
+    <div class="metric">
+      保留期<b id="stRetention">--</b> 天
+      <span id="stRetentionOk"></span>
+    </div>
+    <div class="metric">
+      已存记录 <b id="stRecords">--</b> 条
+    </div>
+    <div class="metric">
+      最早数据 <b id="stOldest">--</b>
+    </div>
+    <div class="metric">
+      最新数据 <b id="stNewest">--</b>
+    </div>
+    <div class="metric">
+      存储频率 <b id="stRate">--</b> Hz
+    </div>
+    <div class="metric" style="margin-top:8px">
+      故障时段分布 <b id="stAlarms">--</b>
+    </div>
+    <div class="metric">
+      丢弃条数 <b id="stDropped">0</b>
+    </div>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>控制面板</h2>
+    <button class="btn" onclick="cmd('robot_on')">启动机器人</button>
+    <button class="btn stop" onclick="cmd('robot_off')">停止机器人</button>
+    <br>
+    <button class="btn" onclick="cmd('gripper_close')">夹爪闭合</button>
+    <button class="btn off" onclick="cmd('gripper_open')">夹爪张开</button>
+    <div class="metric" style="margin-top:10px">
+      物料信号 material_arrived：<b id="mat">--</b>
+    </div>
+
+    <h2 style="margin-top:16px">中文口令</h2>
+    <div class="metric" style="margin-bottom:8px" id="aiBadge">AI 状态加载中…</div>
+    <input id="speech" class="speech" placeholder="试试说：那台机器赶紧停下来吧"
+           onkeydown="if(event.key==='Enter') speak()">
+    <button class="btn" onclick="speak()">说出指令</button>
+    <div class="metric" id="speechReply" style="margin-top:8px">
+      试试：那台机器赶紧停下来吧 / 让爪子松开一点 / 现在什么情况
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>报警面板</h2>
+    <div id="alarmList"><div class="empty-ok">✅ 暂无活动报警</div></div>
+
+    <h2 style="margin-top:14px">故障演示</h2>
+    <div class="metric" style="margin-bottom:6px">
+      一键注入模拟故障，验证诊断与报警链路
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="sim('warm')">温度 75℃ 提示级</button>
+      <button class="sim-btn" onclick="sim('hot')">温度 85℃ 警告级</button>
+      <button class="sim-btn danger" onclick="sim('overheat')">温度 100℃ 紧急级</button>
+      <button class="sim-btn danger" onclick="sim('overload')">电流 22A 过载</button>
+      <button class="sim-btn danger" onclick="sim('lowvolt')">电压 175V 欠压</button>
+      <button class="sim-btn danger" onclick="sim('collide')">电流突升 碰撞</button>
+      <button class="sim-btn danger" onclick="sim('commbreak')">通信中断</button>
+      <button class="sim-btn" onclick="sim('recover')">✓ 恢复</button>
+    </div>
+    <div class="sim-grid">
+      <button class="sim-btn" onclick="toggleSound()" id="soundBtn">🔇 声音报警：关</button>
+      <button class="sim-btn" onclick="loadAlarmHistory()">刷新报警历史</button>
+      <button class="sim-btn" onclick="resetAlarms()">清空历史</button>
+    </div>
+
+    <h2 style="margin-top:14px">诊断算法</h2>
+    <div id="ruleList" class="metric">加载中…</div>
+  </div>
+
+  <div class="card">
+    <h2>地址表</h2>
+    <table>
+      <thead><tr><th>变量名</th><th>类型</th><th>地址</th><th>方向</th><th>含义</th></tr></thead>
+      <tbody id="addrBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>性能指标</h2>
+    <div class="metric">
+      指令下发耗时（要求 ≤100ms）：<b id="cmdMs">--</b> <span id="cmdMsOk"></span>
+    </div>
+    <div class="metric">
+      状态回传耗时（要求 ≤200ms）：<b id="latMs">--</b> <span id="latMsOk"></span>
+    </div>
+    <div class="metric">
+      采集频率（要求 ≥10Hz）：<b id="hz2">--</b> <span id="hz2Ok"></span>
+    </div>
+    <div class="metric">总采样数：<b id="total">0</b>　错误数：<b id="errs">0</b></div>
+    <h2 style="margin-top:14px">报警指标</h2>
+    <div class="metric">
+      异常识别耗时（要求 ≤1000ms）：<b id="diagMs">--</b>
+    </div>
+    <div class="metric">
+      报警总数：<b id="alarmTotal">0</b>　自动停机：<b id="autoStop">0</b> 次
+    </div>
+    <h2 style="margin-top:14px">报警历史</h2>
+    <div class="hist-table">
+      <table>
+        <thead><tr><th>时间</th><th>级别</th><th>故障</th><th>说明</th></tr></thead>
+        <tbody id="histBody">
+          <tr><td colspan="4" style="color:var(--muted)">暂无记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h2 style="margin-top:14px">指令日志</h2>
+    <div id="log"></div>
+  </div>
+</div>
+
+<!--AIPLC:SCRIPT-->
+</body>
+</html>

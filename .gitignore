@@ -11,6 +11,10 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
+# 前端（web/）依赖与构建产物 —— 不入库，由 npm install / npm run build 生成
+web/node_modules/
+web/dist/
+
 # 忽略日志与截图中的临时文件（保留目录）
 docs/logs/*.tmp
 

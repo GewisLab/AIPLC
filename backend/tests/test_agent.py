@@ -10,7 +10,7 @@
 另验证安全校验层（越界拦截）与关键词降级兜底。
 
 运行：
-    cd D:\\\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_agent.py
 """
 

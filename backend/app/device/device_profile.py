@@ -26,6 +26,7 @@ AI 智能体生成的梯形图会决定寄存器怎么用，
 
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -36,7 +37,13 @@ from backend.app.device import config
 logger = logging.getLogger(__name__)
 
 # 档案存储位置：data/profiles.json（与数据库同目录，不入库）
-DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+#
+# 数据目录可用 AIPLC_DATA_DIR 覆盖。默认按仓库位置推导，
+# 覆盖的用途有两个：
+#   1. 便携安装 —— 整个软件连同数据放在 U 盘/移动盘里；
+#   2. 自动化测试 —— 用临时目录跑，不碰现场真实的档案与数据库。
+_DEFAULT_DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+DATA_DIR = Path(os.environ.get("AIPLC_DATA_DIR") or _DEFAULT_DATA_DIR)
 PROFILE_PATH = DATA_DIR / "profiles.json"
 
 
@@ -457,7 +464,8 @@ def _builtin_profiles() -> list[DeviceProfile]:
     ]
 
 
-def build_twin_profiles(port: int = 1502, slave_id: int = 1) -> list:
+def build_twin_profiles(port: int | None = None,
+                        slave_id: int | None = None) -> list:
     """
     构造数字孪生软件（Sim IPT）的设备档案。
 
@@ -471,19 +479,32 @@ def build_twin_profiles(port: int = 1502, slave_id: int = 1) -> list:
 
     站号默认 1（Sim IPT 指导视频里显示的就是 ID: 1  F: 03），
     若软件里改过站号，传参覆盖即可。
+
+    【端口从哪里来】
+    默认端口不再在本文件硬编码，而是取自集成层契约
+    （integration.contract.DEFAULT_PORT）。契约是孪生链路的唯一
+    数据源，地址映射也由契约推导，避免「契约改了、副本没改」的
+    静默不一致。传参仅在孪生软件端口被改动时使用。
     """
-    return [
-        DeviceProfile(
-            name="数字孪生产线",
-            host="127.0.0.1", port=port, slave_id=slave_id,
-            role=ROLE_PLC, model="siemens_s7_1200",
-            note=f"Sim IPT 数字孪生仿真软件，从站端口 {port}、站号 {slave_id}。"
-                 f"与自研模拟器（502）并行在线，可一键切换演示。",
-        ),
-    ]
+    from backend.app.integration import contract
+    from backend.app.integration.adapter import twin_profile
+
+    resolved_port = contract.DEFAULT_PORT if port is None else port
+    resolved_slave = (contract.DEFAULT_SLAVE_ID if slave_id is None
+                      else slave_id)
+
+    profile = twin_profile(
+        host="127.0.0.1", port=resolved_port, slave_id=resolved_slave)
+    profile.name = "数字孪生产线"
+    profile.note = (
+        f"Sim IPT 数字孪生仿真软件，从站端口 {resolved_port}、"
+        f"站号 {resolved_slave}。与自研模拟器（502）并行在线，可一键切换演示。"
+    )
+    return [profile]
 
 
-def enable_twin_profile(port: int = 1502, slave_id: int = 1) -> DeviceProfile:
+def enable_twin_profile(port: int | None = None,
+                        slave_id: int | None = None) -> DeviceProfile:
     """
     把数字孪生档案设为启用状态并激活，返回该档案。
 

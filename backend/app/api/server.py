@@ -98,6 +98,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# ================= 静态资源 =================
+# 把 web/static 挂到 /static，使浏览器既能拿到自包含的内联页面，
+# 也能按 /static/css/app.css、/static/js/app.js 直接取到磁盘源文件
+# —— 现场用开发者工具核对「页面用的就是这份」时不必翻目录。
+from backend.app.api.page import mount_static  # noqa: E402
+
+mount_static(app)
+
 # ================= 鉴权中间件（Step53 H4）=====================
 #挂在最前面，确保后续所有路由都经过鉴权。
 app.middleware("http")(auth_middleware)

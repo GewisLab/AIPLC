@@ -7,7 +7,7 @@
 验证四类诊断算法与三级报警是否按设计触发。
 
 运行：
-    cd D:\\ai-robot-competition
+    cd <项目根目录>
     .venv\\Scripts\\python.exe backend\\tests\\test_diagnostics.py
 """
 

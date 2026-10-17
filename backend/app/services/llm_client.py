@@ -28,15 +28,15 @@ API_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 
 # 配置文件路径
 #
-# 【Step53-H1 修复】原来写死 r"D:\ai-robot-competition"，
-# 仓库换位置后 .env 找不到，load_env() 只打一条 warning 就静默返回，
-# 于是 **AI 意图识别全部降级为关键词兜底，而系统表现一切正常**——
-# 这是最危险的失败模式：没人会发现，直到答辩时评委要求看 AI 解析。
-#
-# 现在改为从本文件位置向上推导项目根：
+# 项目根目录由本文件位置向上推导：
 #   __file__ = <项目根>\backend\app\services\llm_client.py
 #   parents[3] = <项目根>
 # 这样无论仓库放在哪个盘、哪个目录都能找到 .env。
+#
+# 【历史教训】早期版本曾把路径写死成某个固定目录，仓库换位置后
+# .env 找不到，load_env() 只打一条 warning 就静默返回，
+# 于是 AI 意图识别全部降级为关键词兜底，而系统表现一切正常 ——
+# 这是最危险的失败模式：没人会发现，直到答辩时评委要求看 AI 解析。
 ROOT_DIR = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))))

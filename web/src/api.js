@@ -1,0 +1,125 @@
+/**
+ * API 客户端 —— 统一封装与后端的 HTTP / WebSocket 交互
+ *
+ * 【为什么要单独一层】
+ * 原单文件页面把 fetch 调用散落在 20 多个函数里，每处各自处理错误与 token。
+ * 这里收拢成一处：
+ *   1. token 自动携带（写操作必须带，读操作不带，避免浪费）；
+ *   2. 统一错误出口（后端返回 {ok:false, error:...} 时直接抛出可读信息）；
+ *   3. 开发/交付两种形态零差异 —— 开发时走 Vite proxy，交付时同源访问。
+ */
+
+// 后端把本次启动的 token 注入到 window.__AUTH_TOKEN__。
+// 鉴权关闭时该值为 null，此时不带 token 也完全可用。
+const AUTH_TOKEN = window.__AUTH_TOKEN__ ?? null;
+
+/** 当前是否处于「鉴权已注入」状态（供页面提示用）。 */
+export const authRequired = window.__AUTH_REQUIRED__ === true;
+
+function withAuth(url, method) {
+  // 只给写操作加 token；读接口加了也是浪费。
+  const needsToken =
+    AUTH_TOKEN && method !== "GET" && method !== "HEAD" && url.startsWith("/api/");
+  if (!needsToken) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(AUTH_TOKEN)}`;
+}
+
+async function request(path, options = {}) {
+  const method = options.method ?? "GET";
+  const res = await fetch(withAuth(path, method), {
+    method,
+    headers: options.body ? { "Content-Type": "application/json" } : undefined,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+
+  const text = await res.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`响应不是合法 JSON（HTTP ${res.status}）`);
+  }
+
+  if (!res.ok) {
+    throw new Error(data?.error ?? data?.detail ?? `HTTP ${res.status}`);
+  }
+  // 后端业务层失败：统一抛成带中文说明的异常
+  if (data && typeof data === "object" && data.ok === false) {
+    throw new Error(data.error ?? "后端返回失败");
+  }
+  return data;
+}
+
+export const api = {
+  get: (path) => request(path),
+  post: (path, body) => request(path, { method: "POST", body }),
+
+  // ---- 只读类 ----
+  status: () => request("/api/status"),
+  latest: () => request("/api/data/latest"),
+  addressMap: () => request("/api/address-map"),
+  health: () => request("/api/health"),
+  aiStatus: () => request("/api/ai-status"),
+  knowledge: () => request("/api/knowledge"),
+  knowledgeStats: () => request("/api/knowledge/stats"),
+  agentCapabilities: () => request("/api/agent/capabilities"),
+  agentStats: () => request("/api/agent/stats"),
+  alarmHistory: () => request("/api/alarms/history?limit=20"),
+  diagnosticRules: () => request("/api/diagnostics/rules"),
+  storageStats: () => request("/api/storage/stats"),
+  profiles: () => request("/api/connection/profiles"),
+  devices: () => request("/api/devices"),
+  history: (hours) => request(`/api/history?hours=${hours}&limit=3000`),
+
+  // ---- 写操作 ----
+  command: (action, value = true) =>
+    request("/api/command", { method: "POST", body: { action, value } }),
+  peripheral: (device, on) =>
+    request("/api/connection/peripheral", {
+      method: "POST",
+      body: { device, on },
+    }),
+  agentRun: (text, plc, robot) =>
+    request("/api/agent/run", {
+      method: "POST",
+      body: { text, plc, robot, use_llm: "auto" },
+    }),
+  connect: (body) => request("/api/connection/connect", { method: "POST", body }),
+  disconnect: (all = false) =>
+    request(`/api/connection/disconnect?all_devices=${all}`, { method: "POST" }),
+  connectAll: () => request("/api/connection/connect-all", { method: "POST" }),
+  switchToTwin: () => request("/api/connection/twin", { method: "POST" }),
+};
+
+/** 建立 WebSocket 实时推送连接，token 走查询参数（握手是 GET，无法带头）。 */
+export function openSocket(onMessage, onStatus) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const token = AUTH_TOKEN ? `?token=${encodeURIComponent(AUTH_TOKEN)}` : "";
+  let ws;
+  let retry;
+
+  const connect = () => {
+    ws = new WebSocket(`${proto}://${location.host}/ws${token}`);
+    ws.onopen = () => onStatus?.(true);
+    ws.onmessage = (e) => {
+      try {
+        onMessage?.(JSON.parse(e.data));
+      } catch {
+        /* 忽略非 JSON 帧 */
+      }
+    };
+    ws.onclose = () => {
+      onStatus?.(false);
+      retry = setTimeout(connect, 3000);
+    };
+    ws.onerror = () => ws.close();
+  };
+
+  connect();
+  // 返回清理函数：组件卸载时调用，避免重连定时器泄漏
+  return () => {
+    clearTimeout(retry);
+    ws?.close();
+  };
+}
