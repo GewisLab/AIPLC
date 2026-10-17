@@ -1,5 +1,7 @@
 @echo off
-cd /d D:\ai-robot-competition
+rem === locate project root (tools\ 的上一级) ===
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 echo ============================================================
 echo   Watch the 6 joint angles from the robot arm
@@ -8,7 +10,7 @@ echo   Drag the arm joints in Sim IPT while this runs.
 echo ============================================================
 echo.
 
-".venv\Scripts\python.exe" tools\check_joints.py
+"%ROOT%\.venv\Scripts\python.exe" tools\check_joints.py
 
 echo.
 pause

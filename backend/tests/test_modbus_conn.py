@@ -12,7 +12,7 @@ Modbus 连通性自测脚本
 写到 HR18 而项目读 HR2~3，电压显示 0V并触发紧急停机。
 现统一从 config 导入，保证地址永远一致。详见下方注释。
 
-运行方式：双击 D:\\ai-robot-competition\\test_modbus.bat
+运行方式：双击 scripts\\test_modbus.bat
 """
 
 import os
@@ -95,7 +95,7 @@ def main():
     print("=" * 62)
     print(f"目标: {HOST}:{PORT}, 从站ID={SLAVE_ID}, 字节序={BYTE_ORDER}")
     print()
-    print("提示：自研模拟器（start_simulator.bat）的波动线程只写空闲区HR 8~13，")
+    print("提示：自研模拟器（scripts\\1_start_slave.bat）的波动线程只写空闲区HR 8~13，")
     print("      不会影响步骤5 对 HR 0~5 的字节序验证，两者可同时运行。")
     print()
 

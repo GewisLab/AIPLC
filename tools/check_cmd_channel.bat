@@ -1,6 +1,8 @@
 @echo off
 setlocal
-cd /d D:\ai-robot-competition
+rem === locate project root (tools\ 的上一级) ===
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 rem ============================================================
 rem   CHECK COMMAND CHANNEL - can a read signal move the arm?
@@ -22,10 +24,10 @@ rem     PASS = arm follows -> create the other 5 signals
 rem     FAIL = screenshot the signal panel and send it to me
 rem ============================================================
 
-set PYEXE=D:\ai-robot-competition\.venv\Scripts\python.exe
+set PYEXE=%ROOT%\.venv\Scripts\python.exe
 if not exist "%PYEXE%" (
   echo [ERROR] python not found.
-  echo Please run install_env.bat first.
+  echo Please run scripts\install_env.bat first.
   pause
   exit /b 1
 )
@@ -46,6 +48,6 @@ echo   If FAIL: take a screenshot of the signal panel
 echo            (signal type + read/write mode fields) and send it.
 echo ------------------------------------------------------------
 echo.
-if not exist docs\logs mkdir docs\logs
-echo cmd_channel check done > docs\logs\check_cmd_channel.log
+if not exist "%ROOT%\docs\logs" mkdir "%ROOT%\docs\logs"
+echo cmd_channel check done > "%ROOT%\docs\logs\check_cmd_channel.log"
 pause

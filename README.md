@@ -1,0 +1,103 @@
+# AIPLC — AI+工业机器人数智化监控平台
+
+面向「AI+工业机器人数智化创新大赛」的全链路智能监控系统。基于 FastAPI 的工业控制 AI 智能体，
+通过 Modbus TCP 实时采集 PLC/机器人/传感器数据，集成大模型意图识别、指令生成与语法校验、
+多设备并发监控、多类故障诊断与三级报警，并提供零依赖的单页监控前端。
+
+## 功能特性
+
+- **工业控制 AI 智能体**：自然语言 → PLC/机器人指令集 → 程序生成 ≤5s，语法校验 ≥95%
+- **多模态人机交互**：文本对话、22 条工业知识库问答、手动输 IP 一键连接
+- **全链路通信**：指令下发 ≤100ms、状态回传 ≤200ms、采集 ≥10Hz、并发设备 ≥3 台
+- **状态监控与预警**：7 天 SQLite 存储、CSV 导出、≥2 类故障诊断、三级报警
+- **数字孪生联动**：支持 Sim IPT 孪生联调（端口 1502），含虚拟产线演示
+- **零依赖前端**：单文件 HTML，WebSocket 实时刷新，答辩无需构建
+
+## 技术栈
+
+Python 3.10+ · FastAPI · uvicorn · pymodbus · SQLite · WebSocket
+
+## 目录结构
+
+```
+AIPLC/
+├── AGENTS.md                # 项目工作记录（唯一权威轨迹文件）
+├── README.md                # 本说明
+├── LICENSE                  # MIT 许可证
+├── pyproject.toml           # 项目元数据 + 工具配置
+├── requirements.txt         # Python 依赖
+├── .env.example             # 环境变量模板（复制为 .env 填入 GLM-4 Key）
+├── scripts/                 # 一键脚本（安装/启动/自测/补推）
+├── backend/
+│   ├── app/
+│   │   ├── api/             # FastAPI 接口层（server.py 为入口）
+│   │   ├── device/          # Modbus 设备层（config/codec/modbus_client/device_profile）
+│   │   └── services/        # 业务服务层（AI/指令/诊断/存储/知识库等）
+│   └── tests/               # 测试
+├── docs/                    # 文档（操作手册/合规说明/比赛对照等）
+├── tools/                   # 运维/调试工具（.py 与 .bat 成对）
+└── fallback/                # 自研 Modbus 从站模拟器
+```
+
+## 快速开始（Windows）
+
+```bat
+:: 1. 首次安装环境（Python venv + 依赖，约 3-8 分钟）
+scripts\install_env.bat
+
+:: 2. 复制配置并填入智谱 GLM-4 API Key
+copy .env.example .env
+
+:: 3. 启动从站模拟器（保持黑窗口打开）
+scripts\1_start_slave.bat
+
+:: 4. 启动后端并自动打开监控页面 http://127.0.0.1:8000
+scripts\2_start_backend.bat
+
+:: 5. 停止全部服务
+scripts\stop_all.bat
+```
+
+命令行方式：
+
+```bash
+python -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000
+```
+
+> 脚本均通过 `%~dp0..` 动态定位项目根目录，不依赖固定盘符，仓库可放在任意位置。
+
+## 通信约定
+
+- 协议 Modbus TCP，从站 ID=1
+- 默认端口 `502`（后端网页采集）；孪生联调用 `1502`（`scripts\3_start_twin_slave.bat`）
+- 全项目地址表唯一权威定义：`backend/app/device/config.py`
+
+## 运行测试
+
+测试为脚本式设计（顶层直接执行并汇总退出码），按原项目方式逐脚本运行：
+
+```bash
+python backend/tests/test_motion_calc.py    # 运动算法　39 项
+python backend/tests/test_knowledge.py      # 知识库　　24 项
+python backend/tests/test_diagnostics.py    # 故障诊断　22 项
+python backend/tests/test_storage.py        # 存储　　　20 项
+python backend/tests/test_connection.py     # 连接　　　44 项（需模拟器在线）
+```
+
+或使用一键自测脚本：
+
+```bat
+scripts\test_ai.bat       :: GLM-4 AI 连通性自测
+scripts\test_modbus.bat   :: Modbus 连接自测（需先启动模拟器）
+```
+
+## 文档
+
+- `docs/操作手册.md` — 完整操作手册
+- `docs/部署指南_环境安装.md` — 环境部署指南
+- `docs/比赛要求对照清单.md` — 大赛规则逐条对照
+- `docs/合规说明.md` / `docs/长稳测试报告.md` — 合规与稳定性报告
+
+## 许可
+
+[MIT](LICENSE)

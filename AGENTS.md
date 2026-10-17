@@ -2,13 +2,14 @@
 
 > 规则：每个任务完成后，在下方「工作记录」末尾追加一行
 > 【日期-Step名】产出 / 结论 / 遗留问题，并 git add + commit + push。
-> 推送失败只记录、不阻塞，稍后用 push_daily.bat 补推。
+> 推送失败只记录、不阻塞，稍后用 scripts/push_daily.bat 补推。
 
 ---
 
 ## 一、项目关键事实（唯一依据，禁止与之冲突）
 
 - **项目根目录**：`D:\ai-robot-competition`
+- **脚本目录**：`scripts/`（所有 .bat 启动/安装/测试/工具脚本统一归置于此，内部用 `%~dp0..` 动态定位项目根，不再依赖固定盘符）
 - **代码仓库**：https://gitcode.com/GewisLab/AIPLC.git（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）
 - **大赛**：AI+工业机器人数智化创新大赛（华北五省机器人大赛）
 - **官方答疑**：QQ群 1101315304；授权问题联系邹老师 18622982097
@@ -164,9 +165,19 @@ Win11 26200 / Ryzen7 7745HX 8核16线程 / **内存15.2GB**（标称16G）/ **RT
 ```
 D:\ai-robot-competition\
 ├── AGENTS.md                # 本文件，工作记录
+├── README.md                # 项目说明（简介/快速开始/目录结构）
+├── LICENSE                  # MIT 许可证
+├── pyproject.toml           # 项目元数据 + 工具配置
 ├── requirements.txt         # Python 依赖
-├── install_env.bat          # 一键环境安装（Step1）
-├── push_daily.bat           # 补推脚本
+├── scripts/                 # 一键脚本（安装/启动/自测/补推）
+│   ├── install_env.bat      # 一键环境安装（Step1）
+│   ├── install_modbus.bat   # Modbus Poll/Slave 安装
+│   ├── 1_start_slave.bat    # 启动从站模拟器（端口 502）
+│   ├── 2_start_backend.bat  # 启动后端并自动开页面
+│   ├── 3_start_twin_slave.bat # 孪生联调从站（端口 1502）
+│   ├── test_ai.bat / test_modbus.bat  # 一键自测
+│   ├── stop_all.bat         # 停掉全部服务
+│   └── push_daily.bat       # 补推脚本
 ├── backend/
 │   ├── app/
 │   │   ├── device/          # Modbus 设备层
@@ -178,10 +189,13 @@ D:\ai-robot-competition\
 ├── docs/
 │   ├── logs/                # 脚本运行日志
 │   └── screenshots/         # 界面截图
+├── tools/                   # 运维/调试工具（.py 与 .bat 成对）
 └── fallback/                # 自研从站模拟器（不依赖商业软件，8功能码全支持）
 ```
 
 > `frontend/` 目录当前为空，Day2 后用于承载前端页面；`prompts/` 用于存放 LLM 提示词。
+> 所有 `.bat` 于 2026-10-17 从根目录归置进 `scripts/`，内部改用 `%~dp0..` 动态定位项目根，
+> 双击脚本或从任意位置调用均可正常运行，不再依赖 `D:\ai-robot-competition` 硬编码。
 
 ## 四·零、孪生软件对接（2026-10-16 软件已安装，待启用 Modbus）
 
@@ -210,12 +224,12 @@ D:\ai-robot-competition\
 
 | 端口 | 用途 | 启动脚本 |
 | --- | --- | --- |
-| **502** | 后端网页默认从站（三从站）| `1_start_slave.bat`（**不带端口参数**）|
-| **1502** | **Sim IPT 孪生联调** | `3_start_twin_slave.bat` |
+| **502** | 后端网页默认从站（三从站）| `scripts\1_start_slave.bat`（**不带端口参数**）|
+| **1502** | **Sim IPT 孪生联调** | `scripts\3_start_twin_slave.bat` |
 
 两个可同时运行，互不冲突。
 
-⚠️ `1_start_slave.bat` 跑的是默认 502，**Sim IPT 连的是 1502**——
+⚠️ `scripts\1_start_slave.bat` 跑的是默认 502，**Sim IPT 连的是 1502**——
 用它连 1502 必然 timeout（Step43 踩过）。
 
 ### 拿到端口后我要做的事
