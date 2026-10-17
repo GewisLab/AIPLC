@@ -30,6 +30,7 @@ from backend.app.device.device_profile import (
     ROLE_SENSOR,
     DeviceProfile,
     describe_profiles,
+    enable_twin_profile,
     profile_store,
 )
 from backend.app.device.modbus_client import (
@@ -267,6 +268,44 @@ async def switch_profile(pid: str):
         "ok": True,
         "profile": p.to_dict(),
         "current_target": device_client.target,
+    }
+
+
+@app.post("/api/connection/twin", summary="一键切到数字孪生设备")
+async def switch_to_twin():
+    """
+    把数字孪生产线（1502 端口）设为当前设备并建立连接。
+
+    【为什么需要这个接口 —— Step46 实测】
+    现场现象：页面关节位置与速度永远 0.00。
+    实测根因：后端激活的是 502 的 PLC 档案，
+    而Sim IPT 的数据在 1502。
+    **不是同步机制坏了，是连错了从站。**
+    模拟器 HR 0~11 按设计为空，页面读到真值 0，显示 0.00 而非 --。
+
+    原来要解这个问题得先在页面新建档案再点连接，步骤多。
+    这个接口把「启用 + 切换 + 连接」三步合成一次调用。
+
+    注意它**同时改内存与磁盘**（profile_store.add 会落盘），
+    因此后端重启后孪生仍是当前设备——
+    正式答辩前请用页面切回 502 演示多设备协同。
+    """
+    try:
+        twin = enable_twin_profile()
+    except Exception as e:                       # noqa: BLE001
+        return {"ok": False, "error": f"启用孪生档案失败：{e}"}
+
+    ok = device_client.switch_profile(twin)
+    return {
+        "ok": ok,
+        "profile": twin.to_dict(),
+        "current_target": device_client.target,
+        "connected": device_client.connected,
+        "message": (
+            f"已切到「{twin.name}」{twin.host}:{twin.port}#{twin.slave_id}"
+            + ("，连接成功" if ok else "，但连接失败——请确认 1502 从站已启动")
+        ),
+        "latency": device_client.get_latency_stats(),
     }
 
 

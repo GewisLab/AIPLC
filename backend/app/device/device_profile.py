@@ -483,6 +483,36 @@ def build_twin_profiles(port: int = 1502, slave_id: int = 1) -> list:
     ]
 
 
+def enable_twin_profile(port: int = 1502, slave_id: int = 1) -> DeviceProfile:
+    """
+    把数字孪生档案设为启用状态并激活，返回该档案。
+
+    【为什么要这个函数 —— Step46 实测踩出来的坑】
+    孪生档案原本是运行时手工加的，存data/profiles.json，
+    且 enabled=False。于是：
+
+        后端启动 → 读档案 → 激活第一个启用的档案 = 502 的PLC
+        → 页面读 502 → 模拟器 HR 0~11 按设计是空的
+        → **关节位置与速度永远显示 0.00**
+
+    现场表现是「数据不更新」，但根因是**连错了从站**，
+    不是同步机制坏了。这个函数把孪生档案置为启用，
+    页面即可在「设备联调」里一键切过去。
+
+    注意：这是**启用**（参与列表显示与批量连接），
+    真正的切换仍由页面点「连接」触发——保留现场演示的手动感，
+    符合官方 2.2.2「手动输入 IP 一键建立/断开连接」的要求。
+    """
+    twins = build_twin_profiles(port=port, slave_id=slave_id)
+    if not twins:
+        raise RuntimeError("build_twin_profiles 返回空列表")
+    p = twins[0]
+    p.enabled = True
+    profile_store.add(p)
+    logger.info("已启用数字孪生档案：%s:%s#%s", p.host, p.port, p.slave_id)
+    return p
+
+
 # 模块级单例
 profile_store = ProfileStore()
 
