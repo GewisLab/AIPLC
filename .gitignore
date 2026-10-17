@@ -9,6 +9,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
+.pytest_cache/
 
 # 忽略日志与截图中的临时文件（保留目录）
 docs/logs/*.tmp

@@ -37,7 +37,7 @@ try:
     from pymodbus.client import ModbusTcpClient
     from backend.app.device.codec import decode_real
 except ImportError:
-    print("[ERROR] 缺少依赖，请先运行 install_env.bat")
+    print("[ERROR] 缺少依赖，请先运行 scripts\\install_env.bat")
     sys.exit(1)
 
 HOST = "127.0.0.1"

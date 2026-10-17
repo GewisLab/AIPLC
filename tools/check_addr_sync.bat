@@ -1,6 +1,8 @@
 @echo off
 setlocal
-cd /d D:\ai-robot-competition
+rem === locate project root (tools\ 的上一级) ===
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 rem ============================================================
 rem   CHECK ADDRESS SYNC - AGENTS.md vs config.py
@@ -14,10 +16,10 @@ rem   RUN THIS
 rem     After changing any address in config.py
 rem ============================================================
 
-set PYEXE=D:\ai-robot-competition\.venv\Scripts\python.exe
+set PYEXE=%ROOT%\.venv\Scripts\python.exe
 if not exist "%PYEXE%" (
   echo [ERROR] python not found.
-  echo Please run install_env.bat first.
+  echo Please run scripts\install_env.bat first.
   pause
   exit /b 1
 )
@@ -33,6 +35,6 @@ echo   If it FAILS: the docs and code disagree.
 echo   Fix BOTH: AGENTS.md table AND config.py docstring.
 echo ------------------------------------------------------------
 echo.
-if not exist docs\logs mkdir docs\logs
-echo addr_sync check done > docs\logs\check_addr_sync.log
+if not exist "%ROOT%\docs\logs" mkdir "%ROOT%\docs\logs"
+echo addr_sync check done > "%ROOT%\docs\logs\check_addr_sync.log"
 pause

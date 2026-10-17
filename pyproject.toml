@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aiplc"
+version = "0.1.0"
+description = "AI+工业机器人数智化监控平台：Modbus 实时采集 + 大模型指令生成 + 多设备监控与故障诊断"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "AIPLC Contributors" }]
+keywords = ["modbus", "fastapi", "industrial-ai", "plc", "robot", "nsfc"]
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+    "pymodbus>=3.6.0",
+    "pydantic>=2.6.0",
+    "pyyaml>=6.0.1",
+    "websockets>=12.0",
+    "jieba>=0.42.1",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]

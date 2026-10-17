@@ -22,7 +22,7 @@
   HR 104~105     current_1 (REAL)
   HR 110~115     波动区（空区，随便写）
 
-运行方式：双击 D:\\ai-robot-competition\\start_simulator.bat
+运行方式：双击 scripts\\1_start_slave.bat
 """
 
 import math
@@ -213,7 +213,7 @@ def main():
 
     print("-" * 62)
     print("模拟器已启动。")
-    print(f"请把 test_modbus_conn.py 顶部 PORT 改成 {PORT} 后运行 test_modbus.bat")
+    print(f"请把 test_modbus_conn.py 顶部 PORT 改成 {PORT} 后运行 scripts\\test_modbus.bat")
     print("要停止本模拟器，直接关掉这个黑色窗口即可。")
     print("-" * 62)
     print()

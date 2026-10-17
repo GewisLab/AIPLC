@@ -1,6 +1,8 @@
 @echo off
 setlocal
-cd /d D:\ai-robot-competition
+rem === locate project root (this script lives in scripts\, parent is project root) ===
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 rem ============================================================
 rem   START SLAVE ON PORT 1502 - for Sim IPT twin link
@@ -17,10 +19,10 @@ rem     502  = default simulator (for the backend web page)
 rem     1502 = this script (for Sim IPT)
 rem ============================================================
 
-set PYEXE=D:\ai-robot-competition\.venv\Scripts\python.exe
+set PYEXE=%ROOT%\.venv\Scripts\python.exe
 if not exist "%PYEXE%" (
   echo [ERROR] python not found.
-  echo Please run install_env.bat first.
+  echo Please run scripts\install_env.bat first.
   pause
   exit /b 1
 )

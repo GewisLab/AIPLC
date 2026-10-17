@@ -2,7 +2,7 @@
 GLM-4 大模型连接验证脚本
 
 用途：确认 API Key 是否有效、模型能否正常调用、网络通不通。
-运行方式：双击 D:\\ai-robot-competition\\test_ai.bat
+运行方式：双击 scripts\\test_ai.bat
 
 三个测试：
   1. 配置检查 —— .env 是否存在、Key 是否读到
