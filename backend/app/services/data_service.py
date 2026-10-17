@@ -35,6 +35,29 @@ logger = logging.getLogger(__name__)
 JOINT_SAMPLE_INTERVAL = 0.5
 
 
+def _get_loop():
+    """
+    尝试拿到当前正在运行的事件循环。
+
+    【为什么需要这个函数 —— Step47】
+    采集循环跑在普通线程里，普通线程里调 get_running_loop() 必定抛
+    RuntimeError。而 run_coroutine_threadsafe 需要一个 loop 对象。
+    所以必须在**事件循环正在运行的时机**（即 FastAPI 启动阶段）
+    把 loop 抓下来存着，供采集线程后续使用。
+
+    返回 None 表示当前不在事件循环里（例如纯后台线程启动的测试场景），
+    此时实时推送不可用，但采集本身不受影响。
+    """
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        # 退化路径：uvicorn 有时会把 loop 暴露在 policy 上
+        try:
+            return asyncio.get_event_loop_policy().get_event_loop()
+        except Exception:                          # noqa: BLE001
+            return None
+
+
 class DataService:
     """
     数据服务：后台采集 + 内存缓存 + WebSocket 广播
@@ -61,8 +84,11 @@ class DataService:
         # 缓存的最新一帧数据，结构见 _empty_frame()
         self._latest: dict[str, Any] = self._empty_frame()
 
-        # 已连接的 WebSocket 客户端集合，用于实时推送
+        # 订阅者集合 + 主事件循环引用（见 _broadcast 的说明）
         self._subscribers: set[Any] = set()
+        # 采集线程是普通线程，拿不到运行中的事件循环，
+        # 必须在 FastAPI 启动时（事件循环正在跑的时候）捕获并存下来。
+        self._loop: Any = None
 
         # 统计信息
         self._sample_count = 0
@@ -126,11 +152,17 @@ class DataService:
         storage.start()
         self._stop_flag.clear()
         self._thread_alive = True
+        # 【Step47 修复】在采集线程启动前捕获主事件循环。
+        # 采集线程是普通线程，里面调 asyncio.get_running_loop() 必定抛
+        # RuntimeError（实测确认），所以必须在这里——此时 FastAPI 的
+        # 事件循环正在运行——抓一次存下来给 _broadcast 用。
+        self._loop = _get_loop()
         t = threading.Thread(target=self._collect_loop, daemon=True,
                              name="modbus-collector")
         t.start()
-        logger.info("采集线程已启动，频率 %d Hz",
-                    config.METRIC_SAMPLE_MIN_HZ)
+        logger.info("采集线程已启动，频率 %d Hz，主事件循环%s",
+                    config.METRIC_SAMPLE_MIN_HZ,
+                    "已捕获" if self._loop else "未捕获（实时推送不可用）")
 
     def stop(self) -> None:
         """停止采集线程。"""
@@ -266,20 +298,41 @@ class DataService:
 
     def _broadcast(self, frame: dict) -> None:
         """
-        把一帧数据推送给所有订阅者。
+        把一帧数据推送给所有 WebSocket 订阅者。
 
-        注意：这里用「线程安全的排程」把 async 的 send 扔回事件循环执行，
-              因为采集线程是普通线程，不能直接 await。
+        【为什么不能用 asyncio.get_running_loop() —— Step47 实测踩坑】
+        采集线程是**普通线程**，不是 asyncio 线程。
+        在普通线程里调 get_running_loop() 必然抛：
+            RuntimeError: no running event loop
+        原代码把这个异常当成「正常情况」静默 return，
+        于是**实时推送从来没发生过**，页面只能靠手动点更新才变。
+        而页面上的温度/电压/电流曲线却是动的——
+        因为那些走了另一条轮询路径，掩盖了推送失效的事实。
+
+        正解：start() 时在事件循环正在运行时捕获一次，
+        存进 self._loop，之后用 run_coroutine_threadsafe 投递。
         """
         if not self._subscribers:
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # 不在事件循环里（纯后台线程启动的情况），跳过推送
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            # 不再静默跳过——记一次日志，否则现场很难察觉推送没生效
+            if not getattr(self, "_warned_no_loop", False):
+                self._warned_no_loop = True
+                logger.warning(
+                    "主事件循环未捕获，实时推送不可用（页面需手动刷新）")
             return
+
+        dead = []
         for ws in list(self._subscribers):
-            asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+            try:
+                asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+            except Exception as e:                   # noqa: BLE001
+                # 单个订阅者异常不能影响其他订阅者，更不能影响采集
+                dead.append(ws)
+                logger.debug("推送失败，移除该订阅者：%s", e)
+        for ws in dead:
+            self._subscribers.discard(ws)
 
     # ================= 对外查询接口 =================
 

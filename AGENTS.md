@@ -2051,3 +2051,78 @@ current_target = 127.0.0.1:502#1← 仍是 502！
 ### 测试无回归
 motion_calc 39/39、integration 14/14、diagnostics 22/22、
 storage 20/20、knowledge 24/24、logic_check 87 项全绿。
+
+---
+
+## 【2026-10-17-Step47】修复实时推送失效（页面数字要手动点更新才变）
+
+**现象**：关节位置与速度显示的是**真实值**（A1 −48.00、A2 18.00、速度 2.20），
+说明 502/1502 切换已成功；但**数字不会自己刷新**，必须点「更新」按钮。
+
+### 🔴 根因：`_broadcast()` 里的事件循环获取方式根本不可能成功
+
+原代码：
+```python
+def _broadcast(self, frame: dict) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return          # ← 静默跳过
+    for ws in list(self._subscribers):
+        asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+```
+
+`_broadcast` 跑在**采集线程**（普通 `threading.Thread`）里。
+实测确认：
+```
+In collector thread, asyncio.get_running_loop():
+  raises -> RuntimeError: no running event loop
+  => _broadcast returns early, push NEVER happens
+```
+`get_running_loop()` 只在**事件循环正在运行的线程里**才拿得到 loop，
+而采集线程从来不是那个线程。
+→ **实时推送从项目第一天起就没生效过。**
+
+### ⭐ 为什么这个 bug 藏了这么久
+
+现场表现是「**部分**数字要手动点更新」，很容易误判成前端问题。
+之所以没被早点发现，是因为：
+- **温压流曲线是动的** —— 走了另一条轮询路径（`refreshStatus` 每 2秒）
+- **关节位置与速度不动** —— 只靠 WebSocket 推
+两套机制并存，掩盖了推送彻底失效的事实。
+
+**教训：同页面上两套刷新机制并存时，
+一处坏掉会被另一处掩盖。要逐个功能单独验证「它自己在动」。**
+
+### 修复
+
+1. `start()` 时用 `_get_loop()` **捕获一次**主事件循环并存进 `self._loop`
+   —— 此时 FastAPI 事件循环正在运行，是唯一能拿到 loop 的时机
+2. `_broadcast()` 改用 `self._loop`，并 `run_coroutine_threadsafe` 投递
+3. **不再静默跳过** —— 拿不到 loop 时打一条 warning，
+   并清理推送失败的订阅者，避免僵尸连接堆积
+
+### 新增测试
+
+`backend/tests/test_broadcast.py` —— **14/14 全绿**
+锁住「订阅者能持续收到帧」这个行为，防止改回去没人发现。
+
+| 项 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 订阅后1.5s 收到帧数 | **0** | **15** |
+| 推送频率 | 0 Hz | **10.0 Hz** |
+| 多订阅者 | — | 各 +9 帧，无偏袒 |
+| 取消订阅 | — | 停止接收，不影响他人 |
+
+### ⚠️ 新增铁律
+
+⚠️ **普通线程里永远拿不到 `get_running_loop()`**。
+需要跨线程投递协程时，必须在启动阶段捕获 loop 存起来，
+不能在被调用时才去取、更不能把 RuntimeError 当正常情况静默吞掉。
+
+⚠️ **页面同一功能若同时存在轮询与 WebSocket 两条路径，
+必须分别验证** —— 一条坏掉会被另一条掩盖。
+
+### 测试无回归
+broadcast 14/14、motion_integration 14/14、motion_calc 39/39、
+diagnostics 22/22、storage 20/20、knowledge 24/24、logic_check 87 项全绿。
