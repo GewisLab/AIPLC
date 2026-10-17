@@ -24,10 +24,14 @@ import { DevicePanel } from "./components/DevicePanel.jsx";
 import { KnowledgePanel } from "./components/KnowledgePanel.jsx";
 import { ControlPanel } from "./components/ControlPanel.jsx";
 import { AddressTable } from "./components/AddressTable.jsx";
+import { TrajectoryPanel } from "./components/TrajectoryPanel.jsx";
+import { ConsistencyPanel } from "./components/ConsistencyPanel.jsx";
 
 const TABS = [
   { key: "monitor", label: "运行监控" },
   { key: "agent", label: "工业智能体" },
+  { key: "motion", label: "运动学与优化" },
+  { key: "consistency", label: "一致性验证" },
   { key: "alarm", label: "诊断与报警" },
   { key: "device", label: "设备联调" },
   { key: "knowledge", label: "知识服务" },
@@ -131,6 +135,18 @@ export default function App() {
       {tab === "agent" && (
         <div className="grid">
           <div className="col-12"><AgentPanel caps={caps} /></div>
+        </div>
+      )}
+
+      {tab === "motion" && (
+        <div className="grid">
+          <div className="col-12"><TrajectoryPanel /></div>
+        </div>
+      )}
+
+      {tab === "consistency" && (
+        <div className="grid">
+          <div className="col-12"><ConsistencyPanel /></div>
         </div>
       )}
 

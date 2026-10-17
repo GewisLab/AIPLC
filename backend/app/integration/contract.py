@@ -277,6 +277,38 @@ SIGNALS: List[Dict[str, Any]] = [
 #: 命令通道信号名（符号名寻址，与孪生侧一致）
 CMD_SIGNAL_NAMES: List[str] = CMD_SIGNALS
 
+# ============================================================
+# 值类型推导
+# ============================================================
+# 每个信号补一个 value_type 字段，声明它是整数还是 REAL 浮点。
+#
+# 【为什么必须有这个字段】
+# 一致性验证会把探测值写进寄存器再读回比对。若不区分值类型，
+# 拿浮点 123.5 去写单寄存器信号，会被 int() 截断成 123，
+# 读回自然是 123 —— 比对「必然失败」，而失败原因看起来像设备错位。
+# 这是典型的「验证工具自己出错，却报告被测对象有问题」。
+#
+# 推导规则（与既有约定一致，不新造概念）：
+#   coil     → bool（开关量）
+#   holding + words=2 → real（REAL 双寄存器浮点）
+#   holding + words=1 → int（单寄存器整数，如命令码）
+for _sig in SIGNALS:
+    if _sig["kind"] == "coil":
+        _sig["value_type"] = "bool"
+    elif _sig.get("words", 1) >= 2:
+        _sig["value_type"] = "real"
+    else:
+        _sig["value_type"] = "int"
+del _sig
+
+
+def value_type(name: str) -> Optional[str]:
+    """按信号名取值类型；找不到返回 None。"""
+    for item in SIGNALS:
+        if item["name"] == name:
+            return item.get("value_type")
+    return None
+
 #: 六关节角信号名（按 A1~A6 顺序）
 JOINT_SIGNALS: List[str] = [f"joint_a{i + 1}" for i in range(JOINT_COUNT)]
 

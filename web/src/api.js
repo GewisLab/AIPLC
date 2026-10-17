@@ -72,6 +72,29 @@ export const api = {
   devices: () => request("/api/devices"),
   history: (hours) => request(`/api/history?hours=${hours}&limit=3000`),
 
+  // ---- 运动学与轨迹优化 ----
+  kinematicsModels: () => request("/api/kinematics/models"),
+  kinematicsModel: (key) => request(`/api/kinematics/model?model_key=${key}`),
+  setSceneRanges: (modelKey, ranges) =>
+    request("/api/kinematics/scene-ranges", {
+      method: "POST",
+      body: { model_key: modelKey, ranges },
+    }),
+  optimizeMethods: () => request("/api/agent/optimize-methods"),
+  optimizeTrajectory: (points, modelKey, intervalS = 1.0) =>
+    request("/api/agent/optimize-trajectory", {
+      method: "POST",
+      body: { points, model_key: modelKey, interval_s: intervalS },
+    }),
+
+  // ---- 一致性验证 ----
+  consistencyMethods: () => request("/api/consistency/methods"),
+  consistencyVerify: () => request("/api/consistency/verify", { method: "POST" }),
+  consistencyReport: () => request("/api/consistency/report"),
+
+  // ---- 孪生软件安装位置 ----
+  installLocation: () => request("/api/integration/install"),
+
   // ---- 写操作 ----
   command: (action, value = true) =>
     request("/api/command", { method: "POST", body: { action, value } }),

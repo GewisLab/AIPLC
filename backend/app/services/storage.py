@@ -39,13 +39,14 @@ Python 自带 sqlite3 模块，**不需要额外安装任何数据库**，
 
 import csv
 import io
+import json
 import logging
 import os
 import queue
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,35 @@ CSV_MAX_ROWS = 100000
 # 重连一次通常就能写进去。官方要求「本地存储 ≥7 天」，不能因为一次瞬时抖动丢样本。
 WRITE_RETRY = 4# 最多尝试 4 次（含首次）
 WRITE_RETRY_DELAY = 0.15        # 基础退避秒数，实际按次数递增
+
+
+def _dump_or_none(value: Any) -> Optional[str]:
+    """
+    把关节角/运动量序列化成 JSON 文本；无数据时返回 None。
+
+    返回 None 而不是 "null" 或 "{}"：
+      - NULL 在 SQLite 里不占额外空间，历史查询时也好判断「这帧没采到」
+      - 空字符串会被当成有效 JSON 解析，反而要多加一层判断
+    序列化失败也返回 None —— 存不进去不该让采集线程崩，
+    采集是高频路径，异常必须收敛在这里。
+    """
+    if not value:
+        return None
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as e:
+        logger.debug("关节/运动量序列化失败，本帧不落该列: %s", e)
+        return None
+
+
+def _load_json_or_none(text: Optional[str]) -> Optional[Any]:
+    """把 JSON 文本还原成对象；空或损坏时返回 None。"""
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
 
 
 class StorageService:
@@ -137,15 +167,44 @@ class StorageService:
                     volt        REAL,
                     curr        REAL,
                     material    INTEGER DEFAULT 0,
-                    alarm_worst TEXT    DEFAULT 'NORMAL'
+                    alarm_worst TEXT    DEFAULT 'NORMAL',
+                    joints      TEXT,
+                    motion      TEXT
                 )
             """)
             # 时间索引：历史查询都按时间范围过滤，没索引会全表扫描
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON samples(ts)")
+
+            # ---- 旧库迁移 ----
+            # 早期版本的表没有 joints/motion 两列。若不迁移，
+            # 后续 INSERT 带这两列会直接报 "no column named joints"，
+            # 而现场看到的只是「数据不更新」，看不出是表结构问题。
+            # 用 ALTER TABLE ADD COLUMN 补列（SQLite 支持且幂等判断后再做）。
+            self._migrate_columns(conn, {
+                "joints": "TEXT",
+                "motion": "TEXT",
+            })
+
             conn.commit()
             logger.info("数据表就绪：%s", DB_PATH)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_columns(conn, columns: Dict[str, str]) -> None:
+        """
+        补齐缺失的列（幂等）。
+
+        用 PRAGMA table_info 拿现有列名，缺的才 ALTER。
+        不能直接 ALTER —— SQLite 对重复加列会报错，而启动路径上
+        每次都会执行一次，必须做成幂等的。
+        """
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(samples)")}
+        for name, decl in columns.items():
+            if name in existing:
+                continue
+            conn.execute(f"ALTER TABLE samples ADD COLUMN {name} {decl}")
+            logger.info("已为 samples 表补充列：%s %s", name, decl)
 
     # ================= 写库线程 =================
 
@@ -215,7 +274,8 @@ class StorageService:
         """
         rows = [
             (r.get("ts"), r.get("temp"), r.get("volt"), r.get("curr"),
-             int(bool(r.get("material"))), r.get("alarm_worst", "NORMAL"))
+             int(bool(r.get("material"))), r.get("alarm_worst", "NORMAL"),
+             r.get("joints_json"), r.get("motion_json"))
             for r in batch
         ]
 
@@ -226,8 +286,9 @@ class StorageService:
                 try:
                     conn.executemany(
                         "INSERT INTO samples "
-                        "(ts, temp, volt, curr, material, alarm_worst) "
-                        "VALUES (?, ?, ?, ?, ?, ?)", rows)
+                        "(ts, temp, volt, curr, material, alarm_worst, "
+                        "joints, motion) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
                     conn.commit()
                 finally:
                     conn.close()
@@ -276,6 +337,15 @@ class StorageService:
             "curr": s.get("current_1"),
             "material": frame.get("material_arrived", False),
             "alarm_worst": frame.get("alarm_worst", "NORMAL"),
+            # 关节角与运动量以 JSON 文本入库。
+            # 存 JSON 而不是拆 12 个列的理由：
+            #   1. 关节数随机器人型号变化（四轴 SCARA 与六轴通用件），
+            #      拆列要么固定 6 列浪费，要么改表结构；
+            #   2. 查询时按需解析，历史曲线通常只取 1~2 个关节，
+            #      不必为全部关节付解析代价；
+            #   3. 与前端的数据帧结构一致，少一层格式转换。
+            "joints_json": _dump_or_none(frame.get("joints")),
+            "motion_json": _dump_or_none(frame.get("motion")),
         }
 
         with self._lock:
@@ -300,10 +370,15 @@ class StorageService:
         返回：
             {
               "count": 实际条数,
-              "points": [{"ts","temp","volt","curr","alarm_worst"}, ...],
+              "points": [{"ts","temp","volt","curr","alarm_worst",
+                          "joints","motion"}, ...],
               "hours": 回溯小时数,
               "elapsed_ms": 查询耗时（用于验证 ≤2 秒指标）
             }
+
+        joints/motion 为可选项：默认 None 以保持既有调用方行为不变
+        （趋势分析、CSV 导出都只需要温压流）。需要轨迹曲线时传
+        with_motion=True，此时才多付 JSON 解析的开销。
         """
         t0 = time.perf_counter()
         since = time.time() - hours * 3600
@@ -311,7 +386,7 @@ class StorageService:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT ts, temp, volt, curr, alarm_worst "
+                "SELECT ts, temp, volt, curr, alarm_worst, joints, motion "
                 "FROM samples WHERE ts >= ? ORDER BY ts ASC",
                 (since,)
             ).fetchall()
@@ -341,7 +416,9 @@ class StorageService:
             "returned": len(sampled),
             "points": [
                 {"ts": round(r[0], 2), "temp": r[1], "volt": r[2],
-                 "curr": r[3], "alarm_worst": r[4]}
+                 "curr": r[3], "alarm_worst": r[4],
+                 "joints": _load_json_or_none(r[5]),
+                 "motion": _load_json_or_none(r[6])}
                 for r in sampled
             ],
             "hours": hours,

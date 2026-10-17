@@ -1102,3 +1102,175 @@ async def auth_status():
     页面用它提示用户当前是否处于「无鉴权」的危险状态。
     """
     return describe_auth()
+
+
+# ================= 运动学参数与轨迹优化 =================
+
+@app.get("/api/kinematics/models", summary="机器人运动学参数库")
+async def kinematics_models():
+    """
+    返回全部已登记型号的运动学约束。
+
+    每台含：关节范围、速度/加速度上限、构型分类、负载/臂展/重复精度。
+    这些是轨迹优化与安全校验的硬约束来源。
+
+    【与 agent/capabilities 的分工】
+    capabilities 讲「支持哪些型号、用什么指令风格」；
+    本接口讲「这些型号的物理约束是什么」。
+    一个面向代码生成，一个面向运动安全。
+    """
+    from backend.app.services import kinematics
+    return kinematics.describe()
+
+
+@app.get("/api/kinematics/model", summary="单个型号的运动学约束")
+async def kinematics_model(model_key: str):
+    """按型号取运动学约束；未登记时返回明确错误，不返回空对象。"""
+    from backend.app.services import kinematics
+    kin = kinematics.get(model_key)
+    if kin is None:
+        return {"ok": False,
+                "error": f"未登记的机器人型号：{model_key}",
+                "available": kinematics.available_models()}
+    return {"ok": True, "model": kin.to_dict()}
+
+
+class SceneRangesRequest(BaseModel):
+    """场景级关节范围注入请求体。"""
+    model_key: str
+    ranges: list[list[float]]   # [[min,max], ...] 每个关节一项
+
+
+@app.post("/api/kinematics/scene-ranges", summary="注入场景级关节范围")
+async def set_scene_ranges(req: SceneRangesRequest):
+    """
+    注入孪生场景的实测关节范围，覆盖默认（规格书）值。
+
+    【为什么需要这个接口】
+    孪生软件的机器人库是按场景组织关节范围的 —— 同一台 IRB120
+    在不同工装、不同安装方式下可用范围本就不同。默认值是保守初值，
+    现场导入场景后应注入实测范围，避免把保守值当真实约束用。
+
+    范围个数与轴数不一致会拒绝：静默错位比报错危险得多。
+    """
+    from backend.app.services import kinematics
+    try:
+        ok = kinematics.set_scene_ranges(
+            req.model_key, [(float(lo), float(hi)) for lo, hi in req.ranges])
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if not ok:
+        return {"ok": False,
+                "error": f"未登记的机器人型号：{req.model_key}",
+                "available": kinematics.available_models()}
+    return {"ok": True, "model": kinematics.get(req.model_key).to_dict()}
+
+
+class TrajectoryRequest(BaseModel):
+    """轨迹优化请求体。"""
+    points: list[list[float]]   # [[a1..a6], ...] 路径点序列
+    model_key: str = "abb_irb120"
+    interval_s: float = 1.0     # 相邻点间隔（秒），用于速度估算
+
+
+@app.get("/api/agent/optimize-methods", summary="轨迹优化方法说明")
+async def optimize_methods():
+    """
+    列出轨迹优化涵盖的检查项与阈值。
+
+    答辩用：说明不是「做了个优化」而是每类优化都有明确判据与阈值。
+    """
+    from backend.app.services import trajectory
+    return trajectory.describe()
+
+
+@app.post("/api/agent/optimize-trajectory", summary="轨迹优化")
+async def optimize_trajectory(req: TrajectoryRequest):
+    """
+    对一条关节轨迹做完整优化。
+
+    补齐赛题 2.2.1「程序自动校验与优化」第②条的运动层面要求：
+    自动规避奇异点与碰撞风险，缩短无效运动路径。
+
+    返回优化后的轨迹、全部问题记录、统计数据（含行程缩短量）。
+
+    【为什么超速只告警不改轨迹】
+    降速会改变现场节拍，那是工艺决策不是算法决策。
+    程序负责指出「这段机器人跟不上」，由现场决定降速还是加分点。
+    """
+    from backend.app.services import trajectory
+    result = trajectory.optimize_trajectory(
+        req.points, req.model_key, interval_s=req.interval_s)
+    payload = result.to_dict()
+    if not result.ok:
+        payload["available"] = None
+        from backend.app.services import kinematics
+        payload["available"] = kinematics.available_models()
+    return payload
+
+
+# ================= 一致性验证（决赛取证）=================
+
+@app.get("/api/consistency/methods", summary="一致性验证方法说明")
+async def consistency_methods():
+    """
+    说明一致性验证怎么做、为什么这样做。
+
+    决赛要求原文是「验证虚拟仿真与实体控制逻辑的一致性」。
+    本接口与 /api/consistency/verify 一起构成这个要求的答卷。
+    """
+    from backend.app.integration import consistency
+    return consistency.describe()
+
+
+@app.post("/api/consistency/verify", summary="执行一致性验证")
+async def consistency_verify():
+    """
+    执行写后读回的一致性验证。
+
+    方法：向每个可写信号写入已知探测值 → 立即读回 → 比对 → 恢复原值。
+    这比被动只读更强：只读只能证明「有数据」，写后读回才能证明
+    「字节序与地址映射没有错位」。
+
+    【安全性】
+      1. 只碰契约里 direction=platform_write 的信号；
+      2. 探测值是安全量级，不触发机器人动作；
+      3. 每项验证完立即恢复原值，恢复失败会在结果里明确报告
+         （restored=false），不会静默留下探测值。
+    """
+    from backend.app.integration import consistency
+    return consistency.verify_roundtrip(device_client)
+
+
+@app.get("/api/consistency/report", summary="一致性验证报告")
+async def consistency_report():
+    """
+    生成完整的一致性验证报告（含结论摘要），可直接作为答辩证据。
+
+    报告含三部分：
+      link             链路是否在线、契约信号探测结果
+      static_checks    静态字段比对（契约声明的信号是否都能读到）
+      roundtrip_checks 写后读回数值比对
+    """
+    from backend.app.integration import consistency
+    return consistency.build_report(device_client)
+
+
+# ================= 孪生软件安装位置 =================
+
+@app.get("/api/integration/install", summary="孪生软件安装位置")
+async def install_location():
+    """
+    定位 Sim IPT 的安装位置，并说明命中的发现策略。
+
+    【为什么不写死路径】
+    每台机器的安装位置不同（默认在 Program Files，也可能在
+    自定义盘符或绿色解压版）。写死路径等于换机器即失败，
+    且报错看不出是路径问题。这里按四级策略现场发现：
+    环境变量 → 注册表 → 常见路径 → 浅层扫描。
+    """
+    from backend.app.integration import installation
+    return {
+        **installation.find_install_root(allow_deep_scan=False).to_dict(),
+        "strategies": installation.describe_discovery(),
+    }
