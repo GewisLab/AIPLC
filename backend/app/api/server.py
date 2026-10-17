@@ -40,6 +40,12 @@ from backend.app.device.modbus_client import (
     device_manager,
     describe_connection,
 )
+from backend.app.api.auth import (
+    auth_middleware,
+    describe_auth,
+    get_session_token,
+    is_auth_disabled,
+)
 from backend.app.services.data_service import data_service
 
 # 配置日志格式，便于排查现场问题
@@ -66,6 +72,15 @@ async def lifespan(_app: FastAPI):
     logger.info("采集线程状态: %s", "运行中" if data_service._thread_alive
                 else "未启动")
     logger.info("后端就绪，页面: http://127.0.0.1:8000  接口文档: /docs")
+    # ---- 鉴权信息（Step53 H4）----
+    if is_auth_disabled():
+        logger.warning("[鉴权] 已被环境变量 AUTH_DISABLED 关闭！"
+                       "当前任何人都可控制设备，仅限答辩现场临时使用")
+    else:
+        logger.info("[鉴权] 本机绑定 + 启动 token 已启用")
+        logger.info("[鉴权] 本次启动 token = %s",
+                    get_session_token())
+        logger.info("[鉴权] 非本机的写操作需带此 token（本机请求自动放行）")
     logger.info("=" * 60)
 
     yield  # ---- 应用在此期间提供服务 ----
@@ -83,6 +98,10 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+# ================= 鉴权中间件（Step53 H4）=====================
+#挂在最前面，确保后续所有路由都经过鉴权。
+app.middleware("http")(auth_middleware)
 
 
 # ================= 请求/响应模型 =================
@@ -1046,6 +1065,33 @@ async def index():
 
     页面直接内嵌在这里，是为了让零基础操作员不用管静态文件目录，
     启动后浏览器打开 http://127.0.0.1:8000 就能看到界面。
+
+    【Step53鉴权注入】
+    后端把本次启动的 token 注入页面，页面 fetch 拦截器自动带上，
+    因此**操作员无需手动输入任何 token**，演示流程零摩擦。
+    这是「本机绑定」之外的第二层保险：
+    本机请求本来就被放行，token 只在非本机访问时才起作用。
     """
     from backend.app.api.page import PAGE_HTML
-    return PAGE_HTML
+    html = PAGE_HTML
+    if not is_auth_disabled():
+        token = get_session_token()
+        # 注入到 <head> 末尾，页面加载时 window.__AUTH_TOKEN__ 即可用
+        inject = (f"<script>window.__AUTH_TOKEN__={token!r};"
+                  f"window.__AUTH_REQUIRED__=false;</script>")
+        html = html.replace("</head>", inject + "\n</head>", 1)
+    else:
+        html = html.replace(
+            "</head>",
+            "<script>window.__AUTH_TOKEN__=null;"
+            "window.__AUTH_REQUIRED__=false;</script>\n</head>", 1)
+    return html
+
+
+@app.get("/api/auth/status", summary="鉴权状态")
+async def auth_status():
+    """
+    返回鉴权配置（**不含 token 本身**，避免被日志或截图泄露）。
+    页面用它提示用户当前是否处于「无鉴权」的危险状态。
+    """
+    return describe_auth()

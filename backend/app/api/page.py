@@ -908,6 +908,33 @@ PAGE_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+/* ================= 鉴权 fetch 拦截（Step53）=================
+   后端在 </head> 前注入了 window.__AUTH_TOKEN__。
+   这里统一劫持 fetch，让所有写操作自动带上 token——
+   比逐个改 15 处 fetch 调用可靠得多，且漏不掉。
+   ---------------------------------------------------------- */
+(function(){
+  const _tok = window.__AUTH_TOKEN__;
+  if(!_tok) return;                    // 后端未注入（鉴权关闭）则不拦截
+  const _orig = window.fetch.bind(window);
+  window.fetch = function(input, init){
+    try{
+      let url = (typeof input === 'string') ? input : (input && input.url);
+      const method = ((init && init.method) ||
+                      (input && input.method) || 'GET').toUpperCase();
+      // 只给写操作加 token，读接口加了也是浪费
+      if(url && url.startsWith('/api/') && method !== 'GET' && method !== 'HEAD'){
+        init = init || {};
+        const h = new Headers(init.headers || {});
+        h.set('X-Auth-Token', _tok);
+        init.headers = h;
+        input = (typeof input === 'string') ? input : input;
+      }
+    }catch(e){ /* 拦截失败就退回原生行为，不影响功能 */ }
+    return _orig(input, init);
+  };
+})();
+
 /* ================= 全局状态 ================= */
 let ws = null;                 // WebSocket 连接
 const history = { temp:[], volt:[], curr:[] };  // 曲线数据，最多 60 点
@@ -2097,7 +2124,13 @@ async function refreshStatus(){
 /* ================= 接收实时数据 ================= */
 function connectWS(){
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  // 【Step53】WebSocket 握手是 GET，不能用 Header，
+  // 所以 token 走查询参数。后端 /ws 端点不强制校验（本机已放行），
+  // 但带上它保证将来收紧策略时也不用改前端。
+  const _t = window.__AUTH_TOKEN__
+             ? ('?token=' + encodeURIComponent(window.__AUTH_TOKEN__))
+             : '';
+  ws = new WebSocket(`${proto}://${location.host}/ws${_t}`);
 
   ws.onopen = () => console.log('WebSocket 已连接');
   ws.onclose = () => {

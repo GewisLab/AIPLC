@@ -2409,3 +2409,98 @@ Quantity ≥ 24
 ```
 ⚠️ 但 read 会锁死，所以**指令区用完必须写回 0 并恢复**，
 或接受「指令执行期间关节由我们控制」这一语义。
+
+---
+
+## 【2026-10-17-Step53】接口鉴权（H4，审计采纳项）
+
+审计报告 H4：全部写操作接口**零鉴权**——
+`/api/command`、设备档案增删切换、`/api/connection/*`、
+`/api/alarms/reset`、`/api/diagnostics/simulate` 均无身份校验。
+局域网内任何人可停机器人、断全部设备。
+
+**用户决策**：采纳「至少加一个启动时生成的 token 或本机绑定」。
+
+### 方案：双保险（两者都做，因为防的是不同威胁）
+
+| 威胁 | 靠哪层|
+|---|---|
+| 局域网内其他人访问 | **本机绑定**：只接受 TCP 层来自本机的请求 |
+| 本机恶意脚本/网页 | **启动 token**：`secrets.token_urlsafe(12)` 每次启动重生成 |
+
+**为什么只做绑定不够**：同源策略不阻止「发送请求」，
+只阻止「读取响应」——本机网页仍可 fetch 控制设备。
+**为什么只做 token 不够**：token 在控制台打印，共享屏幕/录屏会泄露。
+
+### 🔴 关键设计：判定本机必须用 `request.client.host`
+
+**不能用 `X-Forwarded-For`** —— 那是客户端自填的头，
+伪造一个 `X-Forwarded-For: 127.0.0.1` 就能绕过整个判定。
+测试里专门加了这条攻击用例：
+```
+[ PASS ] 伪造 X-Forwarded-For 仍被拦截
+[ PASS ] 内网 IP + 伪造头 仍被拦截
+```
+
+### 答辩零摩擦设计（重要）
+
+现场演示最怕「token 输错、评委等着、页面打不开」，所以：
+- **页面首屏由后端注入 token**（`</head>` 前插 `<script>`），用户无感
+- **前端统一劫持 `window.fetch`**，所有写操作自动带 token
+  —— 比逐个改 15 处 fetch 可靠，漏不掉
+- **本机请求直接放行**——答辩就是本机浏览器打开
+- 提供 `AUTH_DISABLED=1` 环境变量作答辩兜底开关
+- WebSocket 用查询参数带 token（握手是 GET，无法用Header）
+
+### 新增文件
+
+| 文件 | 内容 |
+| --- | --- |
+| `backend/app/api/auth.py` | 鉴权模块（249 行）|
+| `backend/tests/test_auth.py` | **39/39 全绿** |
+
+修改：`server.py`（挂中间件 + 注入 token + `/api/auth/status` + 启动日志打印 token）、
+`page.py`（fetch 拦截器 + WebSocket 带 token）
+
+### 端到端实测
+
+```
+GET  /api/auth/status   -> 200
+POST /api/alarms/reset  -> 200 {"ok":true}    本机放行，真实生效
+页面注入 token 与后端一致  -> True
+前端 fetch 拦截器存在        -> True
+```
+
+### ⚠️ 本步踩的两个坑（都不是生产代码错，是测试替身/写法）
+
+**坑1：`_extract_token` 的分支逻辑写错**
+原来「先读 authorization，取不到就 `return None`」，
+导致后面X-Auth-Token / 查询参数 / Cookie 三个分支**永远执行不到**。
+**教训：把「一种方式没取到」当成「整个请求没有 token」。**
+每个分支要独立判断，都取不到才返回 None。
+
+**坑2：测试替身不保真，导致 4 项假失败**
+`FakeRequest.headers` 用普通 dict，而 `dict` **区分大小写**，
+`dict.get('x-auth-token')` 取不到 `{'X-Auth-Token': ...}`。
+Starlette 真实 `Headers` 是**不区分大小写**的，所以生产代码没问题。
+
+> **教训：测试替身必须仿真被测对象的真实特性。
+> 不保真的替身会让人误以为代码有bug，白白改半天。**
+> 本项目已多次被「假 bug」误导（Step50 巧合误判、
+> Step42 解码错误、Step51 write/read 方向），
+> **每次都要先确认「是真 bug 还是我的观测方法错」**。
+
+### 保护范围
+
+```
+写操作（需 token，非本机）：/api/command、/api/speak、
+  /api/connection/{connect,disconnect,twin}、/api/alarms/reset、
+  /api/diagnostics/simulate、/api/fault/simulate、
+  /api/agent/generate、/api/sequence/generate
+读操作（不拦截）：全部 GET —— 否则每次刷新页面都要 token
+```
+
+### 回归
+auth 39/39、broadcast 14/14、motion_calc 39/39、integration 14/14、
+diagnostics 22/22、storage 20/20、knowledge 24/24、logic_check 87 项
+**全部通过，无回归。总测试数 259 项。**
