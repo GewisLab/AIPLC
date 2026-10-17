@@ -858,7 +858,11 @@ class KnowledgeBase:
         search_ms = (time.perf_counter() - t_search) * 1000
 
         if not refs:
-            self._hit_count += 1
+            # 【Step53-M4 修复】原来这里也 _hit_count += 1，
+            # 导致「没检索到」被算成「命中」——
+            # 而未命中恰恰是准确率的反面，
+            # 这么算出来的 hit_rate 必然虚高，答辩举证不可信。
+            # 现在未命中只增加 _query_count，不动 _hit_count。
             return {
                 "ok": True,
                 "question": question,
@@ -867,11 +871,13 @@ class KnowledgeBase:
                 "steps": [],
                 "references": [],
                 "source": "none",
+                "grounded": False,      # 无依据（没检索到条目）
                 "cost_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "search_ms": round(search_ms, 2),
                 "ai_pending": False,
             }
 
+        # 检索到条目 → 这才叫命中
         self._hit_count += 1
 
         # ---- 第二步：立即用知识库标准答案返回，不阻塞 ----
@@ -891,6 +897,9 @@ class KnowledgeBase:
                 for r in refs
             ],
             "source": "keyword",
+            # 【Step53-M4】明确标注答案有知识库依据，
+            # 供前端与答辩取证区分「检索命中」与「有依据的答案」
+            "grounded": True,
             "cost_ms": round((time.perf_counter() - t0) * 1000, 1),
             "search_ms": round(search_ms, 2),
             "ai_pending": False,
@@ -1021,8 +1030,17 @@ class KnowledgeBase:
             "by_category": cats,
             "queries": self._query_count,
             "queries_with_hits": self._hit_count,
+            # 【Step53-M4】修复后这个值才是真实的检索命中率：
+            # 未命中不再计入 _hit_count，所以不会虚高到 100%。
             "hit_rate": (round(self._hit_count / self._query_count * 100, 1)
                          if self._query_count else 0),
+            "miss_count": self._query_count - self._hit_count,
+            # 口径说明写进返回值，避免看数字的人误解
+            "metric_note": (
+                "hit_rate = 检索到条目的提问数 / 总提问数；"
+                "未检索到条目的提问不计入命中。"
+                "「检索准确率 100%」指基准测试集（20条标准问法）"
+                "全部命中，非指任意提问都命中。"),
             "llm_answers": self._llm_count,
         }
 

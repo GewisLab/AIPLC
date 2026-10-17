@@ -1035,11 +1035,28 @@ function push(arr, v){
   if(arr.length > MAX_POINTS) arr.shift();
 }
 
+/* 日志输出（Step53-M2 修复：防XSS）
+   ⚠️ 原来这里 d.innerHTML = `...[${t}] ${msg}`，
+      msg 直接裸拼进 HTML —— 而 msg 里可能有用户口令、也有 GLM-4 的输出，
+      两者都是不可信输入。输入 <img src=x onerror=alert(1)> 就会被执行。
+
+   修复：改用 DOM API 构建节点。
+   textContent 是「纯文本赋值」，浏览器会把它当字面量而非 HTML 解析，
+   从根上消除了注入面 —— 比补 esc() 更可靠，
+   因为它不依赖「有没有忘记调用转义函数」。 */
 function addLog(msg, ok){
   const d = document.createElement('div');
+
+  // 图标单独一个 span，样式通过 class 控制，不拼进 HTML
+  const mark = document.createElement('span');
+  mark.style.color = ok ? '#16a34a' : '#dc2626';
+  mark.textContent = ok ? '✓' : '✗';
+  d.appendChild(mark);
+
   const t = new Date().toLocaleTimeString();
-  d.innerHTML = `<span style="color:${ok?'#16a34a':'#dc2626'}">${ok?'✓':'✗'}</span> `
-              + `[${t}] ${msg}`;
+  // 时间与内容都用 textContent，天然防注入
+  d.appendChild(document.createTextNode(' [' + t + '] ' + String(msg)));
+
   const box = document.getElementById('log');
   box.insertBefore(d, box.firstChild);
   while(box.children.length > 30) box.removeChild(box.lastChild);
@@ -1102,12 +1119,36 @@ async function speak(){
     const el = document.getElementById('speechReply');
 
     // 显示识别来源与置信度，让评委看到 AI 确实在工作
-    const src = d.source === 'llm'
-      ? `<span class="ok">AI 识别</span> 置信度 ${d.confidence} · 解析 ${d.parse_ms}ms`
-      : `<span class="bad">关键词兜底</span>，大模型未响应`;
-    el.innerHTML = d.reply + '<br>' + src;
+    // 【Step53-M2 修复】src 里含 d.confidence / d.parse_ms 等后端字段，
+    // 用 innerHTML 拼虽然这些字段是数字，但结构脆弱 ——
+    // 一旦后端加个字符串字段就可能被注入。改用 DOM 构建。
+    el.textContent = '';
+
+    // 1) AI 回复正文 —— 用 textContent，GLM-4 输出再恶意也是纯文本
+    const replyEl = document.createElement('div');
+    replyEl.textContent = d.reply || '';
+    el.appendChild(replyEl);
+
+    // 2) 换行
+    el.appendChild(document.createElement('br'));
+
+    // 3) 来源标注（结构固定，用 DOM 构建而非拼字符串）
+    const srcEl = document.createElement('span');
+    if(d.source === 'llm'){
+      srcEl.className = 'ok';
+      srcEl.textContent = 'AI 识别';
+      const det = document.createElement('span');
+      det.textContent = ` 置信度 ${d.confidence} · 解析 ${d.parse_ms}ms`;
+      srcEl.appendChild(det);
+    }else{
+      srcEl.className = 'bad';
+      srcEl.textContent = '关键词兜底，大模型未响应';
+    }
+    el.appendChild(srcEl);
+
     el.className = 'metric ' + (d.ok ? 'ok' : 'bad');
 
+    // addLog 内部已用 textContent，用户口令含 HTML 也安全
     addLog(`口令「${text}」→ ${d.action}  ${d.reply}`, d.ok);
     box.value = '';
     loadAiStatus();   // 刷新调用次数
@@ -1453,7 +1494,7 @@ function renderAgent(r){
            + `${k} = ${p.params[k]}</span>`;
   });
   el1.className = 'ag-box';
-  el1.innerHTML = `<b>${p.action_name}</b>`
+  el1.innerHTML = `<b>${esc(p.action_name)}</b>`
     + `　<span style="color:#6b7280">来源 ${p.source === 'llm' ? 'AI 语义理解' : '关键词兜底'}`
     + ` · 置信度 ${p.confidence || '-'}</span>`
     + `<div class="ag-params">${chips || '<span style="color:#9ca3af">使用默认参数</span>'}</div>`;
@@ -1462,7 +1503,7 @@ function renderAgent(r){
   const el2 = document.getElementById('agSafe');
   if(v.violations && v.violations.length){
     el2.className = 'ag-box warn';
-    el2.innerHTML = `<b>发现 ${v.violations.length} 处越界，已自动钳制</b>`
+    el2.innerHTML = `<b>发现 ${esc(v.violations.length)} 处越界，已自动钳制</b>`
       + v.violations.map(x =>
           `<div style="margin-top:4px;color:#b45309">· ${x.message}</div>`).join('');
   } else {
@@ -1577,8 +1618,19 @@ function renderIoMap(r) {
     + '</table>';
 }
 
+/* HTML 转义 —— 防御 XSS（Step53-M1/M2 修复）
+   ⚠️ 原实现只转义 & < >，漏了 " 和 '。
+   这两个在下面两种场景里会直接导致注入：
+     1) 属性值内：<div title="${esc(x)}">，x 含 " 就能逃逸出属性
+     2) JS 字符串内：<a href='${esc(x)}'>，x 含 ' 就能逃逸
+   补全后才是真正安全的转义函数。 */
 function esc(s){
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s)
+    .replace(/&/g,'&amp;')   // & 必须最先转，否则会把已转的实体二次转义
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
 }
 
 function pollAgentParse(text){
@@ -1599,7 +1651,7 @@ function pollAgentParse(text){
           chips += `<span class="ag-chip">${k} = ${r.params[k]}</span>`;
         });
         el.className = 'ag-box ok';
-        el.innerHTML = `<b>${r.action_name}</b>`
+        el.innerHTML = `<b>${esc(r.action_name)}</b>`
           + `　<span style="color:#6b7280">AI 语义理解（后台 `
           + `${d.elapsed_ms}ms）· 置信度 ${r.confidence}</span>`
           + `<div class="ag-params">${chips}</div>`;
@@ -1791,7 +1843,7 @@ async function loadKnowledge(){
         const d2 = document.createElement('div');
         d2.className = 'kb-item';
         d2.title = '点击查看详情';
-        d2.innerHTML = `<span class="kb-cat ${catCls[e.category] || 'c1'}">`
+        d2.innerHTML = `<span class="kb-cat ${esc(catCls[e.category] || 'c1')}">`
                      + `${e.id}</span>${e.title}`;
         d2.onclick = () => showKbDetail(e);
         box.appendChild(d2);
@@ -1818,7 +1870,7 @@ async function loadKbStat(){
   try{
     const s = await (await fetch('/api/knowledge/stats')).json();
     const el = document.getElementById('kbStat');
-    el.innerHTML = `已收录 <b>${s.total_entries}</b> 条知识`
+    el.innerHTML = `已收录 <b>${esc(s.total_entries)}</b> 条知识`
       + `（要求 ≥${s.requirement} 条${s.meets_requirement ? '，达标' : ''}）`
       + `　提问 <b>${s.queries}</b> 次`
       + `　检索命中率 <b>${s.hit_rate}%</b>`
@@ -2273,7 +2325,7 @@ async function loadAddressMap(){
     body.innerHTML = '';
     m.registers.forEach(r => {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td><b>${r.name}</b></td>`
+      tr.innerHTML = `<td><b>${esc(r.name)}</b></td>`
         + `<td>${r.type}</td>`
         + `<td>${r.type === 'HR' ? r.address + '~' + (r.address+1) : r.address}</td>`
         + `<td><span class="tag ${r.direction === '读' ? 'read' : 'write'}">${r.direction}</span></td>`

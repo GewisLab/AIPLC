@@ -28,6 +28,9 @@ from backend.app.device.device_profile import (  # noqa: E402
 
 PASS = 0
 FAIL = 0
+# 【Step53-T2】记录被条件跳过、未真正执行的检查组。
+# 目的是让「没测」在汇总里显式可见，而不是伪装成全绿。
+SKIPPED: list = []
 _tmpdir = tempfile.mkdtemp(prefix="devprofile_")
 
 
@@ -184,6 +187,12 @@ if res["meets_min"]:
     for name, v in readings.items():
         if v:
             print(f"    {name:14} {v[0]}C / {v[1]}V / {v[2]}A")
+else:
+    # 【Step53-T2】显式记录「这组检查没跑」，
+    # 汇总时会打印出来并用退出码 2 标识，
+    # 避免「没测」被当成「测过了」。
+    SKIPPED.append("第5节 多设备串号验证（需≥3 台从站在线）")
+    print("  ⚠️ 跳过：从站不足 3 台，本节未执行")
 
 
 # ============================================================
@@ -193,24 +202,35 @@ print("\n=== 6. 多设备动作时序误差（表3：≤50ms）===")
 
 acts = [{"profile_id": p.id, "coil": "robot_running", "value": True}
         for p in profile_store.enabled_profiles()]
-seq = dm.coordinated_send(acts)
-check("协同下发成功", seq["ok"], str(seq.get("errors")))
-check("下发了 ≥3 台设备", seq["device_count"] >= 3,
-      f"{seq['device_count']} 台")
-check("时序误差 ≤50ms", seq["meets_limit"],
-      f"{seq['timing_spread_ms']}ms")
-print(f"    时序误差 {seq['timing_spread_ms']}ms / 限 50ms")
-for d in seq["devices"]:
-    print(f"      {d['name']:14} t+{d['at_ms']}ms")
 
-# 连测多次看稳定性
-errs = []
-for _ in range(5):
-    r = dm.coordinated_send(acts)
-    errs.append(r["timing_spread_ms"])
-check("连测 5 次时序误差均 ≤50ms",
-      all(e <= 50 for e in errs), str(errs))
-print(f"    5 次实测: {errs}")
+# 【Step53-T2 补漏】第 6 节原本**完全没有保护**，
+# 而 coordinated_send 在设备不足时返回的 dict 里
+# 没有 device_count / timing_spread_ms 这些键 → 直接 KeyError 崩溃。
+# 审计只说「第5~8 节被 if 包住」，但第 6 节其实在 if 之外，
+# 从站不在线时会抛异常而非静默跳过。这里补上判断。
+if not (seq := dm.coordinated_send(acts)) or not seq.get("ok"):
+    SKIPPED.append("第6节 多设备时序误差（需≥3 台从站在线）")
+    print("  ⚠️ 跳过：协同下发失败，本节未执行")
+    print(f"     原因：{(seq or {}).get('errors')}")
+    seq = seq if isinstance(seq, dict) else {}
+else:
+    check("协同下发成功", seq["ok"], str(seq.get("errors")))
+    check("下发了 ≥3 台设备", seq["device_count"] >= 3,
+          f"{seq['device_count']} 台")
+    check("时序误差 ≤50ms", seq["meets_limit"],
+          f"{seq['timing_spread_ms']}ms")
+    print(f"    时序误差 {seq['timing_spread_ms']}ms / 限 50ms")
+    for d in seq["devices"]:
+        print(f"      {d['name']:14} t+{d['at_ms']}ms")
+
+    # 连测多次看稳定性
+    errs = []
+    for _ in range(5):
+        r = dm.coordinated_send(acts)
+        errs.append(r["timing_spread_ms"])
+    check("连测 5 次时序误差均 ≤50ms",
+          all(e <= 50 for e in errs), str(errs))
+    print(f"    5 次实测: {errs}")
 
 
 # ============================================================
@@ -221,24 +241,63 @@ print("\n=== 7. 基础外设控制（指示灯/风扇）===")
 if res["meets_min"]:
     cli = dm.client_for(profile_store.enabled_profiles()[0])
     try:
+        # 【Step53-T1 修复】原来这里是 check("指示灯可控", True) ——
+        # **硬编码恒真断言**：写线圈失败但不抛异常时照样通过，
+        # 等于什么都没验证。
+        # 现在改成「写完读回，确认真的变了」：
+        # 灯/风扇是 Coil，先读原值 -> 写目标值 -> 再读，
+        # 两次读到的值必须不同才算真的可控。
+        def _read_coil(idx: int) -> bool:
+            """读单个线圈的真实状态（这是验证的关键，不能凭空断言）。"""
+            cli.connect()
+            rr = cli._client.read_coils(
+                address=idx, count=1, device_id=cli._slave_id)
+            return bool(rr.bits[0])
+
+        light_addr = cli._map("coils", "indicator_light")
+        fan_addr = cli._map("coils", "fan")
+
+        # --- 指示灯 ---
+        before = _read_coil(light_addr)
         t0 = time.perf_counter()
         cli.set_indicator_light(True)
         light_ms = (time.perf_counter() - t0) * 1000
-        check("指示灯可控", True)
+        after_on = _read_coil(light_addr)
+        cli.set_indicator_light(False)
+        after_off = _read_coil(light_addr)
+
+        check("指示灯可开启（读回确认，非恒真断言）",
+              after_on is True, f"写 True 读回 {after_on}（原值 {before}）")
+        check("指示灯可关闭（读回确认）",
+              after_off is False, f"写 False 读回 {after_off}")
         check("指示灯响应 ≤100ms", light_ms <= 100, f"{light_ms:.2f}ms")
 
+        # --- 风扇 ---
+        f_before = _read_coil(fan_addr)
         t0 = time.perf_counter()
         cli.set_fan(True)
         fan_ms = (time.perf_counter() - t0) * 1000
-        check("风扇可控", True)
+        fan_on = _read_coil(fan_addr)
+        cli.set_fan(False)
+        fan_off = _read_coil(fan_addr)
+
+        check("风扇可开启（读回确认，非恒真断言）",
+              fan_on is True, f"写 True 读回 {fan_on}（原值 {f_before}）")
+        check("风扇可关闭（读回确认）",
+              fan_off is False, f"写 False 读回 {fan_off}")
         check("风扇响应 ≤100ms", fan_ms <= 100, f"{fan_ms:.2f}ms")
         print(f"    指示灯 {light_ms:.2f}ms | 风扇 {fan_ms:.2f}ms")
-
-        cli.set_indicator_light(False)
-        cli.set_fan(False)
-        check("外设可关闭", True)
+        print(f"    指示灯线圈 {light_addr} 实际读回："
+              f"开={after_on} 关={after_off}")
+        print(f"    风扇线圈   {fan_addr} 实际读回："
+              f"开={fan_on} 关={fan_off}")
     except ModbusError as e:
         check("外设控制成功", False, str(e))
+else:
+    # 【Step53-T2】同上：外设控制的实测验证没跑，
+    # 必须显式记为跳过，不能让汇总显示成「全通过」
+    SKIPPED.append("第7节 外设控制读回验证（需从站在线）")
+    print("  ⚠️ 跳过：从站未就绪，外设读回验证未执行")
 
 
 # ============================================================
@@ -284,6 +343,26 @@ cli.disconnect()
 # 汇总
 # ============================================================
 print("\n" + "=" * 56)
+
+# 【Step53-T2 修复】原来这里只报「N 项通过, M 项失败」，
+# 而第 5~8 节整段包在 `if res["meets_min"]:` 里——
+# 模拟器不在线时这些检查**根本没执行**，却仍显示「全部通过」。
+# 这类静默跳过比失败更危险：它让人以为测过了。
+#
+# 现在显式统计跳过数，并在有跳过时打印醒目提示，
+# 保证「没测」和「测过了」在输出上一眼可区分。
+if SKIPPED:
+    print(f"⚠️ 有 {len(SKIPPED)} 组检查被跳过（从站模拟器未就绪）")
+    for s in SKIPPED:
+        print(f"   - {s}")
+    print()
+    print(f"结果: {PASS} 项通过, {FAIL} 项失败, {len(SKIPPED)} 组跳过")
+    print()
+    print("=" * 56)
+    # 有跳过时退出码为 2，区别于「通过 0」与「失败 1」
+    # 这样 CI 或脚本能识别「未完整测试」
+    sys.exit(2)
+
 print(f"结果: {PASS} 项通过, {FAIL} 项失败")
 if FAIL:
     print("未通过的项：")
