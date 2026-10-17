@@ -24,6 +24,7 @@ from backend.app.device import config
 from backend.app.device.device_profile import profile_store
 from backend.app.device.modbus_client import ModbusError, device_client
 from backend.app.services.diagnostics import diagnostics
+from backend.app.services.motion_calc import motion_solver
 from backend.app.services.storage import storage
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ class DataService:
         # 关节角采集状态（限频读取，见 _collect_loop 里的说明）
         self._last_joint_ts = 0.0
         self._last_joints: dict | None = None
+        self._last_motion: dict | None = None
 
         self._started = True
         logger.info("DataService 初始化完成")
@@ -96,6 +98,9 @@ class DataService:
             },
             "timestamp": 0.0,
             "sample_index": 0,
+            # 机械臂运动学（官方模块4 要求「实时显示位置、运行速度」）
+            "joints": None,
+            "motion": None,
             # 报警相关字段由采集循环填充，前端统一按这个结构处理
             "alarm_worst": "NORMAL",
             "alarms": [],
@@ -167,16 +172,30 @@ class DataService:
                 if now - self._last_joint_ts >= JOINT_SAMPLE_INTERVAL:
                     self._last_joint_ts = now
                     try:
-                        frame["joints"] = device_client.read_joints()
+                        jd = device_client.read_joints()
+                        frame["joints"] = jd
+                        # 【2026-10-17新增】速度/加速度解算。
+                        # 关键设计：解算**搭关节角的顺风车**，
+                        # 在同一个 2Hz 时隙里做，不额外发 FC03。
+                        # 若单独给运动量发一次报文，10Hz 会掉到 5Hz，
+                        # 直接撞「采集频率 >=10Hz」这条硬指标。
+                        frame["motion"] = motion_solver.solve(jd["joints"])
                     except Exception as e:       # noqa: BLE001
                         # 关节读失败不该影响主采集：
                         # 没接孪生软件时这是常态，不是异常。
                         frame["joints"] = None
+                        frame["motion"] = None
+                        # 解算器状态也要一并清掉——否则下次连上时
+                        # 会拿「上次断线前的角度」和「这次的连续帧」做差，
+                        # 算出荒唐的速度尖峰。
+                        motion_solver.reset()
                         if self._sample_count % 100 == 0:
                             logger.debug("关节角读取失败（可能未接孪生）：%s", e)
                 else:
                     frame["joints"] = self._last_joints
+                    frame["motion"] = self._last_motion
                 self._last_joints = frame["joints"]
+                self._last_motion = frame["motion"]
 
                 # 故障诊断：每帧都跑一遍四类诊断算法。
                 # 实测单帧耗时 0.007ms，远低于「异常识别 <=1 秒」的要求，
@@ -210,6 +229,11 @@ class DataService:
             except ModbusError as e:
                 self._errors += 1
                 self._last_error = str(e)
+                # 断线后清空解算器历史。
+                # 原因：重连后的第一帧角度与断线前那一帧可能差很远
+                # （中间机械臂可能被移动过），拿它们做差会算出
+                # 上千°/s 的假速度。宁可让重连后第一帧显示「--」。
+                motion_solver.reset()
                 # 通信失败也要跑诊断——通信异常本身就是一类诊断算法，
                 # 它会在这里判定警告级/紧急级并最终触发自动停机。
                 diag = diagnostics.on_sample({}, connected=False)

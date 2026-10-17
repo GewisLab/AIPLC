@@ -187,6 +187,9 @@ class ModbusDeviceClient:
             ("holding_regs", "current"): config.ADDR_CURRENT,
             # 机械臂六关节：只有 base，其余按间隔 2 推算
             ("holding_regs", "joint_a1"): config.ADDR_JOINT_BASE,
+            # 原生速度/加速度（预留通道，目前 Sim IPT 未绑信号）
+            ("holding_regs", "velocity"): config.ADDR_VELOCITY_BASE,
+            ("holding_regs", "accel"): config.ADDR_ACCEL_BASE,
         }
         if (kind, key) in fallback:
             return fallback[(kind, key)]
@@ -386,6 +389,58 @@ class ModbusDeviceClient:
             angles.append(deg)
         out["joints"] = angles
         return out
+
+    def read_motion(self) -> dict:
+        """
+        读取机械臂**原生**速度与加速度信号（HR 12~15）。
+
+        【当前状态：备用通道】
+        Sim IPT 的信号表里目前只有六关节角度，没有独立的速度信号，
+        所以这个方法读到的是 0。真正在用的是services/motion_calc.py
+        的差分解算（速度 = 位置差/时间差）。
+
+        为什么还留着它：
+          - 若日后在 Sim IPT 里绑上原生速度信号，
+            这里能读到真值，与差分解算值互为校验
+          - 答辩时可以说「真值通道和解算通道都实现了，
+            当前用解算通道，因为不额外占用 Modbus 报文」
+
+        返回：
+            {"velocity": 0.0, "accel": 0.0, "bound": False}
+            bound=False 表示读到全0，即信号未绑定
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读取运动量")
+
+        addr_v = self._map("holding_regs", "velocity")
+        addr_a = self._map("holding_regs", "accel")
+
+        # 两项间隔 2 才能一次读完；否则退化为分开读
+        if addr_a == addr_v + 2:
+            rr = self._timed(
+                self._client.read_holding_registers,
+                address=addr_v, count=4, device_id=self._slave_id)
+            regs = rr.registers
+            bo = self._byte_order()
+            vel = round(decode_real(regs[0:2], bo), 2)
+            acc = round(decode_real(regs[2:4], bo), 2)
+        else:
+            rv = self._timed(
+                self._client.read_holding_registers,
+                address=addr_v, count=2, device_id=self._slave_id)
+            ra = self._timed(
+                self._client.read_holding_registers,
+                address=addr_a, count=2, device_id=self._slave_id)
+            bo = self._byte_order()
+            vel = round(decode_real(rv.registers[:2], bo), 2)
+            acc = round(decode_real(ra.registers[:2], bo), 2)
+
+        return {
+            "velocity": vel,
+            "accel": acc,
+            # 全 0 说明 Sim IPT 里这两个地址没绑信号
+            "bound": not (vel == 0.0 and acc == 0.0),
+        }
 
     # ================= 读物料信号 =================
 

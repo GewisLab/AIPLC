@@ -53,7 +53,26 @@ JOINT_COUNT = 6
 ADDR_JOINTS = [ADDR_JOINT_BASE + i * 2 for i in range(JOINT_COUNT)]
 
 # 各占用的寄存器数量
+# ⚠️ 这个常量被 device_profile.py 引用（设备档案描述里要用），
+# 删掉会直接让档案模块 import 失败。别动它。
 REG_COUNT_PER_REAL = 2
+
+# 【2026-10-17 新增】机械臂原生速度 / 加速度信号地址（预留）
+#
+# 为什么不直接用它当主路径：
+#   Sim IPT 的信号表里目前只有六关节角度，没有独立的速度/加速度信号。
+#   而速度加速度完全可以由角度差分算出（见 services/motion_calc.py），
+#   差分法不额外占用 Modbus 报文，不损伤 ≥10Hz 采集硬指标。
+#   所以主路径走差分法解算，这两个地址只是留后门。
+#
+# 若日后在 Sim IPT 里找到了原生速度信号：
+#   1. 加信号、模式设write、地址填下面这个值
+#   2. 调 modbus_client.read_motion() 即可读到真值，与解算值互为校验
+ADDR_VELOCITY_BASE = 12      # HR 12~13速度 REAL
+ADDR_ACCEL_BASE = 14         # HR 14~15 加速度 REAL
+MOTION_COUNT = 2             # 速度 + 加速度
+
+# ============================================================
 
 # ============ 性能指标（大赛要求）============
 # 指令下发 <=100ms，状态回传 <=200ms，采集 >=10Hz
@@ -99,6 +118,15 @@ def describe() -> dict:
             {"name": "current_1", "type": "HR",
              "address": ADDR_CURRENT, "direction": "读",
              "unit": "A", "desc": "电流（REAL 双寄存器）"},
+            {"name": "joint_a1~a6", "type": "HR",
+             "address": ADDR_JOINT_BASE, "direction": "读",
+             "unit": "°", "desc": "六关节角度（HR 0~11，孪生软件写入）"},
+            {"name": "velocity", "type": "HR",
+             "address": ADDR_VELOCITY_BASE, "direction": "读",
+             "unit": "°/s", "desc": "原生速度信号（预留，主路径用差分解算）"},
+            {"name": "accel", "type": "HR",
+             "address": ADDR_ACCEL_BASE, "direction": "读",
+             "unit": "°/s²", "desc": "原生加速度信号（预留，主路径用差分解算）"},
         ],
         "metrics": {
             "cmd_max_ms": METRIC_CMD_MAX_MS,

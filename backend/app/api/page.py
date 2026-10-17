@@ -76,6 +76,47 @@ PAGE_HTML = """<!DOCTYPE html>
     font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;
     min-width:0;overflow-wrap:anywhere;
   }
+  /* 机械臂速度 / 加速度（Step42：官方模块4 要求「实时显示运行速度」）*/
+  .motion-grid{
+    display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;
+  }
+  @media(max-width:900px){.motion-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:520px){.motion-grid{grid-template-columns:minmax(0,1fr)}}
+  .motion-box{
+    min-width:0;background:var(--bg);border:1px solid var(--border);
+    border-radius:8px;padding:9px 11px;
+  }
+  .motion-label{font-size:12px;color:var(--muted);margin-bottom:2px}
+  .motion-num{
+    font-size:23px;font-weight:700;font-variant-numeric:tabular-nums;
+    color:var(--primary);min-width:0;overflow-wrap:anywhere;
+  }
+  .motion-box.idle .motion-num{color:var(--muted)}
+  /* 分关节速度条：用条形长度表示快慢，比数字更直观 */
+  .spd-row{
+    display:grid;grid-template-columns:repeat(6,minmax(0,1fr));
+    gap:9px;margin-top:9px;
+  }
+  @media(max-width:900px){.spd-row{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(max-width:520px){.spd-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .spd-cell{
+    min-width:0;background:var(--bg);border:1px solid var(--border);
+    border-radius:8px;padding:8px 11px;
+  }
+  .spd-head{
+    display:flex;justify-content:space-between;align-items:baseline;
+    gap:4px;font-size:11px;color:var(--muted);min-width:0;
+  }
+  .spd-num{
+    font-size:15px;font-weight:600;color:var(--text);
+    font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;
+  }
+  .spd-bar{
+    height:4px;background:var(--border);border-radius:2px;
+    margin-top:6px;overflow:hidden;
+  }
+  .spd-fill{height:100%;width:0;background:var(--primary);border-radius:2px;
+    transition:width .18s linear}
   .value{font-size:30px;font-weight:700;color:var(--primary)}
   .unit{font-size:14px;color:var(--muted);margin-left:4px;font-weight:400}
   canvas{width:100%;height:150px;display:block}
@@ -540,6 +581,33 @@ PAGE_HTML = """<!DOCTYPE html>
     <div class="joint"><span class="joint-name">A6</span><span class="joint-val" id="j6">--</span><span class="unit">°</span></div>
   </div>
   <div class="metric" id="jointMeta">HR 0~11 · 孪生软件写入 · 2Hz 采集</div>
+</div>
+
+<div class="card" style="margin-bottom:16px">
+  <h2>机械臂运行速度</h2>
+  <div class="motion-grid">
+    <div class="motion-box" id="boxSpeed">
+      <div class="motion-label">最大关节速度</div>
+      <div class="motion-num" id="spMax">--</div>
+    </div>
+    <div class="motion-box" id="boxSpeedSum">
+      <div class="motion-label">六关节速度合计</div>
+      <div class="motion-num" id="spSum">--</div>
+    </div>
+    <div class="motion-box" id="boxAccel">
+      <div class="motion-label">最大关节加速度</div>
+      <div class="motion-num" id="acMax">--</div>
+    </div>
+  </div>
+  <div class="spd-row">
+    <div class="spd-cell"><div class="spd-head"><span>A1</span><span class="spd-num" id="vs1">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb1"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A2</span><span class="spd-num" id="vs2">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb2"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A3</span><span class="spd-num" id="vs3">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb3"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A4</span><span class="spd-num" id="vs4">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb4"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A5</span><span class="spd-num" id="vs5">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb5"></div></div></div>
+    <div class="spd-cell"><div class="spd-head"><span>A6</span><span class="spd-num" id="vs6">--</span></div><div class="spd-bar"><div class="spd-fill" id="vb6"></div></div></div>
+  </div>
+  <div class="metric" id="motionMeta">有限差分法实时解算 · 2Hz · 不额外占用通信报文</div>
 </div>
 
 <div class="alarm-bar" id="alarmBar">
@@ -2070,6 +2138,75 @@ function connectWS(){
       }
       const meta = document.getElementById('jointMeta');
       if(meta) meta.textContent = 'HR 0~11 · 孪生软件写入 · 2Hz 采集 · 实时跟随';
+    }
+
+    // 机械臂运行速度与加速度（Step42新增，官方模块4 明文要求）
+    // 数据来源：services/motion_calc.py 由关节角差分实时解算
+    const mo = f.motion;
+    if(mo){
+      // 首帧或刚重连时速度还不存在，此时保持「--」不要显示 0，
+      // 因为 0.00°/s 会让人误以为机械臂静止，其实是没数据。
+      const hasSpeed = mo.speeds && mo.speeds.length === 6;
+      const spMax = document.getElementById('spMax');
+      const spSum = document.getElementById('spSum');
+      const acMax = document.getElementById('acMax');
+
+      if(hasSpeed){
+        if(spMax){
+          spMax.textContent = mo.speed_max.toFixed(2);
+          spMax.parentElement.classList.remove('idle');
+        }
+        if(spSum){
+          spSum.textContent = mo.speed_total.toFixed(2);
+          spSum.parentElement.classList.remove('idle');
+        }
+      }else{
+        if(spMax) spMax.textContent = '--';
+        if(spSum) spSum.textContent = '--';
+        if(spMax) spMax.parentElement.classList.add('idle');
+        if(spSum) spSum.parentElement.classList.add('idle');
+      }
+
+      if(acMax){
+        if(mo.accels && mo.accel_max !== null && mo.accel_max !== undefined){
+          acMax.textContent = mo.accel_max.toFixed(2);
+          acMax.parentElement.classList.remove('idle');
+        }else{
+          acMax.textContent = '--';
+          acMax.parentElement.classList.add('idle');
+        }
+      }
+
+      // 分关节速度条：条长按「该关节速度 / 200°/s」归一化。
+      // 200 是六轴机械臂单关节的常见额定速度量级，
+      // 超出的会被限幅到满条，配合数字一起看。
+      for(let i = 0; i < 6; i++){
+        const num = document.getElementById('vs' + (i + 1));
+        const bar = document.getElementById('vb' + (i + 1));
+        if(!num) continue;
+        if(hasSpeed){
+          const v = mo.speeds[i];
+          num.textContent = v.toFixed(2);
+          if(bar){
+            const pct = Math.min(100, Math.abs(v) / 200 * 100);
+            bar.style.width = pct.toFixed(1) + '%';
+          }
+        }else{
+          num.textContent = '--';
+          if(bar) bar.style.width = '0%';
+        }
+      }
+
+      const mm = document.getElementById('motionMeta');
+      if(mm){
+        let txt = '有限差分法实时解算 · 2Hz · 不额外占用通信报文';
+        if(mo.stale){
+          txt = '采集有抖动，本次沿用上一帧解算值 · 2Hz';
+        }else if(mo.moving){
+          txt = '机械臂运动中 · 位置差分解算 · 2Hz · 不额外占用通信报文';
+        }
+        mm.textContent = txt;
+      }
     }
 
     // 曲线
