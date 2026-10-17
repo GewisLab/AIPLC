@@ -1846,3 +1846,43 @@ AI 智能体虽值 8 项但需 6~8h，降到 P2 兜底。详见 `docs/完成度�
 剩余待办（`docs\明日接续.md` 已更新）：
 1. 关节角与速度**落库**（现在只在内存，历史库没有）
 2. 五类参赛材料（时间风险最高，论文复制比 <=20%）
+
+---
+
+## 【2026-10-17-Step43】排查 Sim IPT 1502 端口 timeout
+
+**现象**：Sim IPT 弹窗 `Connect Seriver[127.0.0.1:1502] timeout!`
+
+**实测诊断**：
+```
+netstat -ano | findstr :1502   →  无任何监听
+tasklist | findstr Sim         →  Sim IPT.exe PID 12256 在跑
+mbslave.exe                    →  已关掉（好事，不再抢 502）
+```
+
+**根因**：**从站模拟器没在跑**，1502 无人监听。
+关键点：`1_start_slave.bat` **不带端口参数**，跑的是默认 **502**，
+而 Sim IPT 主站面板配的是 **1502** —— 端口对不上必然 timeout。
+昨天联调成功时是手工跑 `... simulator.py 1502`，那个进程已退出。
+
+**修复**：新增 `3_start_twin_slave.bat`（专起 1502），
+并在 `1_start_slave.bat` 注释里写明端口分工。
+
+### ⭐ 端口分工表（务必记牢）
+
+| 端口 | 用途 | 启动方式 |
+| --- | --- | --- |
+| **502** | 后端网页默认从站 | `1_start_slave.bat` |
+| **1502** | Sim IPT 孪生联调 | `3_start_twin_slave.bat` |
+
+两个可同时运行，互不冲突。
+
+### ⚠️ 新增铁律
+
+1. **排查 timeout 先 `netstat -ano | findstr :1502` 确认端口有没有人监听**，
+   不要直接怀疑网络或授权问题。
+2. **给 .bat 加注释后必须重新转 CRLF** —— Write 工具写出的是 LF，
+   Edit 工具改完同样是 LF。转换命令：
+   ```bash
+   .venv\Scripts\python.exe -c "import pathlib;p=pathlib.Path('x.bat');p.write_bytes(p.read_bytes().replace(b'\r\n',b'\n').replace(b'\n',b'\r\n'))"
+   ```

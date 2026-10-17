@@ -5,6 +5,10 @@ cd /d D:\ai-robot-competition
 rem ============================================================
 rem   STEP 1of 2 - start the Modbus slave simulator
 rem   Keep this black window OPEN.
+rem
+rem   PORT 502 (the default). For Sim IPT twin link on port
+rem   1502, run 3_start_twin_slave.bat instead.
+rem   Both ports can run at the same time.
 rem ============================================================
 
 set PYEXE=D:\ai-robot-competition\.venv\Scripts\python.exe
