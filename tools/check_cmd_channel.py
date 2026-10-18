@@ -98,6 +98,17 @@ def main() -> int:
     line()
     line("⚠️ 请盯着机械臂看。")
     line()
+    line("⚠️⚠️ 关节会被锁死，务必先记住这四件事：")
+    line("  1)跑之前先记下当前六关节角度（check_joints.bat 可查）")
+    line("  2) read 写入数值后关节被驱动到该角度并锁死")
+    line("  3) 解锁：在Sim IPT 面板点【停止】再点【开始】")
+    line("     —— 用户 2026-10-18 实测确认，这是可靠方法。")
+    line("     点停止会整个拆掉 Modbus 链路，read 驱动随之停止、")
+    line("     关节释放；再点开始时已是 write 模式，残留值被覆盖。")
+    line("     只在树形视图里重新切勾选【不够】，那改的是配置，")
+    line("     而锁死发生在运行时，改配置动不了已锁定的目标值。")
+    line("  4) 用完立刻恢复，别「先放着回头再说」")
+    line()
 
     cli = ModbusTcpClient(HOST, port=PORT, timeout=3)
     if not cli.connect():

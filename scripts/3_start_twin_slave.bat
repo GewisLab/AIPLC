@@ -37,7 +37,22 @@ echo   go back to Sim IPT and click Start.
 echo.
 echo   Expected Sim IPT panel settings:
 echo     IP 127.0.0.1 / Port 1502 / Slave ID 00001 / FC 03
-echo     Start address 00000 / Quantity 6
+echo     Start address 00000 / Quantity 12
+echo.
+echo   Why Quantity 12 (not 6):
+echo     slots = Quantity, and each slot is one REAL taking 2 registers
+echo     with address interval 2. So 12 slots cover HR 00000~00023:
+echo       HR 00000~00011 : six joint angles A1~A6 (feedback, write mode)
+echo       HR 00012~00015 : velocity / acceleration reserved area
+echo       HR 00016~00023 : spare slots reserved for the command channel
+echo     Quantity 6 only reaches HR 00000~00010 and misses the rest.
+echo.
+echo   IF THE JOINTS GET LOCKED (read mode trap):
+echo     do NOT only re-toggle the checkboxes in the tree view.
+echo     Click STOP then START on this panel instead. That tears down
+echo     the Modbus link and releases the joint. Verified by the user
+echo     on 2026-10-18; it is the reliable method, not the checkbox one.
+echo     Record the six joint angles BEFORE switching anything to read.
 echo.
 "%PYEXE%" fallback\modbus_slave_simulator.py 1502
 echo.
