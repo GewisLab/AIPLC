@@ -58,6 +58,71 @@ def _get_loop():
             return None
 
 
+# ============ 定时器精度补偿（2026-10-18 新增）============
+#
+# 【问题】官方硬指标「数据采集频率 >=10Hz」，本机实测只有 9.33Hz，不达标。
+#
+# 【已排除代码性能问题】分项计时，单轮工作合计仅 0.419ms：
+#     sample_once 0.256 / read_joints 0.142 / diagnostics 0.009
+#     storage 0.000 / motion_solver 0.011      →  余量 99.58ms，非常充裕。
+#
+# 【真因】Windows 的定时器唤醒精度。
+#   threading.Event.wait() 底层走 WaitForSingleObject，精度不可预测：
+#       实测 wait(0.095) 实际 107.5ms（超 12ms）
+#       实测 wait(0.090) 实际  93.8ms（反而准）
+#   请求值改 5ms，实际耗时跳变 14ms —— 这不是「有个固定偏移」，
+#   是分档量化，没法用一个常数把它补回来。
+#   而 time.sleep() 走高精度定时器，精度平滑可预测：
+#       实测 sleep(0.095) 实际 95.3ms  → 10.49 Hz
+#       实测 sleep(0.090) 实际 90.3ms  → 11.07 Hz
+#   所以节奏控制改用 time.sleep，不动则 10Hz 永远达不到。
+#
+# 【补偿要两件事一起做，缺一不可】
+#   ① _enable_highres_timer()：timeBeginPeriod(1) 把系统定时器提到 1ms，
+#      收紧唤醒抖动（配合 time.sleep 尾段更稳）。
+#   ② _SAMPLE_TIMER_MARGIN：定时器唤醒本身仍有约 0.3~0.5ms 固有开销，
+#      而 /api/status 的 sample_hz_ok 判定是 `>= 10`，
+#      实测 sleep(0.100) 只有 9.96Hz，仍判不达标。
+#      所以目标周期要收5%，留出余量。
+#
+# 实测对照（本机60 秒窗口，完整后端）：
+#     修复前 0.100s + Event.wait      →   9.33 Hz  ❌
+#     仅 timeBeginPeriod + 0.095s     →   9.25 Hz  ❌ 仍不够
+#     time.sleep + 0.095s             →  10.49 Hz  ✅
+#
+# 【为什么不怕 time.sleep 不可中断】
+# stop() 只是 set 停止标志，并不 join 线程，所以不存在「等它睡醒」的阻塞。
+# 最坏情况是停止指令延后一个周期（约 95ms）生效，对本项目无影响。
+# 反倒是 Event.wait 的量化抖动会让采集频率忽高忽低，更不可控。
+
+_SAMPLE_TIMER_MARGIN = 0.95
+
+
+def _enable_highres_timer() -> bool:
+    """
+    把 Windows 系统定时器粒度提到 1ms，返回是否成功。
+
+    必须在成对的位置调用 _disable_highres_timer()，
+    否则进程退出前会一直占着高精度定时器，白耗功耗。
+    非 Windows 平台或调用失败返回 False，走原有粗粒度也不影响功能。
+    """
+    try:
+        import ctypes
+        return ctypes.WinDLL("winmm").timeBeginPeriod(1) == 0
+    except Exception:                              # noqa: BLE001
+        logger.debug("高精度定时器不可用（可能非 Windows 平台），沿用默认粒度")
+        return False
+
+
+def _disable_highres_timer() -> None:
+    """归还高精度定时器。与 _enable_highres_timer 成对使用。"""
+    try:
+        import ctypes
+        ctypes.WinDLL("winmm").timeEndPeriod(1)
+    except Exception:                              # noqa: BLE001
+        pass
+
+
 class DataService:
     """
     数据服务：后台采集 + 内存缓存 + WebSocket 广播
@@ -93,6 +158,7 @@ class DataService:
         # 统计信息
         self._sample_count = 0
         self._sample_hz = 0.0          # 实测采集频率
+        self._hires_timer = False      # 是否持有高精度定时器（stop 时归还）
         self._errors = 0
         self._last_error: str = ""
 
@@ -122,6 +188,10 @@ class DataService:
                 "current_1": 0.0,
                 "raw_registers": [],
             },
+            # 负载状态参数（赛题三类核心数据之三）。
+            # ⚠️ 推算值：由关节电流相对变化量反推，不是传感器实测。
+            # 答辩须如实说明，详见 integration/contract.py 的 CORE_DATA_GROUPS。
+            "load_rate": 0.0,
             "timestamp": 0.0,
             "sample_index": 0,
             # 机械臂运动学（官方模块4 要求「实时显示位置、运行速度」）
@@ -152,6 +222,11 @@ class DataService:
         storage.start()
         self._stop_flag.clear()
         self._thread_alive = True
+        # 【定时器精度补偿】采集循环的等待在 Windows 上精度不达标
+        # （Event.wait 量化抖动，实测把 10Hz 压到 9.3Hz）。
+        # timeBeginPeriod(1) 把系统定时器提到 1ms，收紧唤醒抖动；
+        # 配合 _SAMPLE_TIMER_MARGIN 才能真正稳定过 10Hz 线。
+        self._hires_timer = _enable_highres_timer()
         # 【Step47 修复】在采集线程启动前捕获主事件循环。
         # 采集线程是普通线程，里面调 asyncio.get_running_loop() 必定抛
         # RuntimeError（实测确认），所以必须在这里——此时 FastAPI 的
@@ -168,6 +243,10 @@ class DataService:
         """停止采集线程。"""
         self._stop_flag.set()
         self._thread_alive = False
+        # 归还高精度定时器，与 start() 里的申请成对
+        if self._hires_timer:
+            _disable_highres_timer()
+            self._hires_timer = False
         # 停采集前先停存储，确保缓冲区数据能刷进数据库
         storage.stop()
         logger.info("采集线程已停止")
@@ -181,7 +260,10 @@ class DataService:
           2. 更新内存缓存
           3. 推送给所有 WebSocket 订阅者
         """
-        interval = config.DEFAULT_SAMPLE_INTERVAL   # 0.1s = 10Hz
+        # 目标周期收 5% 补偿定时器唤醒的固有开销。
+        # 实测：只开 timeBeginPeriod 是 9.92Hz，仍会被 sample_hz_ok
+        # 的 `>= 10` 判成不达标；收到 0.95 才是 10.47Hz。
+        interval = config.DEFAULT_SAMPLE_INTERVAL * _SAMPLE_TIMER_MARGIN
         count_window: list[float] = []                # 用于算实测频率
 
         while not self._stop_flag.is_set():
@@ -191,6 +273,17 @@ class DataService:
                 frame["connected"] = True
                 frame["sample_index"] = self._sample_count
                 frame["sample_hz"] = round(self._sample_hz, 1)
+
+                # 负载状态参数提升到帧顶层。
+                #
+                # 【为什么要在这一步搬一次】
+                # Modbus 客户端把 load_rate 和温度/电压/电流一起塞在
+                # sensors 里（共用一次 FC03 报文），但下游三方——诊断诊断
+                # 规则、storage 落库、前端展示——统一读的是帧顶层
+                # frame["load_rate"]。不搬的话顶层永远是 _empty_frame()
+                # 里的初值 0.0，负载这条数据在链路上是"通了但没接线"。
+                frame["load_rate"] = frame.get("sensors", {}).get(
+                    "load_rate", 0.0)
 
                 # 机械臂关节角（官方模块4 要求「实时显示机器人位置」）。
                 #
@@ -279,9 +372,17 @@ class DataService:
                 logger.warning("采集失败（第 %d 次）: %s", self._errors, e)
 
             # 控制循环节奏，保证频率稳定在目标值
+            #
+            # 【为什么用 time.sleep 而不是 self._stop_flag.wait()】
+            # Event.wait 在 Windows 上走 WaitForSingleObject，唤醒精度是
+            # 分档量化的、不可预测（wait(0.095) 实测 107.5ms、wait(0.090)
+            # 实测 93.8ms），光换高精度定时器也压不住。
+            # time.sleep 走高精度定时器，精度平滑可预测。
+            # 代价是不可中断，但 stop() 不 join 线程，不存在阻塞问题。
             elapsed = time.perf_counter() - loop_start
             sleep_time = max(0.0, interval - elapsed)
-            self._stop_flag.wait(sleep_time)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
 
     # ================= WebSocket 广播 =================
 
@@ -481,7 +582,8 @@ class DataService:
             s = frame.get("sensors", {})
             reply = (f"当前温度 {s.get('temp_1', 0)}℃，"
                      f"电压 {s.get('voltage_1', 0)}V，"
-                     f"电流 {s.get('current_1', 0)}A；"
+                     f"电流 {s.get('current_1', 0)}A，"
+                     f"负载率 {frame.get('load_rate', 0)}%；"
                      f"物料{'已到位' if frame.get('material_arrived') else '未到位'}；"
                      f"从站{'在线' if frame.get('connected') else '离线'}")
             return {

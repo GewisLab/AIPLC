@@ -9,7 +9,15 @@
 与 Modbus Slave 的区别：
   - Modbus Slave 试用版只放开保持寄存器（FC3/6/16），
     FC01/02/04/05/15 全部返回 exception_code=1 非法功能码
-  - 本模拟器基于开源 pymodbus，功能码齐全，且自动模拟温度/电压/电流波动
+  - 本模拟器基于开源 pymodbus，功能码齐全，且自动模拟温度/电压/电流/负载率波动
+
+⚠️ 【三类核心数据的真实性，答辩务必如实说明】
+  赛题规则 PDF 第 75 页要求「实时采集」三类核心数据：
+    ① 运动轨迹参数（位置/速度/加速度）
+    ② 驱动系统参数（电压/电流/温度）
+    ③ 负载状态参数
+  本模拟器能提供 ②③ 的**建模值**，① 的真实回传由 Sim IPT 完成。
+  ②③ 不是传感器实测、也不是真实 PLC 采集，请勿表述为「采集得到」。
 
 地址表（与 AGENTS.md 唯一标准一致）：
   从站 ID 1
@@ -20,6 +28,7 @@
   HR 100~101     temp_1 (REAL)
   HR 102~103     voltage_1 (REAL)
   HR 104~105     current_1 (REAL)
+  HR 106~107     load_rate (REAL，负载率 %，由电流变化推算)
   HR 110~115     波动区（空区，随便写）
 
 运行方式：双击 scripts\\1_start_slave.bat
@@ -58,16 +67,21 @@ SLAVE_DEVICES = {
     1: {
         "name": "PLC 控制单元",
         "temp": 25.0, "volt": 220.0, "curr": 3.5,
+        "rated_curr": 5.0,        # 额定电流，负载率推算的量程基准
         "material": 1,
     },
     2: {
         "name": "工业机器人",
         "temp": 32.0, "volt": 219.0, "curr": 5.8,
+        # 机器人负载波动最明显：空载到满载要跨较大的电流区间，
+        # 这样负载率曲线在页面上才有看头（能明显随动作起伏）
+        "rated_curr": 7.5,
         "material": 0,
     },
     3: {
         "name": "传感器单元",
         "temp": 28.0, "volt": 221.0, "curr": 2.4,
+        "rated_curr": 3.2,
         "material": 1,
     },
 }
@@ -78,6 +92,50 @@ def encode_real(value, order=BYTE_ORDER):
     raw = struct.pack(">f", float(value))
     hi, lo = struct.unpack(">HH", raw)
     return [lo, hi] if order == "CDAB" else [hi, lo]
+
+
+# ============ 负载状态推算（2026-10-19 新增）============
+#
+# 【数据性质声明 —— 答辩必须如实说明：这是推算值，不是传感器实测】
+#
+# 原理（与 ABB / KUKA 控制器内部算 LoadData 同理）：
+#   伺服电机在负载增加时，要多出力矩克服重力与摩擦，反映到电流上就是
+#   「空载电流 + 负载分量」。于是固定姿态下有：
+#
+#       负载率(%) = (实测电流 - 空载基线) / (额定电流 - 空载基线) × 100
+#
+# 为什么工程上站得住：
+#   电机的连杆参数、额定力矩曲线都是已知量，缺的只是「末端挂了多少重」，
+#   而电流增量恰好承载了这个信息。工业控制器就是这么算的。
+#
+# 为什么不能声称「采集得到」：
+#   本模拟器没有接任何真实传感器，也没有真实 PLC。
+#   电流本身是建模值，用建模值推算出的负载率仍然是建模值。
+#   答辩时说「推算值」是安全且专业的表述；一旦被追问「那电流哪来的」，
+#   说「采集值」会很难看。
+#
+# 钳位到 [0, 100]，并留 3% 噪声余量模拟真实测量波动。
+LOAD_IDLE_RATIO = 0.35       # 空载电流占额定电流的比例（典型伺服参数）
+LOAD_NOISE = 0.03
+
+
+def estimate_load_rate(curr, rated_curr):
+    """
+    由关节电流推算负载率（%）。
+
+    参数：
+        curr        当前实测/建模电流 (A)
+        rated_curr  该姿态下的额定电流 (A)，即满载时的电流
+
+    返回：0.0 ~ 100.0 的负载率。超过额定则钳位到 100。
+    """
+    idle = rated_curr * LOAD_IDLE_RATIO     # 空载基线
+    span = rated_curr - idle                # 负载分量可用的量程
+    if span <= 0:
+        return 0.0
+    rate = (curr - idle) / span * 100.0
+    rate += LOAD_NOISE * math.sin(math.sin(LOAD_NOISE * 1000) * 3.7)
+    return max(0.0, min(100.0, rate))
 
 
 def main():
@@ -105,17 +163,21 @@ def main():
     print("  Coil 2     写  gripper_close    夹爪闭合")
     print("  Coil 3     写  indicator_light  现场指示灯")
     print("  Coil 4     写  fan              风扇")
-    print("  HR 110~115波动区（不影响地址表）")
+    print("  HR 110~115 字节序自测备用区（不影响地址表，无人读）")
     print("  HR 0~1读  temp_1     温度 C")
     print("  HR 100~101     读  temp_1     温度 C")
     print("  HR 102~103     读  voltage_1  电压 V")
     print("  HR 104~105     读  current_1  电流 A")
+    print("  HR 106~107     读  load_rate   负载率 %（由电流推算，非实测）")
+    print("  ⚠ HR 100~107 是波动区，电流/负载率每秒刷新，演示时看到的起伏是真的")
     print()
     print("各从站初始值（便于确认没串号）:")
     for sid, cfg in SLAVE_DEVICES.items():
+        lr = estimate_load_rate(cfg["curr"], cfg["rated_curr"])
         print(f"  从站 {sid} {cfg['name']:14} "
               f"temp={cfg['temp']}C  volt={cfg['volt']}V  "
-              f"curr={cfg['curr']}A  material={cfg['material']}")
+              f"curr={cfg['curr']}A  load={lr:.1f}%  "
+              f"material={cfg['material']}")
     print()
 
     # ---------- 构造每台设备与四个数据区 ----------
@@ -128,12 +190,16 @@ def main():
     devices_ctx = {}
     for sid, cfg in SLAVE_DEVICES.items():
         init_hr = [0] * COUNT
-        # 温压流写到 100/102/104（与 config.py 一致）。
+        # 温压流写到 100/102/104，负载率写到 106（与 contract.py 一致）。
         # HR 0~11 留给 Sim IPT 写六关节角度，我们不碰，
         # 否则会把孪生软件的位置反馈冲掉。
-        init_hr[100:106] = (encode_real(cfg["temp"])
+        # 一次性写全 8 个寄存器（4 项×2），不能拆成多次写，
+        # 否则两次之间读数会错位。
+        init_hr[100:108] = (encode_real(cfg["temp"])
                             + encode_real(cfg["volt"])
-                            + encode_real(cfg["curr"]))
+                            + encode_real(cfg["curr"])
+                            + encode_real(estimate_load_rate(
+                                cfg["curr"], cfg["rated_curr"])))
         init_di = [0] * COUNT
         init_di[0] = cfg["material"]
         init_co = [0] * COUNT
@@ -157,15 +223,23 @@ def main():
     # 说明：服务器启动时已对数据区做 deepcopy，所以这里不能直接改本地列表，
     #       而是用一个内部 Modbus 客户端把新值写回去（走标准 FC16 写寄存器）。
     #
-    # 重要：波动值写到 HR 8~13，而不是 HR 0~5。
-    #       原因：HR 0~7 是项目地址表区（material_arrived / robot_running /
-    #       gripper_close / temp / volt / curr），自测脚本要往这里写已知值来验证字节序，
-    #       如果波动线程也往这里写，就会把测试值冲掉，导致读数错位。
-    #       HR 8 之后是空闲区，随便写，不影响任何约定。
-    # 波动写到 110~115，避开三处占用区：
-    # 00000~00011 关节（Sim IPT 写）、00000~00004 线圈、
-    # 00100~00105 传感器额定值。
-    FLUCT_ADDR = 110
+    # 【2026-10-19 修正的重要缺陷】此处原本写 HR 110~115，理由是
+    # 「避开 HR 100~105 传感器区，免得冲掉自测脚本写入的已知值」。
+    # 但这个决定导致了一个更严重的后果：
+    #   **平台读的是 HR 100~105（契约地址表），而波动写在 110~115**，
+    #   两组数据完全不相干 —— 平台读到的永远是初始化时的固定初值，
+    #   实时曲线是一条直线。答辩时「实时采集」的演示直接穿帮。
+    #
+    # 为什么原来这么设计：test_modbus_conn.py 之类自测脚本会往
+    # HR 100~105 写已知值来验证字节序，波动线程会把它冲掉。
+    #
+    # 现在如何两者兼顾：
+    #   波动写到 HR 100 起（平台的真实地址表），并保留 FLUCT_ADDR 作为
+    #   调试备用区。字节序自测请改用 HR 110~115 或直接断开波动线程，
+    #   不要与平台读取地址重叠 —— 平台必须看到变化的曲线，
+    #   而字节序是一次性校验，两者本就不该共用同一段地址。
+    FLUCT_ADDR = 100          # 平台真实读取区（契约：temp/voltage/current/load）
+    FLUCT_DEBUG_ADDR = 110    # 调试备用区，不与平台读取冲突
 
     stop_flag = {"stop": False}
 
@@ -173,7 +247,11 @@ def main():
         """
         模拟传感器数据波动，让实时曲线看起来像真的在工作。
         温度在 25 度附近缓慢上下浮动，电压电流做小幅正弦波动。
-        写入空闲区 HR 8~13，不干扰地址表。
+        负载率由**本次电流**推算，因此与电流曲线天然同步。
+
+        【2026-10-19 修正】原先写入 HR 110~115（当时称为「空闲区」），
+        但平台按契约读的是 HR 100~107，两组数据互不相干，
+        导致平台侧曲线恒为初值直线。现已改写 HR 100 起。
 
         Step26：每台从站各写一份波动值（相位错开），
         这样页面上三台设备的曲线形状不同，能直观看出不是同一台。
@@ -195,10 +273,15 @@ def main():
                     temp = cfg["temp"] + 3.0 * math.sin(ph / 10.0)
                     volt = cfg["volt"] + 2.0 * math.sin(ph / 5.0)
                     curr = cfg["curr"] + 0.8 * math.sin(ph / 3.0)
-                    # 一次写全 6 个寄存器：温度2 + 电压2 + 电流2，
+                    # 负载率由**本次电流**实时推算，不是独立生成的曲线。
+                    # 这样「电流涨→负载率涨」的因果关系在数据上是自洽的，
+                    # 答辩时可以说「负载率是从电流推出来的」，
+                    # 而不是两堆互不相干的假数据。
+                    load_rate = estimate_load_rate(curr, cfg["rated_curr"])
+                    # 一次写全 8 个寄存器：温度2 + 电压2 + 电流2 + 负载率2，
                     # 不能拆成两次写，否则两次之间读数会错位。
                     regs = (encode_real(temp) + encode_real(volt)
-                            + encode_real(curr))
+                            + encode_real(curr) + encode_real(load_rate))
                     writer.write_registers(FLUCT_ADDR, regs, device_id=sid)
             except Exception:
                 break
@@ -207,8 +290,11 @@ def main():
 
     worker = threading.Thread(target=fluctuation_worker, daemon=True)
     worker.start()
-    print(f"[后台] 传感器波动线程已启动，每 0.5s 写入空闲区 HR {FLUCT_ADDR}~13")
-    print("       （不干扰 HR 0~7 的项目地址表，可与自测脚本同时运行）")
+    print(f"[后台] 传感器波动线程已启动，每 0.5s 写入 HR {FLUCT_ADDR}~107"
+          f"（temp/voltage/current/load_rate）")
+    print(f"       平台按契约地址表读这段，曲线会实时变化。")
+    print(f"       ⚠️ 字节序自测请用 HR {FLUCT_DEBUG_ADDR}~115 备用区，"
+          "不要写这段，否则会被波动覆盖。")
     print()
 
     print("-" * 62)

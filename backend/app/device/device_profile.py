@@ -78,6 +78,8 @@ def _default_address_map() -> dict:
             "temp": config.ADDR_TEMP,
             "voltage": config.ADDR_VOLTAGE,
             "current": config.ADDR_CURRENT,
+            # 负载状态参数（2026-10-19 新增，推算值非实测）
+            "load": config.ADDR_LOAD,
         },
         "regs_per_real": config.REG_COUNT_PER_REAL,
     }

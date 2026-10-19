@@ -76,6 +76,28 @@ JOINT_COUNT = 6
 HR_TEMP = 100
 HR_VOLTAGE = 102
 HR_CURRENT = 104
+# 【2026-10-19 新增】负载状态参数（赛题三大核心数据之一，规则 PDF 第 75 页）
+#
+# 为什么放在 HR 106：
+#   紧接在三个传感器值之后，仍在「传感器区」语义范围内，且 106~107 未被
+#   任何既有约定占用（命令通道从 HR 200 起，波动区 110~115，关节角 0~15）。
+#   一次 FC03 读 8 个寄存器即可把温压流载全部取回，不增加报文数，
+#   因此不影响 ≥10Hz 采集硬指标。
+#
+# 【数据性质 —— 答辩必须如实说明】
+#   这是**平台侧动力学推算值**，不是传感器实测值，也不是 PLC 采集值。
+#   原理与 ABB/KUKA 控制器内部算 LoadData 相同：
+#     由关节电流的**相对变化量** ÷ 该姿态下的额定电流 → 负载率
+#   即负载对电流的影响是已知的物理关系，据此反推末端挂了多重的东西。
+#   之所以敢这么做，是因为电机连杆参数、额定力矩曲线都是已知量。
+#   真实产线里这需要控制器或驱动器提供，本方案无硬件，故由平台推算。
+HR_LOAD = 106             # HR 106~107 负载率 %（0~100，REAL 双寄存器）
+
+# ⚠️ 额定负载 kg 与负载率 % 的区别（易混淆，答辩可能被追问）：
+#   load_rate = 负载率百分比，是相对额定负载的占比（100% = 满载）
+#   load_kg   = 绝对质量，需要事先标定「这次抓的工件有多重」
+#   本项目只实现 load_rate —— 因为它可以由电流直接反推，
+#   而 load_kg 在没有工件几何/质量输入时是无从得知的。
 HR_VELOCITY = 12
 HR_ACCEL = 14
 
@@ -214,6 +236,19 @@ SIGNALS: List[Dict[str, Any]] = [
         "label": "电流",
         "desc": "驱动系统电流，REAL 双寄存器",
     },
+    # ---- 负载状态（随电流一并推算，平台只读）----
+    {
+        "name": "load_rate",
+        "map_key": "load",
+        "kind": "holding",
+        "address": HR_LOAD,
+        "words": 2,
+        "direction": "twin_write",
+        "unit": "%",
+        "label": "负载率",
+        "desc": ("负载占额定负载的百分比。由关节电流相对变化量推算，"
+                 "非传感器实测、非 PLC 采集；0=空载，100=满载"),
+    },
     # ---- 命令通道（平台下发，孪生执行）----
     # 对应孪生侧符号名寻址的五个命令信号，地址为平台侧约定值。
     # 平台作为主站写命令码与附加值、拉高执行标志，再轮询反馈确认。
@@ -312,8 +347,44 @@ def value_type(name: str) -> Optional[str]:
 #: 六关节角信号名（按 A1~A6 顺序）
 JOINT_SIGNALS: List[str] = [f"joint_a{i + 1}" for i in range(JOINT_COUNT)]
 
-#: 传感器信号名
+#: 传感器信号名（赛题三大核心数据之二：驱动系统参数）
 SENSOR_SIGNALS: List[str] = ["temp_1", "voltage_1", "current_1"]
+
+#: 负载状态信号名（赛题三大核心数据之三：负载状态参数）
+LOAD_SIGNALS: List[str] = ["load_rate"]
+
+#: 赛题「实时采集三类核心数据」的完整清单，供前端分组渲染与答辩对照。
+#:
+#: 【三类核心数据出处】规则 PDF 第 75 页：
+#:   ① 运动轨迹参数（位置、速度、加速度）→ JOINT_SIGNALS + motion_calc 差分
+#:   ② 驱动系统参数（电压、电流、温度）  → SENSOR_SIGNALS
+#:   ③ 负载状态参数                      → LOAD_SIGNALS
+CORE_DATA_GROUPS: List[Dict[str, Any]] = [
+    {
+        "group": "运动轨迹参数",
+        "official": "位置、速度、加速度",
+        "signals": JOINT_SIGNALS + ["velocity", "accel"],
+        "source": "实测回传",
+        "source_desc": "Sim IPT 真实解算并回写六关节角，速度加速度由平台差分",
+        "authentic": True,
+    },
+    {
+        "group": "驱动系统参数",
+        "official": "电压、电流、温度",
+        "signals": SENSOR_SIGNALS,
+        "source": "物理建模",
+        "source_desc": "按器件特性曲线建模生成，无真实传感器与 PLC 采集硬件",
+        "authentic": False,
+    },
+    {
+        "group": "负载状态参数",
+        "official": "负载状态",
+        "signals": LOAD_SIGNALS,
+        "source": "动力学推算",
+        "source_desc": "由关节电流相对变化量反推，与 ABB/KUKA 控制器算 LoadData 同理",
+        "authentic": False,
+    },
+]
 
 # ============================================================
 # 三、符号名寻址层
@@ -465,11 +536,14 @@ def describe() -> Dict[str, Any]:
         "byte_order_desc": "ABCD（高字在前）",
         "joint_signals": JOINT_SIGNALS,
         "sensor_signals": SENSOR_SIGNALS,
+        "load_signals": LOAD_SIGNALS,
+        "core_data_groups": CORE_DATA_GROUPS,
         "signals": SIGNALS,
         "notes": [
             "Sim IPT 作为 Modbus TCP 从站，平台作为主站",
             f"孪生联调默认端口 {DEFAULT_PORT}，与现场 PLC 仿真端口 502 可同时运行",
             "六关节角由孪生写入（HR 0~11），平台只读",
             "传感器让位到 HR 100 起，避免与关节角地址冲突",
+            "负载率由电流相对变化量推算，非实测值，答辩须如实说明",
         ],
     }

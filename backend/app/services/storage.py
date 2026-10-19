@@ -169,7 +169,8 @@ class StorageService:
                     material    INTEGER DEFAULT 0,
                     alarm_worst TEXT    DEFAULT 'NORMAL',
                     joints      TEXT,
-                    motion      TEXT
+                    motion      TEXT,
+                    load_rate   REAL
                 )
             """)
             # 时间索引：历史查询都按时间范围过滤，没索引会全表扫描
@@ -183,6 +184,9 @@ class StorageService:
             self._migrate_columns(conn, {
                 "joints": "TEXT",
                 "motion": "TEXT",
+                # 负载率列（2026-10-19）。旧库没有这列，不迁移则
+                # INSERT 带该列会报 "no column named load_rate"。
+                "load_rate": "REAL",
             })
 
             conn.commit()
@@ -275,7 +279,8 @@ class StorageService:
         rows = [
             (r.get("ts"), r.get("temp"), r.get("volt"), r.get("curr"),
              int(bool(r.get("material"))), r.get("alarm_worst", "NORMAL"),
-             r.get("joints_json"), r.get("motion_json"))
+             r.get("joints_json"), r.get("motion_json"),
+             r.get("load_rate"))
             for r in batch
         ]
 
@@ -287,8 +292,8 @@ class StorageService:
                     conn.executemany(
                         "INSERT INTO samples "
                         "(ts, temp, volt, curr, material, alarm_worst, "
-                        "joints, motion) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+                        "joints, motion, load_rate) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
                     conn.commit()
                 finally:
                     conn.close()
@@ -335,6 +340,8 @@ class StorageService:
             "temp": s.get("temp_1"),
             "volt": s.get("voltage_1"),
             "curr": s.get("current_1"),
+            # 负载率（推算值，非实测）。赛题三类核心数据之三。
+            "load_rate": frame.get("load_rate"),
             "material": frame.get("material_arrived", False),
             "alarm_worst": frame.get("alarm_worst", "NORMAL"),
             # 关节角与运动量以 JSON 文本入库。
@@ -386,8 +393,8 @@ class StorageService:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT ts, temp, volt, curr, alarm_worst, joints, motion "
-                "FROM samples WHERE ts >= ? ORDER BY ts ASC",
+                "SELECT ts, temp, volt, curr, alarm_worst, joints, motion, "
+                "load_rate FROM samples WHERE ts >= ? ORDER BY ts ASC",
                 (since,)
             ).fetchall()
         except sqlite3.Error as e:
@@ -418,7 +425,9 @@ class StorageService:
                 {"ts": round(r[0], 2), "temp": r[1], "volt": r[2],
                  "curr": r[3], "alarm_worst": r[4],
                  "joints": _load_json_or_none(r[5]),
-                 "motion": _load_json_or_none(r[6])}
+                 "motion": _load_json_or_none(r[6]),
+                 # 负载率：旧库这列为 NULL，前端需容忍 None
+                 "load_rate": r[7]}
                 for r in sampled
             ],
             "hours": hours,
@@ -432,7 +441,7 @@ class StorageService:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT ts, temp, volt, curr, alarm_worst "
+                "SELECT ts, temp, volt, curr, alarm_worst, load_rate "
                 "FROM samples WHERE ts BETWEEN ? AND ? ORDER BY ts ASC",
                 (start_ts, end_ts)
             ).fetchall()
@@ -451,7 +460,7 @@ class StorageService:
             "returned": len(sampled),
             "points": [
                 {"ts": round(r[0], 2), "temp": r[1], "volt": r[2],
-                 "curr": r[3], "alarm_worst": r[4]}
+                 "curr": r[3], "alarm_worst": r[4], "load_rate": r[5]}
                 for r in sampled
             ],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),

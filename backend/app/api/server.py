@@ -45,6 +45,7 @@ from backend.app.api.auth import (
     get_session_token,
     is_auth_disabled,
 )
+from backend.app.integration import contract
 from backend.app.services.data_service import data_service
 
 # 配置日志格式，便于排查现场问题
@@ -151,8 +152,21 @@ async def address_map():
 
     前端用它动态渲染「地址表」面板，
     保证页面显示的地址与后端实际使用的地址永远一致（不会写错）。
+
+    同时透出「赛题三类核心数据」的分组与来源标注
+    （contract.CORE_DATA_GROUPS）：
+      - 运动轨迹参数 = 实测回传
+      - 驱动系统参数 = 物理建模
+      - 负载状态参数 = 动力学推算
+    前端据此在卡片上显示来源徽标。
+    为什么要在前端标出来：
+      这三类数据的真实性不同，界面上明示比被评委追问再解释更主动。
+      运动轨迹是 Sim IPT 真实回传，驱动与负载是建模/推算值，
+      混在一起不标注容易被误认为全是实测。
     """
-    return config.describe()
+    result = config.describe()
+    result["core_data_groups"] = contract.CORE_DATA_GROUPS
+    return result
 
 
 @app.get("/api/data/latest", summary="取最新一帧数据")
