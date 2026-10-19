@@ -66,6 +66,34 @@ CLEANUP_INTERVAL = 3600   # 每小时清理一次过期数据
 # CSV 导出的最大行数，防止一次导出几百万行把内存打爆
 CSV_MAX_ROWS = 100000
 
+# ============ 查询点数上限的合法区间 ============
+# 【2026-10-19 新增】limit 会从 HTTP 查询参数直接传进来
+# （server.py: /api/history 与 /api/trend 都没有对它做校验），
+# 而抽稀逻辑是 `step = total / limit`，于是：
+#   limit = 0  → ZeroDivisionError → 整个接口 HTTP 500
+#   limit < 0  → step 为负、range(负数) 为空 → **静默返回空点阵**，
+#                接口还报 200 且 count 显示有数据，前端图表直接空白。
+# 后者比崩溃更危险 —— 崩溃至少会留下痕迹，静默错误会让人以为「没数据」。
+# 实测（2026-10-19，本机真实后端）：
+#   GET /api/history?hours=24&limit=0    → HTTP 500
+#   GET /api/trend?hours=24&limit=0      → HTTP 500
+#   GET /api/history?hours=24&limit=-5   → HTTP 200, count=1189, returned=0
+QUERY_LIMIT_MIN = 1
+QUERY_LIMIT_MAX = 50000
+
+
+def _normalize_limit(limit: Any) -> int:
+    """把外部传入的 limit 夹到 [QUERY_LIMIT_MIN, QUERY_LIMIT_MAX]。
+
+    limit <= 0 统一按 QUERY_LIMIT_MIN 处理（返回 1 个点，即最新一条），
+    不解释成「不限」—— 那会让 7 天数据一次性涌进前端。
+    """
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return QUERY_LIMIT_MIN
+    return max(QUERY_LIMIT_MIN, min(n, QUERY_LIMIT_MAX))
+
 # 写库失败重试。Windows 上偶发 `attempt to write a readonly database` /
 # `database is locked`（WAL 文件被占用、杀软扫描、同步盘锁定等）属瞬时错误，
 # 重连一次通常就能写进去。官方要求「本地存储 ≥7 天」，不能因为一次瞬时抖动丢样本。
@@ -389,6 +417,7 @@ class StorageService:
         """
         t0 = time.perf_counter()
         since = time.time() - hours * 3600
+        limit = _normalize_limit(limit)
 
         conn = self._connect()
         try:
@@ -438,6 +467,7 @@ class StorageService:
                     limit: int = 5000) -> dict:
         """按自定义时间区间查询（比按小时更灵活）。"""
         t0 = time.perf_counter()
+        limit = _normalize_limit(limit)
         conn = self._connect()
         try:
             rows = conn.execute(
