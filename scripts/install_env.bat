@@ -47,16 +47,17 @@ if defined PYEXE echo     Found python: !PYEXE!
 if defined PYEXE "!PYEXE!" --version >> "%LOG%" 2>&1
 
 if not defined PYEXE (
-  echo     Python not found. Installing Python 3.12 via winget ...
-  winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements >> "%LOG%" 2>&1
-  if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
-    set PYEXE=%LOCALAPPDATA%\Programs\Python\Python312\python.exe
-    echo     Winget install finished.
-  )
-)
-
-if not defined PYEXE (
-  echo     [FAIL] Python setup failed. Manual download: https://www.python.org/downloads/
+  echo     [FAIL] Python 3.10+ not found.
+  echo.
+  echo     Why this script does not auto-install Python:
+  echo     winget is unavailable on many Windows installs (Server editions,
+  echo     LTSC, freshly imaged machines and most China-market OEM builds).
+  echo     Calling it here used to be dead code that only produced a confusing
+  echo     error, so the step was removed on purpose.
+  echo.
+  echo     [MANUAL] Install Python 3.12 from https://www.python.org/downloads/
+  echo             IMPORTANT: tick "Add python.exe to PATH" during setup.
+  echo             Then re-run this script.
   echo [FAIL] Python>> "%LOG%"
   goto step_vscode
 )
@@ -80,16 +81,9 @@ if not errorlevel 1 (
   echo     [OK] VS Code is ready.
   echo [OK] VS Code>> "%LOG%"
 ) else (
-  echo     Installing VS Code via winget ...
-  winget install -e --id Microsoft.VisualStudioCode --silent --accept-package-agreements --accept-source-agreements >> "%LOG%" 2>&1
-  where code >nul 2>&1
-  if not errorlevel 1 (
-    echo     [OK] VS Code installed.
-    echo [OK] VS Code installed>> "%LOG%"
-  ) else (
-    echo     [MANUAL] VS Code - download: https://code.visualstudio.com/Download
-    echo [MANUAL] VS Code>> "%LOG%"
-  )
+  echo     [MANUAL] VS Code - download: https://code.visualstudio.com/Download
+  echo     [INFO] VS Code is optional - the project runs fine without it.
+  echo [MANUAL] VS Code>> "%LOG%"
 )
 
 rem ================= STEP 3: Modbus tools =================

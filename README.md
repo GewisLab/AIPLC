@@ -41,11 +41,26 @@ AIPLC/
 
 ## 快速开始（Windows）
 
+### 前置条件
+
+- **Python 3.10+**，安装时务必勾选 `Add python.exe to PATH`
+  （[官网下载](https://www.python.org/downloads/)）
+- Modbus Poll / Slave 为**可选**，仅手工联调时需要；日常演示用仓库自带的
+  `fallback/modbus_slave_simulator.py` 即可，无需任何外部工具
+
+> `scripts\install_env.bat` **不会**自动安装 Python 或 VS Code。
+> 早先它会调用 winget，但 winget 在大量 Windows 装机环境（Server 版、LTSC、
+> 国内 OEM 预装镜像）里并不存在，那段分支实际是跑不通的死代码，已移除。
+> 缺 Python 时脚本会明确提示手动下载，而不是抛出一条让人摸不着头脑的报错。
+
+### 一键启动
+
 ```bat
 :: 1. 首次安装环境（Python venv + 依赖，约 3-8 分钟）
 scripts\install_env.bat
 
-:: 2. 复制配置并填入智谱 GLM-4 API Key
+:: 2. 复制配置并填入智谱 GLM-4 API Key（仅智能体对话功能需要，
+::    不填不影响后端启动与其他全部功能）
 copy .env.example .env
 
 :: 3. 启动从站模拟器（保持黑窗口打开）
@@ -65,6 +80,17 @@ python -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000
 ```
 
 > 脚本均通过 `%~dp0..` 动态定位项目根目录，不依赖固定盘符，仓库可放在任意位置。
+
+### 关于运行时数据
+
+`data/` 目录**不入库**，首次启动时自动生成，无需手工创建：
+
+| 文件 | 生成方式 |
+|---|---|
+| `data/profiles.json` | 缺失时自动写入三台默认设备档案（PLC / 机器人 / 传感器） |
+| `data/samples.db` | 自动建库；旧库缺列时自动 `ALTER TABLE` 迁移 |
+
+因此克隆下来直接跑即可，不需要额外的数据准备步骤。
 
 ## 通信约定
 

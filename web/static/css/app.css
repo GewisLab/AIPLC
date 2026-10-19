@@ -513,3 +513,65 @@
   /* 报警历史表格 */
   .hist-table{font-size:12px;max-height:180px;overflow-y:auto}
   .hist-table th,.hist-table td{padding:5px 8px}
+
+/* ============================================================
+   赛题三类核心数据 · 数据性质标注
+   ------------------------------------------------------------
+   为什么要标注：三类数据里只有「运动轨迹参数」是真实回传，
+   驱动系统参数靠物理建模、负载状态参数靠动力学推算。
+   答辩时评委一定会问「这些数是测的还是算的」，
+   所以在界面上直接把来源标出来，不等评委问。
+   三色约定：绿=实测回传（真数据）/ 蓝=物理建模 / 琥珀=动力学推算
+   ============================================================ */
+  .src-tag{
+    display:inline-flex;align-items:center;gap:4px;
+    padding:2px 8px;border-radius:11px;
+    font-size:11px;font-weight:600;line-height:1.6;
+    border:1px solid transparent;white-space:nowrap;
+  }
+  .src-tag::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+  .src-tag.measured{background:var(--success-light);color:var(--success);border-color:#86efac}
+  .src-tag.modeled {background:var(--primary-light);color:var(--primary);border-color:#93c5fd}
+  .src-tag.derived {background:#fef3c7;color:#b45309;border-color:#fcd34d}
+
+  /* 卡片标题行：标题 + 来源徽标并排 */
+  .card-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  .card-head h2{margin-bottom:0}
+
+  /* 三类核心数据总览面板 */
+  .core-panel{
+    background:var(--card);border:1px solid var(--border);
+    border-radius:10px;padding:16px;margin-bottom:16px;
+  }
+  .core-legend{
+    display:flex;gap:14px;flex-wrap:wrap;align-items:center;
+    font-size:12px;color:var(--muted);margin-bottom:12px;
+  }
+  .core-legend b{color:var(--text)}
+  .core-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:900px){.core-groups{grid-template-columns:minmax(0,1fr)}}
+  .core-group{
+    background:var(--bg);border:1px solid var(--border);
+    border-left-width:3px;border-radius:8px;padding:12px 13px;min-width:0;
+  }
+  .core-group.measured{border-left-color:var(--success)}
+  .core-group.modeled {border-left-color:var(--primary)}
+  .core-group.derived {border-left-color:var(--warn)}
+  .core-group-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:7px}
+  .core-group-name{font-size:14px;font-weight:600}
+  .core-group-official{font-size:12px;color:var(--muted);margin-bottom:7px;line-height:1.5}
+  .core-group-signals{
+    font-size:11px;color:var(--muted);font-family:Consolas,Monaco,monospace;
+    line-height:1.6;word-break:break-all;
+  }
+  .core-group-note{font-size:11px;color:var(--muted);margin-top:7px;line-height:1.5}
+
+  /* 负载率进度条 */
+  .load-bar{
+    height:7px;background:var(--border);border-radius:4px;
+    overflow:hidden;margin-top:9px;
+  }
+  .load-bar-fill{height:100%;border-radius:4px;transition:width .25s ease}
+  .load-bar-fill.ok{background:var(--success)}
+  .load-bar-fill.warn{background:var(--warn)}
+  .load-bar-fill.danger{background:var(--danger)}

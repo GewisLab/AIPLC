@@ -19,42 +19,96 @@
   </div>
 </header>
 
+<!-- ================= 赛题三类核心数据 · 数据性质总览 ================= -->
+<!-- 动态渲染：分组与来源说明来自后端 /api/address-map 的
+     contract.CORE_DATA_GROUPS，前端不硬编码第二套口径 -->
+<div class="core-panel">
+  <div class="card-head" style="margin-bottom:8px">
+    <h2 style="color:var(--text);font-size:15px">赛题三类核心数据 · 数据性质说明</h2>
+  </div>
+  <div class="core-legend">
+    <span><span class="src-tag measured">实测回传</span> 孪生软件真实写入从站，平台按契约读回</span>
+    <span><span class="src-tag modeled">物理建模</span> 按器件规格与工况律推算</span>
+    <span><span class="src-tag derived">动力学推算</span> 由电流相对变化量反推</span>
+  </div>
+  <div class="core-groups" id="coreGroups">加载中…</div>
+</div>
+
 <div class="grid">
   <div class="card">
-    <h2>温度 temp_1</h2>
+    <div class="card-head">
+      <h2>温度 temp_1</h2>
+      <span class="src-tag modeled">物理建模</span>
+    </div>
     <div><span class="value" id="temp">--</span><span class="unit">℃</span></div>
     <canvas id="cTemp" height="150"></canvas>
     <div class="metric">HR 100~101 · REAL · 只读</div>
   </div>
   <div class="card">
-    <h2>电压 voltage_1</h2>
+    <div class="card-head">
+      <h2>电压 voltage_1</h2>
+      <span class="src-tag modeled">物理建模</span>
+    </div>
     <div><span class="value" id="volt">--</span><span class="unit">V</span></div>
     <canvas id="cVolt" height="150"></canvas>
     <div class="metric">HR 102~103 · REAL · 只读</div>
   </div>
   <div class="card">
-    <h2>电流 current_1</h2>
+    <div class="card-head">
+      <h2>电流 current_1</h2>
+      <span class="src-tag modeled">物理建模</span>
+    </div>
     <div><span class="value" id="curr">--</span><span class="unit">A</span></div>
     <canvas id="cCurr" height="150"></canvas>
     <div class="metric">HR 104~105 · REAL · 只读</div>
   </div>
 </div>
 
-<div class="card" style="margin-bottom:16px">
-  <h2>机械臂关节位置</h2>
-  <div class="joint-row" id="jointRow">
-    <div class="joint"><span class="joint-name">A1</span><span class="joint-val" id="j1">--</span><span class="unit">°</span></div>
-    <div class="joint"><span class="joint-name">A2</span><span class="joint-val" id="j2">--</span><span class="unit">°</span></div>
-    <div class="joint"><span class="joint-name">A3</span><span class="joint-val" id="j3">--</span><span class="unit">°</span></div>
-    <div class="joint"><span class="joint-name">A4</span><span class="joint-val" id="j4">--</span><span class="unit">°</span></div>
-    <div class="joint"><span class="joint-name">A5</span><span class="joint-val" id="j5">--</span><span class="unit">°</span></div>
-    <div class="joint"><span class="joint-name">A6</span><span class="joint-val" id="j6">--</span><span class="unit">°</span></div>
+<div class="grid">
+  <div class="card">
+    <div class="card-head">
+      <h2>负载率 load_rate</h2>
+      <span class="src-tag derived">动力学推算</span>
+    </div>
+    <div><span class="value" id="loadRate">--</span><span class="unit">%</span></div>
+    <div class="load-bar"><div class="load-bar-fill ok" id="loadBar" style="width:0%"></div></div>
+    <canvas id="cLoad" height="150"></canvas>
+    <div class="metric">
+      HR 106~107 · REAL · 只读 · 与电流共用一次 FC03 报文，不额外占用带宽
+    </div>
+    <div class="metric">
+      推算式（<b>负载率 =（实测电流 − 空载基线）÷（额定电流 − 空载基线）</b>），
+      空载基线取额定 35%，与 ABB / KUKA 控制器内部算法一致
+    </div>
   </div>
-  <div class="metric" id="jointMeta">HR 0~11 · 孪生软件写入 · 2Hz 采集</div>
+
+  <div class="card" style="grid-column:span 2">
+    <div class="card-head">
+      <h2>机械臂关节位置</h2>
+      <span class="src-tag measured">实测回传</span>
+    </div>
+    <div class="joint-row" id="jointRow">
+      <div class="joint"><span class="joint-name">A1</span><span class="joint-val" id="j1">--</span><span class="unit">°</span></div>
+      <div class="joint"><span class="joint-name">A2</span><span class="joint-val" id="j2">--</span><span class="unit">°</span></div>
+      <div class="joint"><span class="joint-name">A3</span><span class="joint-val" id="j3">--</span><span class="unit">°</span></div>
+      <div class="joint"><span class="joint-name">A4</span><span class="joint-val" id="j4">--</span><span class="unit">°</span></div>
+      <div class="joint"><span class="joint-name">A5</span><span class="joint-val" id="j5">--</span><span class="unit">°</span></div>
+      <div class="joint"><span class="joint-name">A6</span><span class="joint-val" id="j6">--</span><span class="unit">°</span></div>
+    </div>
+    <div class="metric" id="jointMeta">HR 0~11 · 孪生软件写入 · 2Hz 采集</div>
+    <div class="metric">
+      这六个值是<b>真实回传</b>数据：Sim IPT 运动到哪个位姿，六轴关节角就写多少，
+      平台原样读回，没有参与任何建模或推算
+    </div>
+  </div>
 </div>
 
-<div class="card" style="margin-bottom:16px">
-  <h2>机械臂运行速度</h2>
+  <div class="card" style="margin-bottom:16px">
+    <div class="card-head">
+      <h2>机械臂运行速度</h2>
+      <span class="src-tag measured">实测回传</span>
+      <span class="metric" style="margin:0">位置为实测，速度/加速度由其差分实时解算</span>
+    </div>
   <div class="motion-grid">
     <div class="motion-box" id="boxSpeed">
       <div class="motion-label">最大关节速度</div>

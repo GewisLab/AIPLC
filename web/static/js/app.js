@@ -27,8 +27,23 @@
 
 /* ================= 全局状态 ================= */
 let ws = null;                 // WebSocket 连接
-const history = { temp:[], volt:[], curr:[] };  // 曲线数据，最多 60 点
+const history = { temp:[], volt:[], curr:[], load:[] };  // 曲线数据，最多 60 点
 const MAX_POINTS = 60;
+
+/* ---- 三类核心数据来源映射（后端 contract.CORE_DATA_GROUPS 的前端镜像）----
+   ⚠️ 这不是第二套口径：真正的定义在 backend/app/integration/contract.py，
+   下面只是把后端返回的 source 字段翻译成徽标的 class 名，
+   避免在前端硬编码「哪个信号属于哪一类」。 */
+const SOURCE_META = {
+  '实测回传': {cls:'measured', tag:'实测回传'},
+  '物理建模': {cls:'modeled',  tag:'物理建模'},
+  '动力学推算': {cls:'derived', tag:'动力学推算'},
+};
+/* 信号 → 徽标的直接映射表。
+   用于给单张卡片打来源标。键是信号名，值取自后端分组。
+   位置类信号（joint1~6 / velocity / accel）由 CORE_DATA_GROUPS 的
+   运动轨迹分组统一给出「实测回传」。 */
+let SIGNAL_SOURCE = {};        // 信号名 → {cls, tag}，由 loadCoreGroups() 填充
 
 /* ---- 报警相关状态 ---- */
 let soundOn = false;           // 声音报警开关（默认关，避免扰民）
@@ -1299,6 +1314,20 @@ function connectWS(){
     if(s.voltage_1 !== undefined) document.getElementById('volt').textContent = s.voltage_1.toFixed(1);
     if(s.current_1 !== undefined) document.getElementById('curr').textContent = s.current_1.toFixed(2);
 
+    // 负载率（赛题三类核心数据之三，动力学推算值）
+    // 读帧顶层字段——后端已在采集循环里从 sensors 提升上来了。
+    if(f.load_rate !== undefined && f.load_rate !== null){
+      const lr = f.load_rate;
+      const el = document.getElementById('loadRate');
+      if(el) el.textContent = lr.toFixed(1);
+      // 进度条分档：与 diagnostics 的过载阈值口径一致（80% 提示 / 92% 警告）
+      const bar = document.getElementById('loadBar');
+      if(bar){
+        bar.style.width = Math.min(100, Math.max(0, lr)) + '%';
+        bar.className = 'load-bar-fill ' + (lr >= 92 ? 'danger' : (lr >= 80 ? 'warn' : 'ok'));
+      }
+    }
+
     // 物料信号
     const mat = document.getElementById('mat');
     mat.textContent = f.material_arrived ? '已到位' : '未到位';
@@ -1392,6 +1421,10 @@ function connectWS(){
       drawChart('cTemp', history.temp, '#2563eb', '℃');
       drawChart('cVolt', history.volt, '#16a34a', 'V');
       drawChart('cCurr', history.curr, '#d97706', 'A');
+      if(f.load_rate !== undefined && f.load_rate !== null){
+        push(history.load, f.load_rate);
+        drawChart('cLoad', history.load, '#b45309', '%');
+      }
     }
 
     if(f.sample_hz){
@@ -1405,21 +1438,61 @@ function connectWS(){
   };
 }
 
+/* ================= 渲染三类核心数据来源面板 =================
+   分组、信号清单、来源判定全部来自后端 contract.CORE_DATA_GROUPS，
+   前端只负责把 source 字符串映射成徽标样式，不自行判断。 */
+function renderCoreGroups(groups){
+  const box = document.getElementById('coreGroups');
+  if(!box) return;
+  box.innerHTML = '';
+  if(!groups || !groups.length){
+    box.innerHTML = '<div class="empty-ok">后端未返回核心数据分组</div>';
+    return;
+  }
+  groups.forEach(g => {
+    const meta = SOURCE_META[g.source] || {cls:'modeled', tag:g.source || '未标注'};
+    // 重建信号 → 来源映射，供地址表与后续展示复用
+    (g.signals || []).forEach(s => { SIGNAL_SOURCE[s] = meta; });
+
+    const div = document.createElement('div');
+    div.className = 'core-group ' + meta.cls;
+    const note = g.authentic
+      ? (g.source_desc || '真实测量数据，答辩可直接称「实测回传」')
+      : '⚠ 非传感器实测：' + (g.source_desc || '答辩须主动说明推算口径');
+    div.innerHTML =
+        `<div class="core-group-top">`
+      +   `<span class="core-group-name">${esc(g.group)}</span>`
+      +   `<span class="src-tag ${meta.cls}">${esc(meta.tag)}</span>`
+      + `</div>`
+      + `<div class="core-group-official">官方要求：${esc(g.official)}</div>`
+      + `<div class="core-group-signals">${esc((g.signals || []).join(' · '))}</div>`
+      + `<div class="core-group-note">${esc(note)}</div>`;
+    box.appendChild(div);
+  });
+}
+
 /* ================= 加载地址表 ================= */
 async function loadAddressMap(){
   try{
     const m = await (await fetch('/api/address-map')).json();
+
+    // 三类核心数据来源面板（字段来自 contract.CORE_DATA_GROUPS）
+    renderCoreGroups(m.core_data_groups);
+
     document.getElementById('target').textContent =
       `${m.protocol} · ${m.host}:${m.port} · 从站 ID ${m.slave_id} · 字节序 ${m.byte_order_desc}`;
     const body = document.getElementById('addrBody');
     body.innerHTML = '';
     m.registers.forEach(r => {
+      // 每行末尾补一个来源徽标，让评委一眼看到哪几个是「真测的」
+      const meta = SIGNAL_SOURCE[r.name];
+      const tag = meta ? `<span class="src-tag ${meta.cls}">${esc(meta.tag)}</span>` : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `<td><b>${esc(r.name)}</b></td>`
         + `<td>${r.type}</td>`
         + `<td>${r.type === 'HR' ? r.address + '~' + (r.address+1) : r.address}</td>`
         + `<td><span class="tag ${r.direction === '读' ? 'read' : 'write'}">${r.direction}</span></td>`
-        + `<td>${r.desc} ${r.unit ? '(' + r.unit + ')' : ''}</td>`;
+        + `<td>${esc(r.desc)} ${r.unit ? '(' + r.unit + ')' : ''} ${tag}</td>`;
       body.appendChild(tr);
     });
   }catch(e){
