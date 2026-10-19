@@ -68,17 +68,65 @@ AUTH_DISABLED = os.environ.get("AUTH_DISABLED", "").strip() in (
 # 写操作接口的前缀（这些才需要 token）
 # 读接口（页面展示、状态查询、历史数据）不受限制，
 # 否则每次刷新页面都要 token，反而影响演示。
+#
+#【2026-10-19 补齐控制类端点，修复 Q7 残留】
+# 审计曾声称鉴权已全覆盖，实际漏了下面这组端点 ——
+# 它们能改设备档案或直接写线圈，却不在原白名单里。
+# 分类依据是**是否会改变硬件/配置状态**：
+#   控制类 → 必须鉴权（改了就是真动作）
+#   生成类 → 保持开放（只算不写，鉴权反而卡演示）
 WRITE_PREFIXES = (
+    # ---- 指令下发 ----
     "/api/command",
     "/api/speak",
+    # ---- 连接管理 ----
     "/api/connection/connect",
     "/api/connection/disconnect",
     "/api/connection/twin",
+    # ---- 外设与多设备协同（直接写线圈）----
+    # 这两个是 Q7 里最危险的两个。
+    # /api/connection/peripheral  能开关现场指示灯/风扇（Coil 3/4）
+    # /api/devices/coordinated    能向多台设备同时下发
+    #     robot_running / gripper_close（启停机器人、开合夹爪）
+    #
+    # 【风险边界的准确表述 —— 别夸大】
+    # 经核实 `coordinated_send()` 里是 `cli._map("coils", a["coil"])`，
+    # 按**契约名**查地址，名字不在契约中会直接抛 KeyError。
+    # 所以它**不能写任意线圈地址**，可写的只有 contract.SIGNALS
+    # 里kind=="coil" 的那4 个（material_arrived / robot_running /
+    # gripper_close / minglingzhixing）。
+    # 危害是「能启停机器人与夹爪」，不是「能写任意寄存器」。
+    # 但这仍属于真实硬件动作，必须纳入鉴权。
+    "/api/connection/peripheral",
+    "/api/devices/coordinated",
+    # ---- 设备档案增删改（可改 IP，等于改指令去向）----
+    "/api/connection/profiles",
+    # ---- 运动学约束（影响后续所有安全校验的基线）----
+    "/api/kinematics/scene-ranges",
+    # ---- 报警与故障 ----
     "/api/alarms/reset",
     "/api/diagnostics/simulate",
     "/api/fault/simulate",
+    # ---- 程序生成 ----
     "/api/agent/generate",
     "/api/sequence/generate",
+)
+
+# 明确保持开放的端点（只算不写，鉴权只会卡住演示流畅度）。
+#
+# 【为什么显式列出来而不是靠"没进白名单"隐式放行】
+# 因为上面那份白名单是"控制类"的完整清单，
+# 将来若有人把某个生成类端点顺手加进去（比如为了"更安全"），
+# 这里能立刻看出这是个刻意的取舍，而不是漏改。
+OPEN_WRITE_ENDPOINTS = (
+    "/api/agent/parse",            # 意图解析，纯文本处理
+    "/api/agent/validate",         # 安全校验，只读规则
+    "/api/agent/check-conflicts",  # 冲突检测，只读规则
+    "/api/agent/sequence",         # 工序编排，纯计算
+    "/api/agent/optimize-trajectory",  # 轨迹优化，纯计算
+    "/api/agent/run",              # 编排入口，本身不下发指令
+    "/api/knowledge/ask",          # 知识问答，只读
+    "/api/consistency/verify",     # 一致性自检，只读
 )
 
 
@@ -241,10 +289,13 @@ def describe_auth() -> dict:
         "enabled": not AUTH_DISABLED,
         "strategy": "本机绑定 + 启动随机 token（双保险）",
         "protected_prefixes": list(WRITE_PREFIXES),
+        "open_write_endpoints": list(OPEN_WRITE_ENDPOINTS),
         "local_requests_allowed": True,
         "token_length": len(_SESSION_TOKEN),
         "note": ("本机请求直接放行以保证答辩演示零摩擦；"
                  "非本机的写操作需携带启动 token"),
+        "classification_rule": ("按「是否会改变硬件/配置状态」划分："
+                               "控制类进白名单，生成/查询类保持开放"),
         "disable_switch": "设置环境变量 AUTH_DISABLED=1 可关闭（答辩兜底）",
         "hostname": socket.gethostname(),
     }

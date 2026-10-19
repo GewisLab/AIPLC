@@ -303,7 +303,11 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 > `/api/connection/profiles`（增删档案）、`/api/devices/coordinated`（多设备协同下发）、
 > `/api/connection/peripheral`（外设控制）、`/api/connection/connect-all`、
 > `/api/kinematics/scene-ranges`、`/api/agent/*`（全部 POST）。
-> 见《待确认清单》Q7。
+> 见《待确认清单》Q7（已于 2026-10-19 按方案 B 补齐控制类端点）。
+>
+> **当前保护范围**：14 条控制类前缀（含外设控制、多设备协同、设备档案增删改、
+> 运动学约束）；8 条生成/查询类端点显式保持开放。
+> `/api/auth/status` 会同时返回 `protected_prefixes` 与 `open_write_endpoints`。
 
 ### 3.2 查询类（GET，免鉴权）
 
@@ -1477,7 +1481,7 @@ timeout=8.0       # 8 秒兜底，超时立刻降级
 | 帧无 `device_id` | **违反硬性约束 3**，多设备无法区分来源 | Q4 |
 | 帧无单位声明字段 | **违反硬性约束 3**，单位仅存在于本契约文档 | Q3 |
 | 3 条死鉴权前缀 | `/api/fault/simulate` 等无对应路由 | Q6 |
-| 鉴权未覆盖多个写端点 | 非本机可无 token 控制设备 | Q7 |
+| 鉴权未覆盖多个写端点 | ✅ 已修复（14 条控制类前缀，见 Q7） |~~Q7~~ |
 | `timestamp` 为 Unix 秒 | 与 `started_at_text` 等 HH:MM:SS 字段混用 | Q3 |
 | `/api/address-map` 的 host/port 非激活设备 | 切设备后不同步 | Q8 |
 | `CommandRequest.value` 字段未被使用 | 死参数 | Q9 |
@@ -1605,7 +1609,7 @@ REAL 值即物理值（缩放系数 = 1.0），已在 §4.2 明确标注。
 
 ---
 
-### Q7. 鉴权未覆盖的写端点是否需要补进白名单？
+### Q7. 鉴权未覆盖的写端点是否需要补进白名单？ **（已按方案 B 修复）**
 
 **代码现状**：`WRITE_PREFIXES` 只覆盖 10 条路径，但项目实际有 **20+ 个 POST 端点**。
 未被保护的非本机可无 token 调用的写操作包括：
@@ -1626,9 +1630,36 @@ REAL 值即物理值（缩放系数 = 1.0），已在 §4.2 明确标注。
 
 **选项**：
 - A. 全部补进 `WRITE_PREFIXES`（最安全，但本机以外任何写操作都需 token）
-- B. 只补控制类（peripheral / coordinated / profiles 系列），生成类保持开放
+- **B. 只补控制类（peripheral / coordinated / profiles 系列），生成类保持开放 ← 已采纳**
 - C. 改用「凡非 GET 一律鉴权」的简单规则，不再维护前缀清单
 - D. 保持现状（依赖本机绑定兜底）
+
+**落地情况（2026-10-19）**：按B 执行，`WRITE_PREFIXES` 从 10 条扩到 **14 条**，
+新增 4 条控制类前缀：`/api/connection/peripheral`、`/api/devices/coordinated`、
+`/api/connection/profiles`（含 DELETE）、`/api/kinematics/scene-ranges`。
+
+同时新增 `OPEN_WRITE_ENDPOINTS`（8 条）**显式声明**保持开放的生成/查询类端点，
+让「刻意取舍」与「漏改」在代码里可区分。
+
+**风险边界的准确表述（实测后修正）**：
+`coordinated_send()` 内部是 `cli._map("coils", a["coil"])`，按**契约名**查地址，
+名字不在 `contract.SIGNALS` 中会直接抛 `KeyError`。
+所以它**不能写任意线圈地址**，可写的仅 `kind=="coil"` 的 4 个
+（`material_arrived` / `robot_running` / `gripper_close` / `minglingzhixing`）。
+危害是「能启停机器人与夹爪」，**不是**「能写任意寄存器」。
+
+实测三层行为（构造非本机 client）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 非本机调4 个控制类端点 | 🔒 全部拒绝 |
+| 非本机调 8 个生成/查询类端点 | 放行（刻意保持开放） |
+| **本机调 4 个控制类端点** | ✅ **放行**（答辩零摩擦不受影响） |
+
+> ⚠️ 修复的实际收益要说清楚：`needs_auth()` 第 4 条**本机一律放行**，
+> 服务又绑定 `127.0.0.1`。所以本项目当前**不构成真实可利用的漏洞**，
+> 真实风险场景是「赛场上把绑定改成 `0.0.0.0`，或接入真实 PLC」。
+> 本次修复是为那种场景兜底，不是修补当前可被利用的洞。
 
 ---
 
@@ -1782,6 +1813,20 @@ REAL 值即物理值（缩放系数 = 1.0），已在 §4.2 明确标注。
 ---
 
 ## 十一、版本记录
+
+### v1.2 @ 2026-10-19
+
+**修复 Q7：鉴权白名单补齐控制类端点。**
+
+| 变更 | 内容 |
+| --- | --- |
+| `WRITE_PREFIXES` | 10 条 → **14 条**，新增 `connection/peripheral`、`devices/coordinated`、`connection/profiles`（含 DELETE）、`kinematics/scene-ranges` |
+| `OPEN_WRITE_ENDPOINTS` | **新增** 8 条显式声明的开放端点，让「刻意取舍」与「漏改」可区分 |
+| `/api/auth/status` | 新增 `open_write_endpoints` 与 `classification_rule` 字段 |
+
+同时修正 Q7 中一处**风险表述夸大**：`coordinated_send()` 按契约名查线圈地址
+（`_map("coils", ...)`），不能写任意寄存器，原文「可向下发协同动作」的
+隐含风险被读成了任意地址写入。实际可写仅 `kind=="coil"` 的 4 个。
 
 ### v1.1 @ 2026-10-19
 
