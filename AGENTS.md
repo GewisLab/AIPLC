@@ -3,6 +3,64 @@
 > 规则：每个任务完成后，在下方「工作记录」末尾追加一行
 > 【日期-Step名】产出 / 结论 / 遗留问题，并 git add + commit + push。
 > 推送失败只记录、不阻塞，稍后用 scripts/push_daily.bat 补推。
+>
+> ⚠️ push 的目标只能是**自己的 fork**（`origin`）。改动进主仓库一律走
+> Pull Request，详见下方「零、协作流程」。
+
+---
+
+## 零、协作流程（2026-10-19 起生效，最高优先级）
+
+**铁律：任何改动只能以 Pull Request 形式进入主仓库，禁止直接推送到主仓库。**
+
+### 为什么
+
+主仓库是多人协作的唯一权威轨迹文件（就是本文件）。任何人直推都会
+绕过评审、覆盖他人工作记录，且无法回溯是谁改的。
+
+### 标准流程
+
+```bash
+# 1. 同步主仓库最新内容
+git checkout master
+git pull upstream master
+
+# 2. 从 master 切出工作分支，禁止在 master 上直接改
+git checkout -b feat/简短的分支名      # 或 fix/... 、docs/...
+
+# 3. 改动 → 自测 → 提交
+git add -A
+git commit -m "类型(范围): 一句话说明改动"
+git push origin HEAD
+
+# 4. 到 fork 页面点「新建 Pull Request」，目标分支选主仓库的 master
+```
+
+### remote 布局约定
+
+| remote | 指向 | 用途 |
+| --- | --- | --- |
+| `origin` | 自己的 fork | **唯一允许 push 的目标** |
+| `upstream` | 主仓库 | **只允许 fetch / pull，禁止 push** |
+
+新成员首次配置：
+
+```bash
+git remote rename origin upstream
+git remote add origin <自己的 fork 地址>
+git remote -v          # 核对：origin 指向自己，upstream 指向主仓库
+```
+
+### 禁止事项
+
+- ❌ `git push upstream ...` —— 一律拒绝
+- ❌ 在 `master` 分支上直接改并推送
+- ❌ 改完不写「工作记录」就提交
+- ❌ 未自测就发 PR
+
+### 分支命名
+
+`feat/` 新功能 · `fix/` 修缺陷 · `docs/` 文档 · `refactor/` 重构
 
 ---
 
@@ -10,7 +68,9 @@
 
 - **项目根目录**：`D:\ai-robot-competition`
 - **脚本目录**：`scripts/`（所有 .bat 启动/安装/测试/工具脚本统一归置于此，内部用 `%~dp0..` 动态定位项目根，不再依赖固定盘符）
-- **代码仓库**：https://gitcode.com/GewisLab/AIPLC.git（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）
+- **代码仓库**：主仓库 `https://gitcode.com/GewisLab/AIPLC.git`（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）。
+  参与者通过 **fork → 分支 → PR** 贡献，**禁止直推主仓库**（见「零、协作流程」）。
+  自己的 fork 作为 `origin`，主仓库作为 `upstream`。
 - **大赛**：AI+工业机器人数智化创新大赛（华北五省机器人大赛）
 - **官方答疑**：QQ群 1101315304；授权问题联系邹老师 18622982097
 - **孪生软件**：赛方提供的数字孪生仿真软件（Windows 10 本机）；虚拟产线由我们自己搭建（组件库拖拽式），通信协议/端口/地址可自定义
@@ -2774,3 +2834,33 @@ Step55 替换 `| 测试 | **220 项全绿**（15 个测试文件） |` 时两次
 **验收方式**（本次已做）：
 连续采样 8 次，电流与负载率必须变化且同相位。
 修复前恒为 3.50A/53.9%，修复后 6.42→6.60→6.44 正常起伏。
+
+---
+
+## 【2026-10-19-Step56】确立 fork → PR 协作流程，禁止直推主仓库
+
+**背景**：新成员加入后明确约定 —— 改动只能以 Pull Request 形式进入
+主仓库，不能直接合并。但全仓库检索 `fork` / `主仓库` / `上游` /
+`upstream` / `PR` **零命中**，说明这条规矩此前只存在于口头，
+文档里没有任何记载，新成员照着 AGENTS.md 做就会直推主仓库。
+
+**本次改动**（纯文档，无代码）：
+
+1. 新增「零、协作流程」章节，置于最高优先级位置：
+   标准四步流程、remote 布局约定表（`origin` 可推 / `upstream` 只读）、
+   四条禁止事项、分支命名规范（`feat/` `fix/` `docs/` `refactor/`）
+2. 文件头的 push 规则加注：push 目标只能是自己的 fork
+3. 「一、项目关键事实」里的**代码仓库**条目改写为
+   「主仓库 + 参与者 fork → 分支 → PR」的完整表述
+
+**为什么把协作规矩写进 AGENTS.md**：本文件是「唯一权威轨迹文件」，
+职责不只是记录技术决策，也包括约束人的操作方式。口头规矩无法约束
+不知道它的人，写进权威文件才能被所有新成员在第一次动手前看到。
+
+**遗留问题**：
+
+- ⚠️ 「项目根目录 `D:\ai-robot-competition`」是原作者的本地路径，
+  与其他参与者无关，暂未改动
+- ⚠️ 主仓库地址记载为 `gitcode.com/GewisLab/AIPLC`，但部分成员的 fork
+  在 AtomGit（`atomgit.com/csx444/AIPLC`）。跨平台 PR 是否通畅**尚未验证**，
+  首个 PR 合并时需确认
