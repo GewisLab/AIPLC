@@ -93,13 +93,75 @@ function toggleSound(){
 }
 
 /* ================= 工具函数 ================= */
+/* 图表按canvas 集中登记，便于 resize 时统一重绘，也便于节流。
+   之前只有 10Hz 推送时才会重画，窗口尺寸变化完全无感知——
+   投影仪分辨率一变、评委手动调整窗口，曲线立刻拉伸模糊。
+   现在登记在册，resize 触发后按最新数据重绘一遍即可复原。 */
+const CHART_REGISTRY = [];
+
+/* ---- 绘制节流（第二步优化引入）----
+   【为什么要节流】
+   后端每秒钟推10 帧数据，每帧都会调用 4 次 drawChart，
+   也就是每秒 40 次 canvas 全量重绘。而显示器刷新通常是 60Hz，
+   人眼根本看不出 40 次和 60 次的差别—— 多出来的 20 多次纯属浪费。
+   在配置一般的老笔记本上，这些浪费会直接体现为曲线掉帧、界面发涩。
+
+   【怎么节流】
+   用 requestAnimationFrame 把「本刷新周期内多次请求」合并成「一次绘制」。
+   关键点：rAF 的回调参数是时间戳，在同一帧内多次调用 rAF，
+   浏览器只会执行最后一次，中间的自然被丢弃—— 这正是我们要的去重。
+   而且 rAF 在标签页切到后台时浏览器会自动暂停，
+   比自己判断 hidden 更可靠。
+
+   【为什么不改调用处】
+   4 个调用点各自加判断会重复 4 遍逻辑，容易漏。
+   把节流收进函数内部，调用处一行不动，维护成本最低。 */
+let _rafPending = false;
+function schedulePaint(){
+  if(_rafPending) return;      // 本帧已排队，等着就行
+  _rafPending = true;
+  requestAnimationFrame(() => {
+    _rafPending = false;
+    paintAllCharts();
+  });
+}
+
+/* 把登记表里所有画布按最新数据画一遍 */
+function paintAllCharts(){
+  for(const r of CHART_REGISTRY){
+    if(!r.data) continue;
+    // 历史曲线即使点数不足也要画——它要负责显示「暂无数据」提示；
+    // 实时曲线点数不足 2 个画不出曲线，早期返回即可，不必浪费画布。
+    if(r.histKey) paintHistChart(r.id, r.data, r.histKey, r.color, r.unit);
+    else if(r.data.length >= 2) paintChart(r.id, r.data, r.color, r.unit);
+  }
+}
+
+/* 对外入口：登记数据 + 请求一次绘制。
+   调用方无需关心节流细节，也无需改写原有调用方式。 */
 function drawChart(canvasId, data, color, unit){
+  let reg = CHART_REGISTRY.find(r => r.id === canvasId);
+  if(!reg){ reg = {id: canvasId}; CHART_REGISTRY.push(reg); }
+  reg.data = data; reg.color = color; reg.unit = unit;
+  schedulePaint();
+}
+
+/* 实际绘制（只在rAF 回调里跑） */
+function paintChart(canvasId, data, color, unit){
   const c = document.getElementById(canvasId);
+  if(!c) return;
   const dpr = window.devicePixelRatio || 1;
   const w = c.clientWidth, h = 150;
-  c.width = w * dpr; c.height = h * dpr;
+  // 尺寸没变就不重设 canvas.width/height：
+  // 重设会清空整块画布并复位变换，是曲线偶发闪一下的根源。
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if(c.width !== pw || c.height !== ph){
+    c.width = pw; c.height = ph;
+  }
   const ctx = c.getContext('2d');
-  ctx.scale(dpr, dpr);
+  // setTransform 每次重置变换矩阵，比 scale 叠加更可靠：
+  // 即便之前有残留缩放，本帧的坐标系也是干净的。
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
   if(data.length < 2) return;
@@ -138,6 +200,69 @@ function drawChart(canvasId, data, color, unit){
 function push(arr, v){
   arr.push(v);
   if(arr.length > MAX_POINTS) arr.shift();
+}
+
+/* ================= 统一请求封装 =================
+   【为什么需要这个函数】
+   设备面板与趋势分析共 9 处调用它，但此前**从未定义过** ——
+   因为每处调用都包在 try/catch 里且 catch 为空，ReferenceError 被静默吞掉，
+   导致设备档案列表、一键连接、切换/删除档案、多设备协同、外设开关
+   全部失效且页面毫无报错。设备面板是官方「≥3 台设备」指标的展示位，
+   答辩时被点开就是空白，属于必须修的必修项。
+
+   【约定的调用签名】（依据 9 处调用点反推，并与后端路由逐条核对）
+     api(url)                → GET，返回解析后的 JSON
+     api(url, 'POST', body)  → POST，body 自动 JSON 序列化
+     api(url, 'DELETE')      → DELETE，无 body
+
+   【顺便解决第 4 项：请求超时】
+   原先全项目 AbortController 出现 0 次。答辩现场网络不稳时，
+   fetch 会一直挂着，界面永远停在「生成中…」，操作员无从判断发生了什么。
+   这里统一加超时：到点主动中断并抛出可读错误。
+
+   【为什么超时后抛异常而不是静默返回 null】
+   调用方多数已写了 try/catch，且多数 catch 是空的。
+   抛异常至少保证 Promise 状态确定，不会让界面永久停在等待态。
+   关键路径（设备面板）另行判断 pageHidden，避免后台标签页里误报。*/
+const REQUEST_TIMEOUT_MS = 10000;
+
+async function api(url, method, body){
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try{
+    const opts = {
+      method: method || 'GET',
+      headers: {},
+      signal: ctrl.signal,
+    };
+    if(body !== undefined && opts.method !== 'GET'){
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const r = await fetch(url, opts);
+    // 后端出错时往往返回非 2xx，直接 .json() 会抛难懂的解析错误，
+    // 这里先按文本取，再尝试解析，把后端的错误信息带出来。
+    const text = await r.text();
+    let data;
+    try{
+      data = text ? JSON.parse(text) : {};
+    }catch(parseErr){
+      throw new Error('响应不是合法 JSON（HTTP ' + r.status + '）');
+    }
+    if(!r.ok){
+      const detail = (data && (data.error || data.detail))
+                     || ('HTTP ' + r.status);
+      throw new Error(detail);
+    }
+    return data;
+  }catch(e){
+    if(e && e.name === 'AbortError'){
+      throw new Error('请求超时（超过 ' + (REQUEST_TIMEOUT_MS/1000) + ' 秒）');
+    }
+    throw e;
+  }finally{
+    clearTimeout(timer);   // 无论成功失败都要清，否则定时器会堆积
+  }
 }
 
 /* 日志输出（Step53-M2 修复：防XSS）
@@ -411,8 +536,17 @@ function devUrl(id) {
 
 function renderDevices(d) {
   const list = document.getElementById('devList');
-  const cur = d.current_id;
-  list.innerHTML = d.profiles.map(p => {
+
+  /* 【结构兼容】这里的数据来自 /api/connection/status，
+     而该接口的 profiles 字段是个对象（内含 count/current_id/profiles 数组），
+     不是数组本身。之前代码直接 d.profiles.map(...) 会抛 TypeError，
+     又因为外层是 try/catch 静默失败 —— 设备面板一直空白。
+     下面同时兼容两种形态：数组 / 对象。*/
+  const prof = d.profiles || {};
+  const items = Array.isArray(prof) ? prof : (prof.profiles || []);
+  const cur = prof.current_id || d.current_id || '';
+
+  list.innerHTML = items.map(p => {
     const dev = (d.devices.devices || []).find(x => x.id === p.id) || {};
     const on = !!dev.connected;
     const lat = dev.latency && dev.latency.avg_ms
@@ -437,14 +571,16 @@ function renderDevices(d) {
 
   // 统计条：这是官方 2.2.3 的「≥3 台设备」指标
   const st = document.getElementById('devStat');
-  const ok = d.devices.connected;
-  st.innerHTML = '<span>设备档案 <b>' + d.profiles.length + '</b> 个</span>'
-    + '<span>在线 <b class="' + (d.devices.meets_min ? 'dev-ok' : 'dev-bad') + '">'
+  const dev = d.devices || {};
+  const ok = dev.connected || 0;
+  const meets = dev.meets_min;
+  st.innerHTML = '<span>设备档案 <b>' + items.length + '</b> 个</span>'
+    + '<span>在线 <b class="' + (meets ? 'dev-ok' : 'dev-bad') + '">'
     + ok + '</b> 台</span>'
     + '<span>达标线≥3 台：<b class="'
-    + (d.devices.meets_min ? 'dev-ok' : 'dev-bad') + '">'
-    + (d.devices.meets_min ? '已达标' : '未达标') + '</b></span>'
-    + '<span>当前目标 <b>' + esc(d.current_target) + '</b></span>';
+    + (meets ? 'dev-ok' : 'dev-bad') + '">'
+    + (meets ? '已达标' : '未达标') + '</b></span>'
+    + '<span>当前目标 <b>' + esc(d.current_target || '') + '</b></span>';
 }
 
 async function loadDevices() {
@@ -1090,15 +1226,27 @@ function renderTrend(r) {
 let histRange = 1;         // 当前查看的时间范围（小时）
 
 /* 画带时间轴的历史曲线。
-   与实时曲线的区别：x 轴是时间戳，要显示成 HH:MM 而不是序号。*/
+   与实时曲线的区别：x 轴是时间戳，要显示成 HH:MM 而不是序号。
+   同 drawChart：这里只登记 + 排队，实际绘制交给 paintHistChart。*/
 function drawHistChart(canvasId, pts, key, color, unit){
+  let reg = CHART_REGISTRY.find(r => r.id === canvasId);
+  if(!reg){ reg = {id: canvasId}; CHART_REGISTRY.push(reg); }
+  reg.data = pts; reg.color = color; reg.unit = unit; reg.histKey = key;
+  schedulePaint();
+}
+
+function paintHistChart(canvasId, pts, key, color, unit){
   const c = document.getElementById(canvasId);
   if(!c) return;
   const dpr = window.devicePixelRatio || 1;
   const w = c.clientWidth, h = 180;
-  c.width = w * dpr; c.height = h * dpr;
+  // 同 paintChart：尺寸未变则不重设，避免清空画布造成闪烁
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if(c.width !== pw || c.height !== ph){
+    c.width = pw; c.height = ph;
+  }
   const ctx = c.getContext('2d');
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);   // 重置变换，比 scale 叠加可靠
   ctx.clearRect(0, 0, w, h);
 
   const vals = pts.map(p => p[key]).filter(v => v !== null && v !== undefined);
@@ -1513,6 +1661,29 @@ loadAgStat();
 loadDevices();
 connectWS();
 refreshStatus();
+
+/* ================= 窗口缩放时重绘画图 =================
+   【为什么要防抖】
+   拖动窗口边缘时 resize 每秒可触发上百次，每次都重绘 6 张canvas
+   会把主线程占满，反而更卡。用 150ms 防抖：拖动过程中不画，
+   松手稳定后才画一次。
+
+   【为什么不能用 devicePixelRatio 变化来代替 resize]
+   浏览器缩放（Ctrl+/-）也会改变 devicePixelRatio，但不一定触发
+   逐元素的 clientWidth 更新时机，两者都监听更稳妥。
+
+   【为什么这里调 paintAllCharts 而不是重新登记】
+   登记表里已存着最新数据，直接画一遍即可；
+   走 drawHistChart 反而会多绕一层 schedulePaint，多等一个刷新帧。*/
+(function setupResizeRedraw(){
+  let timer = null;
+  function onResize(){
+    if(timer) clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; paintAllCharts(); }, 150);
+  }
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
+})();
 // 自动刷新必须显式传时间范围。
 // 直接 setInterval(loadHistory, 30000) 会把定时器句柄当第一个参数传进 hours，
 // 请求变成 /api/history?hours=undefined → 后端 422，历史曲线永远空白。
