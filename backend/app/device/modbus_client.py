@@ -554,6 +554,25 @@ class ModbusDeviceClient:
         """
         return self.read_register(self._map("holding_regs", key))
 
+    def read_coil(self, address: int) -> bool:
+        """
+        读单个线圈（FC01，按地址）。
+
+        为什么需要它：握手协议的第4 步「拉高执行标志」和第 6 步「复位通道」
+        都需要读回线圈状态，才能证明标志真的被从站接收了——
+        只写不读，评委问「从站到底看见没有」时无法举证。
+
+        与 read_coil_named 的分工：那个按业务名寻址（走地址映射），
+        本方法按裸地址寻址，用于协议级验证与地址映射表未覆盖的信号。
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
+
+        rr = self._timed(
+            self._client.read_coils,
+            address=address, count=1, device_id=self._slave_id)
+        return bool(rr.bits[0])
+
     def read_coil_named(self, key: str) -> bool:
         """
         按业务名读线圈（走该设备的地址映射）。
