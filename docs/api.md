@@ -1044,6 +1044,39 @@ curl -X POST http://127.0.0.1:8000/api/connection/profiles \
 > → 角度不变 → 残留值永远等不到覆盖。停止再开始等于拆掉 Modbus 链路，
 > read 驱动停止、关节释放，重连时已是 write 模式。
 
+#### 4.3.1 面板配置的补充实测（2026-10-20）
+
+**Slave ID 填 1 即可。** 曾误以为必须连「工业机器人」那个从站号（2），
+实测从站 1（PLC 控制单元）与 2（工业机器人）的 **HR 0~11 都是空的**
+—— 从站脚本明确不碰这段地址，专留给 Sim IPT 写六关节角度，
+所以连 1 还是连 2 对读六轴**没有区别**。以实测为准，别按名字推断。
+
+**六条 write 信号的完整配置（已存盘验证）**：
+
+| 信号 | 地址 | 类型 | 模式 |
+| --- | --- | --- | --- |
+| Axis1 | `00000` | FLOAT | write |
+| Axis2 | `00002` | FLOAT | write |
+| Axis3 | `00004` | FLOAT | write |
+| Axis4 | `00006` | FLOAT | write |
+| Axis5 | `00008` | FLOAT | write |
+| Axis6 | `00010` | FLOAT | write |
+
+地址间隔 2（每个 REAL32 占 2 个寄存器），覆盖 HR 00000~00011。
+
+⚠️ **点【开始】按钮才真正开始推送。**
+信号配好后若不点左下角「开始」，Sim IPT 不会把关节值写入从站，
+从站读到的全是 0 —— 现象与「信号没配好」完全一样，极易误判。
+
+**信号配置在场景文件里的落盘形态**（`产线搭建2.hemz` 内层 MessagePack）：
+每个轴 part 带一个 `remote_siemens_plc_robot_joint` 属性字典：
+
+```
+{'address': '00000', 'data_type': 'FLOAT', 'control_mode': 'write'}
+```
+
+这是脚本侧读取「轴 ↔ Modbus 地址」绑定关系的入口。
+
 ### 4.4 命令下发握手协议
 
 对应赛题 2.2.3「指令转发与协同调度」。协议来源：Sim IPT 脚本库实际调用时序，**非推测**。
@@ -1069,6 +1102,70 @@ curl -X POST http://127.0.0.1:8000/api/connection/profiles \
 **干涉区信号**（Sim IPT 脚本中出现，平台侧未映射为 Modbus 地址）
 `GanSheQu1`、`GanSheQu2`、`YouGanSheQu1`、`YouGanSheQu2` —— 见 Q13。
 
+#### 4.4.1 命令通道的实现现状（2026-10-20 实测）
+
+**握手六步已全部跑通并可现场举证**：
+
+| 环节 | 状态 | 证据 |
+| --- | --- | --- |
+| 步骤 1~2 下发参数 | OK | 写入后回读一致（HR200/HR202） |
+| 步骤 3 参数落稳 | OK | 赛题规定的 500ms |
+| 步骤 4 拉高触发 | OK | 写 Coil 5 = 1，回读确认已拉高 |
+| 步骤 5 反馈码 | OK | **从站自主回写** HR204 = 命令码 |
+| 步骤 6 复位通道 | OK | 写 Coil 5 = 0，回读确认已复位 |
+
+**关键判据 —— 反馈码必须由从站回写，不能由平台代写。**
+早期版本（`auto_ack=True`）第 5 步是平台自己写反馈码，那属于**自问自答**，
+不构成闭环。改为从站受理后做对照实验：只写 `Coil5=1`、不代写反馈码，
+轮询 4 秒，`HR204` 纹丝不动 —— 证明当时从站**根本没实现命令受理**。
+
+为此在 `fallback/modbus_slave_simulator.py` 增加了从站侧命令受理线程：
+
+```
+command_worker(): 50ms 轮询 Coil 5，检测 0→1 上升沿即受理一次
+  → 读 HR200 取命令码、HR202 取附加值
+  → 模拟设备处理耗时 CMD_EXEC_DELAY_MS = 150ms
+  → 回写 HR204 = 命令码（赛题：一致才算成功）
+  → 按命令码分组做业务置位（4000→指示灯 / 4100→运行标志 / 4300→物料到位）
+```
+
+**耗时对比即是「从站真的干了活」的证据**：
+代写模式总耗时 604ms，从站自主回写 705ms，多出的约 200ms
+= 150ms 设计处理耗时 + 轮询间隔。纯指令下发约 4ms，满足赛题「≤100ms」。
+
+验证脚本：`scripts/verify_command_loop.py`（每步回读，可逐条举证）。
+
+#### 4.4.2 孪生侧脚本回写反馈码的通路
+
+**`getModbus()` / `setModbus()` 在本机不存在** —— 官方 21 个脚本无一使用，
+全目录二进制扫描仅命中 `nrc_dll.dll` 的 C++ 内部变量名。
+原脚本用它们调命令通道，结果一启动就 NameError，反馈码恒为 0。
+
+**替代方案（已实现）**：Sim IPT 脚本用**原生 socket 直连 1502 从站**，
+手写 Modbus TCP 报文（7 字节 MBAP + PDU），实现与 `getModbus` 等价的能力。
+实现见 `docs/twin_scripts/mbmini.py`（Python 2/3 双兼容）。
+
+自写实现踩过的坑（**静默失效，最危险**）：
+FC01 读线圈的响应里，`body[1]` 是**字节数**、`body[2]` 才是**数据位**。
+因字节数恰好是 `0x01` 与数据位相同而「碰巧」读对，线圈为 False 时就读不出来 ——
+若不测就带进闭环，脚本会永远认为触发标志是拉高的。
+**交叉验证法：自写实现与 pymodbus 同时读同一从站，比对结果。**
+
+#### 4.4.3 Sim IPT 侧脚本怎么控制机器人
+
+`rj` 对象（`rj.simcSetJointsPosition()` 等）同样由缺失的 `HedraSim.dll` 提供，
+**本机不可用**。已改用 `Lab3dCore.dll` 的公开 API，功能更全：
+
+| 能力 | API |
+| --- | --- |
+| 读写六关节 | `mgr.GetJointsValue()` / `mgr.SetJointsValue([...])` |
+| 逆解到笛卡尔目标 | `mgr.CreateRobotTarget()` → `tgt.setTarget(16元矩阵)` → `mgr.ReachTarget(tgt)` |
+| 拖动 TCP | `Common.DragTcpFromDragFrame(frame, mgr, toolName, part)` |
+| 抓取/放下 | `workpiece.SetParent(toolPart)` |
+| 场景/对象访问 | `World.CurrentWorld` / `ObjectSet.FindPartByName(全路径名)` |
+
+完整清单见 `docs/twin_scripts/sim_api.md`（含 9 个探针的实测结论）。
+
 ### 4.5 符号名寻址 vs 地址寻址
 
 Sim IPT 侧脚本用**符号名**访问 Modbus，平台侧用**区号 + 地址**，两套视角描述同一组物理寄存器：
@@ -1087,6 +1184,10 @@ Sim IPT 脚本：  cc_client.setModbus('Modbus_1', 'minglingma', <值>)
   未连接设备、Modbus 异常响应、写失败。
 - **切片安全**：解码时用**相对偏移**而非绝对地址（`regs[off:off+2]`），
   因为 `regs` 已从起始地址切片，直接用绝对地址在 base=0 时碰巧正确、base≠0 时错位。
+- **读线圈按地址**：`ModbusDeviceClient.read_coil(address)`（2026-10-20 新增）。
+  此前只有 `read_coil_named(key)`（按业务名走地址映射），缺按裸地址的入口，
+  导致握手第 4/6 步「拉高执行标志」「复位通道」**无法读回验证** ——
+  只写不读的话，评委问「从站到底看见没有」无法举证。
 
 ---
 

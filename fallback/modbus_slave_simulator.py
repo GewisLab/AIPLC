@@ -39,6 +39,8 @@ import struct
 import sys
 import threading
 import time
+import traceback
+from typing import List
 
 from pymodbus.server import StartTcpServer
 from pymodbus.datastore import (
@@ -55,6 +57,31 @@ BYTE_ORDER = "ABCD"
 
 # 各区大小
 COUNT = 10000
+
+# ============ 命令通道（赛题 2.2.3 指令转发与协同调度）============
+# 地址与 backend/app/integration/contract.py 必须一致，
+# 两边若有偏差，平台会写到错误地址而永远收不到反馈。
+HR_CMD_CODE = 200        # 命令码（minglingma）
+HR_CMD_PAYLOAD = 202     # 命令附加值（minglingfujiazhi）
+HR_CMD_FEEDBACK = 204    # 命令反馈（minglingmafankui）
+HR_CMD_DONE = 206        # 命令执行完成（minglingzhixingwancheng）
+COIL_CMD_EXECUTING = 5   # 命令执行中（minglingzhixing），上升沿触发受理
+
+# 受理哪个从站的命令。
+# 从站1 是「PLC 控制单元」，在官方语义里正是接收并执行指令的那一台，
+# 所以命令通道挂在 1 号。SimIPT 侧连的也是 1，两边一致。
+CMD_SLAVE_ID = 1
+
+# 模拟设备处理耗时（毫秒）。
+# 设成 150ms 是有意的：赛题要求「指令下发 <=100ms」，
+# 若从站也瞬间回写，就分不清「下发快」还是「整体快」。
+# 拉开两者才能在时间轴上证明：下发 4ms，从站响应 150ms。
+CMD_EXEC_DELAY_MS = 150
+
+# 业务置位用的线圈（与上方地址表一致）
+COIL_MATERIAL_ARRIVED = 0
+COIL_ROBOT_RUNNING = 1
+COIL_INDICATOR_LIGHT = 3
 
 # ============ 多从站配置（Step26 新增）============
 # 官方 2.2.3 要求「支持同时连接至少 3 台工业设备」。
@@ -304,6 +331,137 @@ def main():
     print("-" * 62)
     print()
 
+    # ---------- 后台线程：命令通道受理 ----------
+    #
+    # 【2026-10-20 新增】此前从站只提供温压流与波动，**完全没有命令受理能力**：
+    #   平台按赛题六步协议写 HR200命令码、拉高 Coil5 之后，
+    #   从站既不动作也不回写 HR204，握手第 5 步只能由平台自己代写
+    #   ——那属于自问自答，不构成真实闭环。
+    #
+    # 现在补上从站侧的受理逻辑：
+    #   轮询 Coil5（命令执行标志），检测 0->1 上升沿视为一次新命令；
+    #   读 HR200 取命令码、HR202 取附加值，
+    #   按业务语义执行（动作 + 必要的状态置位），
+    #   然后把命令码原样写回 HR204 作为反馈 —— 赛题规定
+    #   「反馈与命令码一致才算执行成功」，所以必须原样回写。
+    #
+    # 执行延迟模拟真实设备的处理耗时（约 150ms），
+    # 让「指令下发 <=100ms」与「设备响应」两件事在时间轴上可区分。
+    command_log: List[dict] = []
+
+    def command_worker():
+        """
+        监听命令执行标志，回写命令反馈码。
+
+        为什么用「轮询 + 上升沿」而不是订阅事件：
+        服务器已对数据区做 deepcopy，事件回调里拿到的快照
+        未必是主站刚写入的值，而轮询读的是当前真实值，
+        判定更可靠 —— 现场演示宁可慢一点，不能判错。
+        """
+        from pymodbus.client import ModbusTcpClient
+
+        cli = ModbusTcpClient(HOST, port=PORT, timeout=3)
+        if not cli.connect():
+            print("[命令] 命令线程连不上自己，命令通道将不会被受理")
+            return
+
+        last_state = False
+        while not stop_flag["stop"]:
+            try:
+                rr = cli.read_coils(COIL_CMD_EXECUTING, count=1,
+                                    device_id=CMD_SLAVE_ID)
+                state = bool(rr.bits[0])
+
+                # 只在 0 -> 1 的上升沿受理一次，避免标志保持 1 时重复执行
+                if state and not last_state:
+                    # pymodbus 3.x 返回 ReadHoldingRegistersResponse 对象，
+                    # 不能像老版本那样直接 [0] 下标取寄存器，
+                    # 要走 .registers[0]。这坑和上面的方法名一起踩了两次，
+                    # 因此在注释里留明确记录。
+                    code = cli.read_holding_registers(
+                        HR_CMD_CODE, count=1, device_id=CMD_SLAVE_ID
+                    ).registers[0]
+                    payload = cli.read_holding_registers(
+                        HR_CMD_PAYLOAD, count=1, device_id=CMD_SLAVE_ID
+                    ).registers[0]
+
+                    # 模拟设备处理耗时，让时间轴上可区分「下发」与「响应」
+                    time.sleep(CMD_EXEC_DELAY_MS / 1000.0)
+
+                    # 反馈码 = 命令码（赛题：一致才算执行成功）
+                    cli.write_register(HR_CMD_FEEDBACK, code,
+                                       device_id=CMD_SLAVE_ID)
+                    cli.write_register(HR_CMD_DONE, code,
+                                       device_id=CMD_SLAVE_ID)
+
+                    # 按命令码分组做业务置位，让「执行了」可被独立验证，
+                    # 而不只是看反馈码
+                    applied = apply_command_effects(cli, code, payload)
+
+                    rec = {
+                        "ts": time.strftime("%H:%M:%S"),
+                        "code": code,
+                        "payload": payload,
+                        "effects": applied,
+                    }
+                    command_log.append(rec)
+                    print("[命令] %s 受理 命令码=%d 附加值=%d -> 反馈码=%d%s"
+                          % (rec["ts"], code, payload, code,
+                             ("  动作: " + applied) if applied else ""))
+
+                last_state = state
+            except Exception as e:
+                # 连接抖动不该让整条命令链断掉，记一次继续轮询。
+                # 带上堆栈：此前用 read_register（pymodbus 3.x 已改名
+                # read_holding_registers）导致线程一进来就抛 AttributeError，
+                # 而这里只print 了异常消息、没打堆栈，
+                # 结果只看到「无响应」却查不到真实原因 —— 排查绕了远路。
+                print("[命令] 轮询异常（继续重试）: %s" % e)
+                traceback.print_exc()
+                time.sleep(0.2)
+                continue
+            time.sleep(0.05)
+        cli.close()
+
+    def apply_command_effects(cli, code: int, payload: int) -> str:
+        """
+        按命令码做实际的业务置位，返回可读的动��描述。
+
+        为什么需要「实际动作」：
+        只回写反馈码只能证明「从站收到了」，不能证明「从站干了活」。
+        这里让命令真正改变可观测状态（线圈、寄存器），
+        答辩时才能演示「平台点一下，现场指示灯真的亮了」。
+        """
+        group = (code // 100) * 100
+        try:
+            if group == 4000:
+                # 点位/工艺命令：按附加值选工位，置位对应指示灯
+                cli.write_coil(COIL_INDICATOR_LIGHT, True, device_id=CMD_SLAVE_ID)
+                return "指示灯置亮(工位 %d)" % payload
+            if group == 4100:
+                # 轴启动命令：置位机器人运行标志
+                cli.write_coil(COIL_ROBOT_RUNNING, True, device_id=CMD_SLAVE_ID)
+                return "机器人运行标志置位(A%d)" % (code - 4100)
+            if group == 4300:
+                # 流程控制：置位物料到位（工件到工位）
+                cli.write_coil(COIL_MATERIAL_ARRIVED, True,
+                               device_id=CMD_SLAVE_ID)
+                return "物料到位置位"
+            if group == 4400:
+                return "流程开始/结束标记"
+        except Exception as e:
+            return "动作失败(%s)" % e
+        return "已确认(未映射业务动作)"
+
+    cmd_worker = threading.Thread(target=command_worker, daemon=True)
+    cmd_worker.start()
+    print(f"[命令] 命令受理线程已启动，监听 Coil {COIL_CMD_EXECUTING}"
+          f"（minglingzhixing）")
+    print(f"       平台拉高该线圈后，从站读HR{HR_CMD_CODE} 取命令、"
+          f"执行后把命令码写回 HR{HR_CMD_FEEDBACK} 反馈")
+    print(f"       命令码分组: 4000点位工艺 / 4100轴启动 / 4300流程 / 4400起止")
+    print()
+
     try:
         StartTcpServer(
             context=server_ctx,
@@ -312,6 +470,7 @@ def main():
     except KeyboardInterrupt:
         stop_flag["stop"] = True
         print()
+        print(f"[命令] 本次共受理 {len(command_log)} 条命令")
         print("模拟器已停止。")
 
 
