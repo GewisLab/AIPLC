@@ -2774,3 +2774,120 @@ Step55 替换 `| 测试 | **220 项全绿**（15 个测试文件） |` 时两次
 **验收方式**（本次已做）：
 连续采样 8 次，电流与负载率必须变化且同相位。
 修复前恒为 3.50A/53.9%，修复后 6.42→6.60→6.44 正常起伏。
+
+---
+
+## 【2026-10-19/20】命令闭环打通 + Sim IPT 脚本 API 摸清
+
+### 背景
+
+10-17 完成孪生链路端到端验证后，剩下的大头是**命令下发闭环**：
+平台下命令码 → 孪生侧执行 → 回写反馈码。
+10-19 晚开始排查，10-20 晚收口。
+
+### 成果一：命令六步握手真实跑通
+
+`backend/app/integration/contract.py::command_protocol()` 定义的六步协议
+（写 minglingma → 写 minglingfujiazhi → 等 500ms → 拉高 minglingzhixing →
+轮询 minglingmafankui → 复位）全部执行、每步回读验证。
+
+**关键判据 —— 反馈码必须由从站回写，不能由平台代写。**
+初版 `verify_command_loop.py` 的第 5 步是平台自己写反馈码（`auto_ack=True`），
+那属于**自问自答**。做对照实验才暴露问题：只写 `Coil5=1`、不代写反馈码，
+轮询 4 秒，`HR204` 纹丝不动 —— 证明从站**根本没实现命令受理**。
+
+**修复**：在 `fallback/modbus_slave_simulator.py` 增加从站侧命令受理线程：
+
+```
+command_worker(): 50ms 轮询 Coil 5，检测 0→1 上升沿即受理一次
+  → 读 HR200 命令码 / HR202 附加值
+  → sleep(CMD_EXEC_DELAY_MS = 150ms)   模拟设备处理耗时
+  → 回写 HR204 = 命令码（赛题：一致才算成功）
+  → 按命令码分组做业务置位：
+       4000 组 → 现场指示灯 Coil 3
+       4100 组 → 机器人运行标志 Coil 1
+       4300 组 → 物料到位 Coil 0
+```
+
+**耗时对比即是「从站真的干了活」的证据**：
+代写模式 604ms，从站自主回写 705ms，多出的约 200ms
+= 150ms 设计处理耗时 + 轮询间隔。纯指令下发约 4ms，满足赛题「≤100ms」。
+
+实测：4001 / 4002 / 4306 三条命令全部通过。
+验证脚本 `scripts/verify_command_loop.py`（每步可举证）。
+
+### 成果二：摸清 Sim IPT 脚本 API（9 个探针）
+
+**官方那套 API 在本机不可用**。`rj.simcXxx()` 与 `getModbus()/setModbus()`
+都由缺失的 `HedraSim.dll` 提供（`import HedraSim` 直接 IOError），
+官方 21 个示例脚本与本机版本不配套。
+
+**改用 `Lab3dCore.dll` 的公开 API**，功能更全：
+
+| 能力 | API |
+| --- | --- |
+| 读写六关节 | `mgr.GetJointsValue()` / `mgr.SetJointsValue([...])` |
+| 逆解到笛卡尔目标 | `mgr.CreateRobotTarget()` → `tgt.setTarget(16元矩阵)` → `mgr.ReachTarget(tgt)` |
+| 拖动 TCP | `Common.DragTcpFromDragFrame(frame, mgr, toolName, part)` |
+| 抓取/放下 | `workpiece.SetParent(toolPart)` |
+| 场景/对象 | `World.CurrentWorld` / `ObjectSet.FindPartByName(全路径名)` |
+
+完整清单见 `docs/twin_scripts/sim_api.md`。
+
+### 三个「宿主/协议」级别的坑（都极隐蔽）
+
+**坑1：脚本宿主搞错了三轮。**
+Sim IPT 有三种跑脚本的方式，**只有一种能操作活场景**：
+
+| 宿主 | 怎么跑 | 能否操作活场景 |
+| --- | --- | --- |
+| VS Code / 外部 CPython | 手动用 `PyCharmMiscProject\.venv\Scripts\python.exe` | NO —— 独立实例，`GetAllSignalModelName()` 返回长度 0 |
+| ScriptAction | Sim IPT 挂 ScriptAction 节点 | NO —— **也是外部进程** |
+| **Sim IPT 内置脚本编辑器** | 菜单 `文件/保存/运行` | **YES** —— 进程内 IronPython 2.7 |
+
+前两版探针跑在外部进程，「rj MISSING」是**假阴性**。
+
+**坑2：`GetAllRobotManagerParts` 是「功能类」不是方法。**
+`Lab3dCore.Lab3dFunction.GetAllRobotManagerParts` 直接调用报
+`has no attribute`。正解是从 part 的 ActionList 取
+（`a.ActionType == 'RobotManager'`）。
+
+**坑3：自写 Modbus 客户端 FC01 解析取错字节（静默失效，最危险）。**
+响应里 `body[1]` 是字节数、`body[2]` 才是数据位。因字节数恰好是 `0x01`
+与数据位相同而「碰巧」读对，线圈为 False 时就读不出来。
+若不测就带进闭环，脚本会永远认为触发标志是拉高的。
+**交叉验证法：自写实现与 pymodbus 同时读同一从站比对结果。**
+
+### 修了两个真实缺陷
+
+**1. `ModbusDeviceClient` 缺按地址读线圈**
+此前只有 `read_coil_named(key)`（按业务名走地址映射），
+缺 `read_coil(address)`。握手第 4/6 步「拉高执行标志」「复位通道」
+必须读回验证，否则无法举证「从站到底看见没有」。
+已在 `backend/app/device/modbus_client.py:557` 补上。
+
+**2. 从站模拟器完全没有命令受理能力**
+原来只做温压流与波动，不处理命令，握手第 5 步只能平台代写。
+
+### 新增文件
+
+| 文件 | 用途 |
+| --- | --- |
+| `scripts/verify_command_loop.py` | 六步闭环验证，每步回读可举证 |
+| `docs/twin_scripts/mbmini.py` | 极简 Modbus TCP 客户端（Py2/3 双兼容） |
+| `docs/twin_scripts/aiplc_pickplace.py` | 闭环搬运脚本（Py2） |
+| `docs/twin_scripts/sim_api.md` | Sim IPT 脚本 API 权威清单（实测） |
+
+### 场景与产线
+
+新产线存于 `D://机器人大赛//产线搭建2.hemz`（六条 write 信号已验证落盘）。
+实测结构：机器人 + 两台传送带 + 工位「工作台」+ 工件 `Cuboid_1`，
+坐标 `Cuboid_1` = (-703.5, 1354.0, 0) mm。
+
+### 下一步（10-21）
+
+1. **标定关节关键帧** —— 脚本里 `PICK/LIFT/PLACE/HOME_JOINTS` 现在是猜的值。
+   方法：在 Sim IPT 里摆好姿态 → 读 `mgr.GetJointsValue()` → 填进脚本。
+2. 验证 `SetJointsValue` 能动模型（注意 `Simulation.Self.IsSimulating = False`）。
+3. 验证 `SetParent` 抓取效果。
+4. 端到端联调。

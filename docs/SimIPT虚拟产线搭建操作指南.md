@@ -6,6 +6,77 @@
 
 ---
 
+## ✅ 已完成的产线实例（2026-10-20 实测，可直接复用）
+
+**不要从零照着第 5 章重搭** —— 已经搭好并存盘了：
+
+```
+D://机器人大赛//产线搭建2.hemz
+```
+
+### 场景结构（实测，65 个 Part）
+
+```
+IRB 2600-12/1.85
+  ::Root
+  ::Base → Base_1 ~ Base_16
+  ::IRB 2600-12/1.85_1 → ::Axis1~Axis6, ::ShowEnvelope
+工作台                ← 工位（不是 TrustStation）
+  ::Table
+  Conveyor_1 → ::ConveyorShape, ::Start, ::End, SensorCuboid_Conveyor
+  Conveyor_2 → ::ConveyorShape, ::Start, ::End, SensorCuboid_Conveyor_0
+  Cuboid_1 → ::Cuboid_1, Sensor
+```
+
+⚠️ **两台机器人**：第二台叫 `IRB 2600-12/1.85_1`（`_1` = 实例后缀），
+`Axis1~Axis6` 在它下面。写脚本按名字找 TCP 时**要用全路径名**，
+否则会找错对象。
+
+### 六轴信号（已落盘验证）
+
+| 信号 | 地址 | 类型 | 模式 |
+| --- | --- | --- | --- |
+| Axis1~Axis6 | 00000 / 00002 / 00004 / 00006 / 00008 / 00010 | FLOAT | write |
+
+⚠️ **必须点左下角【开始】才真正推送**。不点则从站寄存器全 0，
+现象与「信号没配好」完全一样，极易误判 —— 排查时先确认这个。
+
+### 关键坐标（mm，实测）
+
+| 对象 | X | Y | Z |
+| --- | --- | --- | --- |
+| `Cuboid_1`（工件） | -703.5 | 1354.0 | 0 |
+| `Conveyor_1` | 146.7 | 1301.2 | 0 |
+| `Conveyor_2` | 133.3 | -1320.4 | 0 |
+| `工作台`（工位） | 617.5 | 0 | 0 |
+
+### 怎么在脚本里找到这些对象
+
+```python
+import clr
+clr.AddReferenceByPartialName('Lab3dCore')
+import Lab3dCore
+
+W = Lab3dCore.Lab3dPart.World.CurrentWorld
+oset = W.GetObjectSet()
+
+robot = oset.FindPartByName('IRB 2600-12/1.85')
+axis1 = oset.FindPartByName('IRB 2600-12/1.85::Axis1')   # 全路径名！
+workpiece = oset.FindPartByName('Cuboid_1')
+station = oset.FindPartByName('工作台')
+
+# RobotManager 要从 ActionList 取，不能直接调 GetAllRobotManagerParts
+for a in robot.ActionList:
+    if a.ActionType == 'RobotManager':
+        mgr = a
+```
+
+### 完整的脚本 API 清单
+
+见 `docs/twin_scripts/sim_api.md`（9 个探针的实测结论，含抓取/逆解/信号读写）。
+
+---
+
 ## 第 0 章 先读这一页：三个必须知道的真相
 
 在动手之前，有三件事如果按直觉做会走弯路，先说清楚。
