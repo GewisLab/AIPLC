@@ -879,24 +879,29 @@ class DeviceManager:
             if not cli.connected and not cli.connect():
                 return {"ok": False,
                         "error": f"设备「{p.name}」{cli.target} 连接失败"}
-            targets.append((p, cli))
+            # 【2026-10-19 修复】必须把 a 一起存进 targets。
+            # 原先只存 (p, cli)，第 2 步循环里却继续引用第 1 步残留的
+            # 循环变量 a —— 循环结束后 a 恒等于 actions[-1]，
+            # 于是**所有设备都被写上了最后一条指令的线圈和值**，
+            # 接口还返回 ok:true，属于静默写错硬件动作。
+            targets.append((p, cli, a))
 
         # ---- 第 2 步：以同一基准时刻下发 ----
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
-        for p, cli in targets:
+        for p, cli, act in targets:
             try:
-                addr = cli._map("coils", a["coil"])
+                addr = cli._map("coils", act["coil"])
                 cli._timed(cli._client.write_coil,
-                           address=addr, value=bool(a["value"]),
+                           address=addr, value=bool(act["value"]),
                            device_id=cli._slave_id)
                 marks.append({
                     "id": p.id,
                     "name": p.name,
                     "role": p.role,
-                    "coil": a["coil"],
-                    "value": bool(a["value"]),
+                    "coil": act["coil"],
+                    "value": bool(act["value"]),
                     "at_ms": round((time.perf_counter() - base) * 1000, 3),
                 })
             except Exception as e:
