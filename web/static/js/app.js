@@ -1673,7 +1673,7 @@ function renderCoreGroups(groups){
       +   `<span class="core-group-name">${esc(g.group)}</span>`
       +   `<span class="src-tag ${meta.cls}">${esc(meta.tag)}</span>`
       + `</div>`
-      + `<div class="core-group-official">官方要求：${esc(g.official)}</div>`
+      + `<div class="core-group-official">${esc(g.official)}</div>`
       + `<div class="core-group-signals">${esc((g.signals || []).join(' · '))}</div>`
       + `<div class="core-group-note">${esc(note)}</div>`;
     box.appendChild(div);
