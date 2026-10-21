@@ -80,7 +80,15 @@ class ModbusDeviceClient:
         self._profile = profile            # None = 跟随当前档案
         self._client: Optional[object] = None
         self._connected = False
-        self._lock = threading.Lock()      # 同一设备的操作串行化
+        # 【issue #8 · H1 修复 2026-10-21】
+        # 这把锁原来建了但**从未使用**。PyModbus 的 TCP 客户端不是线程安全的，
+        # 采集线程（10Hz）与 FastAPI 写接口可能同时收发，
+        # 会导致报文交错、响应错配或通信状态异常。
+        #
+        # 用 RLock（可重入）而不是 Lock：switch_profile() 内部会
+        # disconnect() → _rebuild_client() → connect()，
+        # 这条链上多处都要持锁，普通 Lock 会自死锁。
+        self._lock = threading.RLock()   # 同一设备的操作串行化
         self._latencies: list[float] = []
         self._connected_target = ""# 记录实际连到哪，便于排查
         self._rebuild_client(self._resolve_target())
@@ -107,20 +115,26 @@ class ModbusDeviceClient:
         （重）创建底层 pymodbus 客户端。
 
         换设备或改IP 后必须重建——pymodbus 的连接参数在构造时固定。
-        """
-        host, port, slave_id = target or self._resolve_target()
-        from pymodbus.client import ModbusTcpClient
 
-        if self._client is not None:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
-        self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
-        self._host, self._port, self._slave_id = host, port, slave_id
-        self._connected = False
-        self._connected_target = f"{host}:{port}#{slave_id}"
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：这里会 close 旧客户端并替换 self._client，
+        必须与采集线程的读操作互斥。
+        调用方 connect() / switch_profile() 也持同一把锁（RLock，可重入）。
+        """
+        with self._lock:
+            host, port, slave_id = target or self._resolve_target()
+            from pymodbus.client import ModbusTcpClient
+
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+            # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
+            self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
+            self._host, self._port, self._slave_id = host, port, slave_id
+            self._connected = False
+            self._connected_target = f"{host}:{port}#{slave_id}"
 
     # ---------- 档案访问 ----------
 
@@ -244,44 +258,61 @@ class ModbusDeviceClient:
 
         返回 True 表示连上了，False 表示失败。
         失败时会在日志里写明可能原因，方便现场排查。
+
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：连接/重建会替换底层 socket，
+        必须与采集线程的读操作互斥，
+        否则采集线程可能正拿着旧客户端读，而这里把它 close 掉了。
         """
         if self._connected:
             return True
 
-        host, port, slave_id = self._resolve_target()
-        # 目标变了（用户切了档案或改了 IP）→ 重建再连
-        if self._connected_target != f"{host}:{port}#{slave_id}":
-            logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
-                        self._connected_target, host, port, slave_id)
-            self._rebuild_client((host, port, slave_id))
+        with self._lock:
+            # 双检：等锁期间可能已被别的线程连上
+            if self._connected:
+                return True
 
-        ok = False
-        try:
-            ok = bool(self._client.connect())
-        except Exception as e:
-            logger.error("连接异常 %s：%s", self._connected_target, e)
+            host, port, slave_id = self._resolve_target()
+            # 目标变了（用户切了档案或改了 IP）→ 重建再连
+            if self._connected_target != f"{host}:{port}#{slave_id}":
+                logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
+                            self._connected_target, host, port, slave_id)
+                self._rebuild_client((host, port, slave_id))
+
             ok = False
+            try:
+                ok = bool(self._client.connect())
+            except Exception as e:
+                logger.error("连接异常 %s：%s", self._connected_target, e)
+                ok = False
 
-        self._connected = ok
-        if ok:
-            logger.info("已连接设备「%s」%s", self.name, self._connected_target)
-        else:
-            logger.error(
-                "连接失败 %s（设备：%s）—— 请确认："
-                "1) 从站是否已启动（双击 1_start_slave.bat）；"
-                "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
-                self._connected_target, self.name)
-        return ok
+            self._connected = ok
+            if ok:
+                logger.info("已连接设备「%s」%s", self.name, self._connected_target)
+            else:
+                logger.error(
+                    "连接失败 %s（设备：%s）—— 请确认："
+                    "1) 从站是否已启动（双击 1_start_slave.bat）；"
+                    "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
+                    self._connected_target, self.name)
+            return ok
 
     def disconnect(self) -> None:
-        """断开连接，释放 socket。"""
-        try:
-            if self._client is not None:
-                self._client.close()
-        except Exception:
-            pass
-        self._connected = False
-        logger.info("已断开设备「%s」%s", self.name, self._connected_target)
+        """
+        断开连接，释放 socket。
+
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：close() 会让采集线程手里的 socket 失效，
+        必须等它这轮的读操作结束再关。
+        """
+        with self._lock:
+            try:
+                if self._client is not None:
+                    self._client.close()
+            except Exception:
+                pass
+            self._connected = False
+            logger.info("已断开设备「%s」%s", self.name, self._connected_target)
 
     def switch_profile(self, profile: DeviceProfile) -> bool:
         """
@@ -289,11 +320,18 @@ class ModbusDeviceClient:
 
         这是「切换当前档案」的底层实现：
         页面点「连接」时调用，后端无需重启即可换设备。
+
+        【issue #8 · H5 修复 2026-10-21】
+        整个切换过程持一把锁：断开 → 换档案 → 重建 → 连接。
+        采集线程要么在切换前完成这轮读，要么在切换完成后开始，
+        不会拿到「已被关闭的旧客户端」或「档案与客户端不匹配」的中间态。
+        锁是 RLock，所以内部调 disconnect/connect 不会自死锁。
         """
-        self.disconnect()
-        self._profile = profile
-        self._rebuild_client((profile.host, profile.port, profile.slave_id))
-        return self.connect()
+        with self._lock:
+            self.disconnect()
+            self._profile = profile
+            self._rebuild_client((profile.host, profile.port, profile.slave_id))
+            return self.connect()
 
     @property
     def connected(self) -> bool:
@@ -314,10 +352,18 @@ class ModbusDeviceClient:
 
         这是验证「指令下发 <=100ms、状态回传 <=200ms」指标的关键：
         每次调用都会把耗时毫秒数记进 _latencies 环形缓冲。
+
+        【issue #8 · H1 修复 2026-10-21】
+        这里是**所有底层 I/O 的唯一出口** —— 读、写、置位走的都是这里。
+        所以锁加在这一处，一处覆盖全部报文收发，
+        不用逐个方法改（逐个改容易漏，也会造成锁粒度不一致）。
         """
         t0 = time.perf_counter()
         try:
-            result = func(*args, **kwargs)
+            # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
+            # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
+            with self._lock:
+                result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self._latencies.append(elapsed_ms)
