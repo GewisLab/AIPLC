@@ -282,6 +282,52 @@ def _abb_irb120() -> RobotKinematics:
     )
 
 
+def _abb_irb2600_12_185() -> RobotKinematics:
+    """
+    ABB IRB 2600-12/1.85 —— 六轴 Cross456 型，12kg 负载，臂展 1850mm。
+
+    【为什么加这一款】
+    这是**我们虚拟产线里实际用的那台机器人**。
+    Sim IPT 场景 `D:\\机器人大赛\\产线搭建2.hemz` 里，
+    36 个场景节点的前缀全是 `IRB 2600-12/1.85`，
+    六路关节信号（00000~00011）也绑在它的 Axis1~Axis6 上。
+
+    之前的运动学库只有 IRB 120，两者参数差一个量级：
+        臂展  580mm  vs  1850mm   （3.2 倍）
+        负载  3kg    vs  12kg     （4 倍）
+        A3 范围 -70~200°  vs  -180~+75°   （**方向都反了**）
+    用 IRB 120 的限位去判 IRB 2600 的轨迹，夹紧方向会是错的。
+
+    【数据来源】
+    ABB 官方《IRB 2600 机器人技术数据表》(IRB2600-Datasheet_CN_Rev.C)：
+      工作范围 1.85m / 负载 12kg / 重复定位精度 0.04mm / 重量 284kg
+      轴运动范围与最大速度逐轴取自官方表（见下方 source 字段说明）
+    """
+    return RobotKinematics(
+        model_key="abb_irb2600_12_185",
+        name="ABB IRB 2600-12/1.85",
+        maker="ABB",
+        axes=6,
+        payload_kg=12.0,
+        repeatability_mm=0.04,
+        max_reach_mm=1850,
+        config=CONFIG_CROSS456,
+        joints=_make_joints(
+            6,
+            # 官方轴运动范围：轴1 ±180 / 轴2 +155~-95 / 轴3 +75~-180
+            #                  轴4 ±400 / 轴5 ±120 / 轴6 ±400
+            [(-180, 180), (-95, 155), (-180, 75),
+             (-400, 400), (-120, 120), (-400, 400)],
+            # 官方轴最大速度：175/175/175/360/360/500 °/s
+            vels=[175, 175, 175, 360, 360, 500],
+            # 加速度官方未公布，按 ABB 同级机型的保守量级取
+            accs=[700, 700, 850, 1400, 1400, 1900],
+        ),
+        source="ABB 官方 IRB 2600 数据表（IRB2600-Datasheet_CN_Rev.C）；"
+               "轴运动范围与最大速度逐轴取自官方表，加速度取保守量级",
+    )
+
+
 def _kuka_kr_agilus() -> RobotKinematics:
     """库卡 KR AGILUS —— 六轴 Cross456 型，10kg 负载，臂展 1412mm。"""
     return RobotKinematics(
@@ -351,6 +397,8 @@ def _efort_estar() -> RobotKinematics:
 #: 型号 key → 构造器。新增型号只需在这里登记。
 _FACTORIES = {
     "abb_irb120": _abb_irb120,
+    # 我们虚拟产线实际使用的机型（Sim IPT 场景里的 IRB 2600-12/1.85）
+    "abb_irb2600_12_185": _abb_irb2600_12_185,
     "kuka_kr_agilus": _kuka_kr_agilus,
     "fanuc_lr_mate_200id": _fanuc_lr_mate_200id,
     "efort_estar": _efort_estar,

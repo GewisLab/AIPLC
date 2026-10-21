@@ -454,8 +454,12 @@ def _builtin_profiles() -> list[DeviceProfile]:
         DeviceProfile(
             name="工业机器人",
             host="127.0.0.1", port=502, slave_id=2,
-            role=ROLE_ROBOT, model="abb_irb120",
-            note="工业机器人控制器。ABB IRB120 参数与 RAPID 指令集。",
+            # 型号对准虚拟产线里实际运行的那台：IRB 2600-12/1.85
+            # （Sim IPT 场景 产线搭建2.hemz 里六路关节信号绑在它的 Axis1~6 上）。
+            # 官方规则点名的 ABB IRB120 仍在指令集与运动学库里保留，不受影响。
+            role=ROLE_ROBOT, model="abb_irb2600_12_185",
+            note="工业机器人控制器。ABB IRB 2600-12/1.85 参数与 RAPID 指令集"
+                 "（虚拟产线实际机型）。",
         ),
         DeviceProfile(
             name="传感器单元",
