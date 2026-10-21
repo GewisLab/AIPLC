@@ -118,6 +118,9 @@ global.fetch = async (url, opts) => {
       { model_key: 'abb_irb2600_12_185', name: 'ABB IRB 2600-12/1.85', maker: 'ABB', axes: 6,
         payload_kg: 12.0, repeatability_mm: 0.04, max_reach_mm: 1850,
         config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
+      { model_key: 'kuka_kr_agilus', name: '库卡 KR AGILUS', maker: 'KUKA', axes: 6,
+        payload_kg: 10.0, repeatability_mm: 0.03, max_reach_mm: 1412,
+        config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
     ] });
   }
   if (url.includes('/api/agent/optimize-methods')) {
@@ -269,6 +272,22 @@ global.fetch = async (url, opts) => {
   console.log(store['tjModel'].value === 'abb_irb2600_12_185'
     ? '✅ 型号下拉默认选中 IRB 2600-12/1.85（产线实际机型）'
     : '❌ 默认型号错误: ' + store['tjModel'].value);
+
+  // 切换型号时，示例轨迹必须跟着换（不同机型限位不同）
+  const traj2600 = store['tjPoints'].value;
+  store['tjModel'].value = 'abb_irb120';
+  tjModelChanged();
+  const traj120 = store['tjPoints'].value;
+  console.log(traj2600 !== traj120
+    ? '✅ 切换型号后示例轨迹随之改变（IRB2600 ≠ IRB120）'
+    : '❌ 切换型号后轨迹没变');
+
+  // 切回 IRB 2600，轨迹应恢复
+  store['tjModel'].value = 'abb_irb2600_12_185';
+  tjModelChanged();
+  console.log(store['tjPoints'].value === traj2600
+    ? '✅ 切回 IRB 2600 后轨迹恢复'
+    : '❌ 切回后轨迹不一致');
 
   // 一键切孪生
   const before = fetched.length;

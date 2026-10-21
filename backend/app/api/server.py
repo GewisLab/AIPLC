@@ -523,7 +523,10 @@ class AgentRunRequest(BaseModel):
     """智能体运行请求体。"""
     text: str                    # 中文工艺需求
     plc: str = "siemens_s7_1200" # 目标 PLC 型号
-    robot: str = "abb_irb120"     # 目标机器人型号
+    # 目标机器人型号。默认用虚拟产线实际运行的那台 ABB IRB 2600-12/1.85，
+    # 现场演示时指令生成与轨迹优化是同一台机器人，口径统一。
+    # 官方点名的四款（含 ABB IRB120）在下拉里都可选，型号数 5 款。
+    robot: str = "abb_irb2600_12_185"
     use_llm: Any = "auto"        # auto=关键词立即返回+AI后台增强 / true=同步等AI / false=纯关键词
 
 
@@ -567,7 +570,7 @@ class SequenceRequest(BaseModel):
     template: Optional[str] = None      # 预置模板名
     actions: Optional[list[str]] = None  # 自定义动作列表
     plc: str = "siemens_s7_1200"
-    robot: str = "abb_irb120"
+    robot: str = "abb_irb2600_12_185"   # 同上：默认对准产线实际机型
     step_timeout_s: int = 30# 每步超时秒数
 
 
