@@ -145,6 +145,14 @@ def encode_real(value, order=BYTE_ORDER):
 LOAD_IDLE_RATIO = 0.35       # 空载电流占额定电流的比例（典型伺服参数）
 LOAD_NOISE = 0.03
 
+# ⚠️【与平台侧必须保持一致】backend/app/device/config.py::estimate_load_rate
+#   那里的公式与本函数完全相同（空闲比 0.35、钳位 [0,100]），
+#   唯一差别是平台侧不加噪声——因为平台侧要的是「可复算、可对账」的纯函数，
+#   同一个 (curr, rated_curr) 永远得到同一个结果，
+#   这样告警文案里的数字才能与从站侧对得上、被追问时能当场验算。
+#   两处一旦分叉，页面曲线与告警文案会互相矛盾。
+#   backend/tests/test_load_rate.py 有一条测试专门锁住这个一致性。
+
 
 def estimate_load_rate(curr, rated_curr):
     """

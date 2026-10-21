@@ -31,6 +31,7 @@ Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
 import logging
 import threading
 import time
+from collections import deque
 from typing import List, Optional
 
 from backend.app.device import config
@@ -81,7 +82,11 @@ class ModbusDeviceClient:
         self._client: Optional[object] = None
         self._connected = False
         self._lock = threading.Lock()      # 同一设备的操作串行化
-        self._latencies: list[float] = []
+        # 延迟样本分读写两个桶（2026-10-21 拆分）。
+        # 用 deque(maxlen=200) 而非 list：截断是原子的，
+        # 不会出现「采样在重绑定时丢失」导致 max_ms 偏小、指标虚高的问题。
+        self._latencies_read: deque = deque(maxlen=200)
+        self._latencies_write: deque = deque(maxlen=200)
         self._connected_target = ""# 记录实际连到哪，便于排查
         self._rebuild_client(self._resolve_target())
 
@@ -308,27 +313,70 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, func, *args, **kwargs):
+    def _timed(self, func, *args, kind: str = "read", **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
         这是验证「指令下发 <=100ms、状态回传 <=200ms」指标的关键：
-        每次调用都会把耗时毫秒数记进 _latencies 环形缓冲。
+        每次调用都会把耗时毫秒数记进对应的环形缓冲。
+
+        【2026-10-21 新增 kind 参数：读写分桶统计】
+        原来读、写共用一个 _latencies 缓冲，导致两个指标的取值互相污染：
+
+          - 状态回传指标判据是 max_ms <= 200ms（data_service.get_status）
+            这个 max 取自混合缓冲，可能是一次**写**线圈耗时 150ms 造成的，
+            于是「状态回传」被判不达标——可状态回传本身很快，
+            指标是被一次无关的写操作冤枉的。
+          - 反过来也成立：一次 190ms 的状态读取会污染 max_ms，
+            让「指令下发」的口径变红。
+
+        两项指标在赛题里是**各自独立**的取证项，混在一起算就等于
+        拿一个指标去证明另一个，自证材料不可信。
+
+        现在按 kind 分桶：
+          kind="read"  -> _latencies_read   （状态回传用）
+          kind="write" -> _latencies_write  （指令下发用）
+        kind 传 "all" 时两边都记（用于不区分读写的一般性统计）。
+
+        兼容性：get_latency_stats() 的返回结构保持不变，
+        额外补充 read_* / write_* 字段，
+        旧字段（avg_ms/max_ms/...）仍表示「全部操作」的汇总，
+        页面与既有测试不受影响。
         """
         t0 = time.perf_counter()
         try:
             result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000
-            self._latencies.append(elapsed_ms)
-            # 只保留最近 200 条，防止内存无限增长
-            if len(self._latencies) > 200:
-                self._latencies = self._latencies[-200:]
+            self._record_latency(elapsed_ms, kind)
 
         # 异常响应也算一次操作，要记录成功/失败
         if result is not None and hasattr(result, "isError") and result.isError():
             raise ModbusError(str(result))
         return result
+
+    def _record_latency(self, elapsed_ms: float, kind: str) -> None:
+        """
+        把一次操作的耗时记进对应的桶。
+
+        【为什么单独抽一个方法】
+        截断缓冲时用 list 重绑定（self._x = self._x[-200:]）是
+        **非原子**的：多线程下（采集线程 + 事件循环线程都会调_timed）
+        一个线程正在 append 到旧列表、另一个完成重绑定，
+        那一次采样就会丢失。
+
+        而 max_ms 正是「状态回传 <=200ms」的唯一判据——
+        采样丢失会让 max_ms 偏小，指标"变好看"了。
+        这比超标准更危险：它是**指标可信度**问题。
+
+        改用 collections.deque(maxlen=200)：
+        deque 的截断是原子的（内部是环形数组），
+        append 永远不会被「重绑定」丢掉，且 O(1) 无额外拷贝。
+        """
+        if kind in ("read", "all"):
+            self._latencies_read.append(elapsed_ms)
+        if kind in ("write", "all"):
+            self._latencies_write.append(elapsed_ms)
 
     # ================= 读传感器 =================
 
@@ -381,6 +429,7 @@ class ModbusDeviceClient:
 
             rr = self._timed(
                 self._client.read_holding_registers,
+                kind="read",
                 address=base_addr, count=span, device_id=self._slave_id)
             regs = rr.registers
             bo = self._byte_order()
@@ -406,6 +455,7 @@ class ModbusDeviceClient:
             try:
                 rr = self._timed(
                     self._client.read_holding_registers,
+                    kind="read",
                     address=addr, count=2, device_id=self._slave_id)
                 out[key] = round(
                     decode_real(rr.registers[:2], self._byte_order()), 2)
@@ -440,6 +490,7 @@ class ModbusDeviceClient:
         count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
         rr = self._timed(
             self._client.read_holding_registers,
+            kind="read",
             address=base, count=count, device_id=self._slave_id)
         bo = self._byte_order()
 
@@ -482,6 +533,7 @@ class ModbusDeviceClient:
         if addr_a == addr_v + 2:
             rr = self._timed(
                 self._client.read_holding_registers,
+                kind="read",
                 address=addr_v, count=4, device_id=self._slave_id)
             regs = rr.registers
             bo = self._byte_order()
@@ -490,9 +542,11 @@ class ModbusDeviceClient:
         else:
             rv = self._timed(
                 self._client.read_holding_registers,
+                kind="read",
                 address=addr_v, count=2, device_id=self._slave_id)
             ra = self._timed(
                 self._client.read_holding_registers,
+                kind="read",
                 address=addr_a, count=2, device_id=self._slave_id)
             bo = self._byte_order()
             vel = round(decode_real(rv.registers[:2], bo), 2)
@@ -518,6 +572,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             self._client.read_coils,
+            kind="read",
             address=self._map("coils", "material_arrived"), count=1,
             device_id=self._slave_id)
         return bool(rr.bits[0])
@@ -542,6 +597,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             self._client.read_holding_registers,
+            kind="read",
             address=address, count=1, device_id=self._slave_id)
         return int(rr.registers[0])
 
@@ -570,6 +626,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             self._client.read_coils,
+            kind="read",
             address=address, count=1, device_id=self._slave_id)
         return bool(rr.bits[0])
 
@@ -585,6 +642,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             self._client.read_coils,
+            kind="read",
             address=self._map("coils", key), count=1,
             device_id=self._slave_id)
         return bool(rr.bits[0])
@@ -605,6 +663,7 @@ class ModbusDeviceClient:
 
         self._timed(
             self._client.write_coil,
+            kind="write",
             address=address, value=value, device_id=self._slave_id)
         logger.info("设备「%s」写线圈 address=%s -> %s",
                     self.name, address, value)
@@ -638,6 +697,7 @@ class ModbusDeviceClient:
 
         self._timed(
             self._client.write_register,
+            kind="write",
             address=address, value=int(value), device_id=self._slave_id)
         logger.info("设备「%s」写寄存器 address=%s -> %s",
                     self.name, address, value)
@@ -662,6 +722,7 @@ class ModbusDeviceClient:
         payload = [int(v) for v in values]
         self._timed(
             self._client.write_registers,
+            kind="write",
             address=address, values=payload, device_id=self._slave_id)
         logger.info("设备「%s」写寄存器段 address=%s -> %s",
                     self.name, address, payload)
@@ -707,15 +768,61 @@ class ModbusDeviceClient:
             max_ms  最大耗时
             min_ms  最小耗时
             count   样本数
+
+        【2026-10-21 新增：读写分桶统计】
+        赛题里「指令下发 <=100ms」与「状态回传 <=200ms」是**两个独立**的取证项，
+        判据不能互相污染。现在额外返回：
+            read_*   仅统计读操作（状态回传用）
+            write_*  仅统计写操作（指令下发用）
+
+        原有字段（avg_ms/max_ms/...）仍表示「全部操作」的汇总，
+        页面与既有测试不受影响。
+
+        【为什么原来会出问题】
+        读写共用一个缓冲时，一次 150ms 的写线圈会让 max_ms = 150，
+        于是「状态回传达标」被判 false——可状态回传本身很快，
+        指标是被一次无关的写操作冤枉的。反过来一次慢读也会污染写指标。
+        这属于自证材料的硬伤：数据接口本身给出的结论不可信。
         """
-        if not self._latencies:
-            return {"avg_ms": 0.0, "max_ms": 0.0, "min_ms": 0.0, "count": 0}
         return {
-            "avg_ms": round(sum(self._latencies) / len(self._latencies), 2),
-            "max_ms": round(max(self._latencies), 2),
-            "min_ms": round(min(self._latencies), 2),
-            "count": len(self._latencies),
+            # ---- 全部操作（向后兼容）----
+            "avg_ms": self._stat_avg(self._latencies_all()),
+            "max_ms": self._stat_max(self._latencies_all()),
+            "min_ms": self._stat_min(self._latencies_all()),
+            "count": len(self._latencies_read) + len(self._latencies_write),
+            # ---- 仅读操作（状态回传 <=200ms 用）----
+            "read_avg_ms": self._stat_avg(self._latencies_read),
+            "read_max_ms": self._stat_max(self._latencies_read),
+            "read_min_ms": self._stat_min(self._latencies_read),
+            "read_count": len(self._latencies_read),
+            # ---- 仅写操作（指令下发 <=100ms 用）----
+            "write_avg_ms": self._stat_avg(self._latencies_write),
+            "write_max_ms": self._stat_max(self._latencies_write),
+            "write_min_ms": self._stat_min(self._latencies_write),
+            "write_count": len(self._latencies_write),
         }
+
+    def _latencies_all(self) -> list:
+        """读+写合并的样本序列（供「全部操作」汇总字段使用）。"""
+        return list(self._latencies_read) + list(self._latencies_write)
+
+    @staticmethod
+    def _stat_avg(seq) -> float:
+        if not seq:
+            return 0.0
+        return round(sum(seq) / len(seq), 2)
+
+    @staticmethod
+    def _stat_max(seq) -> float:
+        if not seq:
+            return 0.0
+        return round(max(seq), 2)
+
+    @staticmethod
+    def _stat_min(seq) -> float:
+        if not seq:
+            return 0.0
+        return round(min(seq), 2)
 
     def sample_once(self) -> dict:
         """
@@ -888,6 +995,25 @@ class DeviceManager:
             return {"ok": False, "error": "没有要下发的指令"}
 
         # ---- 第1 步：确保所有目标设备在线（不计入时序）----
+        #
+        # 【2026-10-21 修复：变量泄漏导致多设备下发了错误的指令】
+        #   原代码：
+        #       for a in actions:              # a 绑定到最后一个 action
+        #           ...
+        #           targets.append((p, cli))   # 只存了 (p, cli)
+        #       for p, cli in targets:         # ← 这里 a 没有重新绑定！
+        #           addr = cli._map("coils", a["coil"])   # 用的是残留的最后一个 action
+        #
+        #   后果：给 3 台设备下发时，3 台收到的**都是最后一个 action 的指令**。
+        #   例如 actions 是
+        #       [{PLC, robot_running, True}, {机器人, gripper_close, True}]
+        #   实际执行却是「PLC 和机器人都写 gripper_close」。
+        #   这直接破坏官方 2.2.3「确保 PLC 与机器人的动作时序精准匹配」的语义——
+        #   协同演示看起来成功了（时序误差确实很小），
+        #   但下发的根本不是各自该收的指令，属于"指标达标但行为错误"。
+        #
+        #   修法：把 action 与 (p, cli) 绑定成三元组一起存，
+        #   下发时用 zip 配对，保证每台设备收到自己那条指令。
         targets = []
         for a in actions:
             p = profile_store.get(a.get("profile_id", ""))
@@ -898,16 +1024,17 @@ class DeviceManager:
             if not cli.connected and not cli.connect():
                 return {"ok": False,
                         "error": f"设备「{p.name}」{cli.target} 连接失败"}
-            targets.append((p, cli))
+            targets.append((p, cli, a))
 
         # ---- 第 2 步：以同一基准时刻下发 ----
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
-        for p, cli in targets:
+        for p, cli, a in targets:
             try:
                 addr = cli._map("coils", a["coil"])
                 cli._timed(cli._client.write_coil,
+                           kind="write",
                            address=addr, value=bool(a["value"]),
                            device_id=cli._slave_id)
                 marks.append({
