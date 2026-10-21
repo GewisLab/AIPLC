@@ -888,6 +888,14 @@ class DeviceManager:
             return {"ok": False, "error": "没有要下发的指令"}
 
         # ---- 第1 步：确保所有目标设备在线（不计入时序）----
+        # 【bug 修复 2026-10-21】这里必须把 action 一起存进 targets。
+        # 原来的写法是第 1 步循环用变量 a，第 2 步循环又用 a，
+        # 而第 1 步循环结束后 a 指向【最后一个】action ——
+        # 于是第 2 步给**所有**设备下发的都是最后一个 action 的指令。
+        # 实测复现：actions=[A:robot_running, B:gripper_close] 时，
+        # 设备 A 收到的是 gripper_close 而不是自己的 robot_running。
+        # 多设备协同是决赛要求（官方 2.2.3「动作时序精准匹配」），
+        # 错发指令会让这个演示直接失效。
         targets = []
         for a in actions:
             p = profile_store.get(a.get("profile_id", ""))
@@ -898,24 +906,24 @@ class DeviceManager:
             if not cli.connected and not cli.connect():
                 return {"ok": False,
                         "error": f"设备「{p.name}」{cli.target} 连接失败"}
-            targets.append((p, cli))
+            targets.append((p, cli, a))
 
         # ---- 第 2 步：以同一基准时刻下发 ----
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
-        for p, cli in targets:
+        for p, cli, act in targets:
             try:
-                addr = cli._map("coils", a["coil"])
+                addr = cli._map("coils", act["coil"])
                 cli._timed(cli._client.write_coil,
-                           address=addr, value=bool(a["value"]),
+                           address=addr, value=bool(act["value"]),
                            device_id=cli._slave_id)
                 marks.append({
                     "id": p.id,
                     "name": p.name,
                     "role": p.role,
-                    "coil": a["coil"],
-                    "value": bool(a["value"]),
+                    "coil": act["coil"],
+                    "value": bool(act["value"]),
                     "at_ms": round((time.perf_counter() - base) * 1000, 3),
                 })
             except Exception as e:
