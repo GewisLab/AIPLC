@@ -684,6 +684,66 @@ async def agent_run(req: AgentRunRequest):
                      use_llm=req.use_llm)
 
 
+@app.post("/api/agent/verify-execution", summary="解释执行验证（梯形图真跑一遍）")
+async def verify_execution(req: AgentRunRequest):
+    """
+    把刚生成的梯形图**真正执行一遍**，输出行为级验证结果。
+
+    【为什么需要这个接口】
+    原来的三层校验全是**静态**的：读文本、数格式、查模式。
+    静态校验回答不了「这段程序跑起来对不对」——
+    它甚至给一个「夹爪永远不闭合」的程序打过满分。
+
+    本接口用 `services/ladder_runtime.py` 的 PLC 解释器执行：
+    解析 → 装载 → 置位启动信号 → 跑N 个扫描周期 → 断言输出是否符合工艺预期。
+    它证明的是**行为正确性**，这是静态校验给不出的。
+
+    【官方指标对应】
+    指标 8「程序编译执行成功率 ≥95%」——原先标注「依赖孪生，需真实设备执行」，
+    现在由 `GET /api/agent/execution-matrix` 用解释器实测给出数字，
+    不再依赖外部设备。
+    """
+    from backend.app.services.ladder import LadderGenerator
+    from backend.app.services.ladder_runtime import verify_program
+    from backend.app.services.industrial_agent import agent
+
+    parsed = agent._parse_with_keywords(req.text)
+    if not parsed.get("ok"):
+        return {"ok": False, "error": parsed.get("error", "无法解析工艺需求"),
+                "parsed": parsed}
+
+    action = parsed.get("action", "move")
+    params = parsed.get("params", {}) or {}
+
+    gen = LadderGenerator()
+    prog = gen.generate(action, params, plc=req.plc, robot=req.robot)
+
+    res = verify_program(prog["ladder"], action, req.plc, cycles=10)
+    res["ladder"] = prog["ladder"]
+    res["plc_name"] = prog["plc_name"]
+    res["robot_name"] = prog["robot_name"]
+    from backend.app.services.agent_catalog import ACTIONS
+    res["action_name"] = ACTIONS.get(action, {}).get("name", action)
+    return res
+
+
+@app.get("/api/agent/execution-matrix", summary="工艺×PLC 执行成功率矩阵")
+async def execution_matrix(cycles: int = 5):
+    """
+    跑「6 类工艺 × 3 款 PLC」全矩阵，输出程序编译执行成功率。
+
+    这是官方量化指标 8 的**直接取证接口**：
+    「程序编译执行成功率 ≥95%」，达标线写在 `metric_threshold` 里。
+
+    与 `check-conflicts`（静态冲突检测）的分工：
+        静态校验 —— 程序写得对不对（格式、冲突、互锁）
+        执行验证 —— 程序跑起来对不对（输出是否按预期动作）
+    两者都过，才敢下发到现场设备。
+    """
+    from backend.app.services.ladder_runtime import run_matrix
+    return run_matrix(cycles=max(1, min(cycles, 100)))
+
+
 @app.post("/api/agent/check-conflicts", summary="检测逻辑冲突与IO冲突")
 async def check_conflicts(req: AgentRunRequest):
     """

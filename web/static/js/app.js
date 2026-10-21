@@ -2266,3 +2266,122 @@ async function switchToTwin(){
     addLog('切换数字孪生失败：' + e.message, false);
   }
 }
+
+/* ================= PLC 程序解释执行验证 =================
+   【为什么要第四层】
+   原来的三层校验全是**静态**的：读文本、数格式、查冲突。
+   它们回答不了「这段程序跑起来对不对」。
+
+   典型案例（2026-10-21 实测）：三菱版取件曾写
+       MOV K30  D202      ← 夹持力写进数据寄存器
+       LD   D202           ← 把数据寄存器当位触点用
+       OUT  Y20            ← 夹爪输出
+   数据寄存器与中间位是不同的存储区，Y20 永远不导通，
+   **而静态校验给的是 valid=True / score=1.0（满分）**。
+
+   第四层用软件PLC 解释器把梯形图真跑一遍，
+   置位启动信号 → 执行 N 个扫描周期 → 检查输出是否按工艺动作。
+   这证明的是**行为正确性**。
+
+   对应官方量化指标 8「程序编译执行成功率 ≥95%」。 */
+
+/* 执行当前程序的解释验证 */
+async function runExecVerify(){
+  const el = document.getElementById('agExec');
+  const text = (document.getElementById('agInput') || {}).value || '';
+  if(!text.trim()){
+    el.className = 'ag-box';
+    el.innerHTML = '<span style="color:var(--warn)">请先在上方输入工艺需求</span>';
+    return;
+  }
+  el.className = 'ag-box';
+  el.innerHTML = '正在解释执行…';
+
+  try{
+    const plc = (document.getElementById('agPlc') || {}).value;
+    const robot = (document.getElementById('agRobot') || {}).value;
+    const r = await api('/api/agent/verify-execution', 'POST', {
+      text: text, plc: plc, robot: robot, use_llm: 'auto',
+    });
+
+    if(r.error){
+      el.innerHTML = '<span style="color:var(--danger)">解析失败：'
+        + esc(r.error) + '</span>';
+      return;
+    }
+
+    const stages = [
+      ['解析', r.stage_parse], ['执行', r.stage_exec], ['断言', r.stage_assert],
+    ];
+    let html = '<div class="ag-layer"><div class="ag-layer-name">'
+      + esc(r.action_name || '') + ' · ' + esc(r.plc_name || '')
+      + '</div>';
+    for(const [nm, st] of stages){
+      const ok = st === 'ok';
+      html += '<div class="ag-layer-mark" style="color:' + (ok ? 'var(--success)' : 'var(--danger)') + '">'
+        + (ok ? '✓' : '✗') + ' ' + nm + '</div>';
+    }
+    html += '<div class="ag-layer-desc">执行 ' + (r.scans || 0) + ' 个扫描周期'
+      + '｜期望输出 ' + ((r.expected_outputs || []).join('、') || '无')
+      + '｜实际输出 ' + ((r.outputs_on || []).join('、') || '无')
+      + '｜导通中间位 ' + ((r.bits_on || []).join('、') || '无')
+      + '</div>';
+    const regs = r.regs || {};
+    if(Object.keys(regs).length){
+      const items = Object.entries(regs).map(([k, v]) => k + '=' + v).join('，');
+      html += '<div class="ag-layer-desc">寄存器：' + esc(items) + '</div>';
+    }
+    if((r.problems || []).length){
+      html += '<div class="ag-deploy bad">✗ '
+        + r.problems.map(esc).join('；') + '</div>';
+    }else{
+      html += '<div class="ag-deploy ok">✓ 解释执行通过：'
+        + '输出行为符合工艺预期，可下发现场</div>';
+    }
+    html += '</div>';
+    el.innerHTML = html;
+    addLog('解释执行验证：' + (r.ok ? '通过' : '未通过'
+      + '（' + (r.problems || []).join('；') + ''), !!r.ok);
+  }catch(e){
+    el.innerHTML = '<span style="color:var(--danger)">执行失败：'
+      + esc(e.message) + '</span>';
+    addLog('解释执行验证失败：' + e.message, false);
+  }
+}
+
+/* 跑「6 工艺 × 3 PLC」执行成功率矩阵 —— 官方指标 8 的取证入口 */
+async function runExecMatrix(){
+  const box = document.getElementById('agExecMatrix');
+  box.innerHTML = '<div class="cv-note" style="margin-top:8px">正在跑 18 格矩阵…</div>';
+  try{
+    const m = await api('/api/agent/execution-matrix');
+    let html = '<div class="cv-sub" style="margin-top:12px">'
+      + '执行成功率矩阵（官方指标 8：程序编译执行成功率 ≥'
+      + m.metric_threshold + '%）</div>'
+      + '<div class="cv-metrics"><div class="cv-metric"><span class="v '
+      + (m.metric_ok ? 'ok' : 'bad') + '">' + m.success_rate + '%</span>'
+      + '<span class="l">' + m.passed + '/' + m.total + ' 格通过</span></div>'
+      + '<div class="cv-metric"><span class="v ' + (m.metric_ok ? 'ok' : 'bad') + '">'
+      + (m.metric_ok ? '达标' : '未达标') + '</span><span class="l">官方指标</span></div></div>';
+
+    html += '<div class="cv-tbl-wrap"><table class="cv-tbl"><thead><tr>'
+      + '<th>工艺</th><th>PLC</th><th>指令</th><th>期望输出</th>'
+      + '<th>实际输出</th><th>结论</th></tr></thead><tbody>';
+    for(const c of m.cells){
+      html += '<tr><td>' + esc(c.action_name) + '</td>'
+        + '<td>' + esc(c.plc_name) + '</td>'
+        + '<td class="num">' + c.instructions + '</td>'
+        + '<td>' + esc((c.expected_outputs || []).join('、') || '—') + '</td>'
+        + '<td>' + esc((c.outputs_on || []).join('、') || '—') + '</td>'
+        + '<td><span class="tag ' + (c.ok ? 'write' : 'read') + '">'
+        + (c.ok ? '通过' : '不通过') + '</span></td></tr>';
+    }
+    html += '</tbody></table></div>';
+    box.innerHTML = html;
+    addLog('执行矩阵：' + m.passed + '/' + m.total + ' = ' + m.success_rate
+      + '%（官方阈值 ' + m.metric_threshold + '%）', !!m.metric_ok);
+  }catch(e){
+    box.innerHTML = '<div class="cv-warn">矩阵执行失败：' + esc(e.message) + '</div>';
+    addLog('执行矩阵失败：' + e.message, false);
+  }
+}
