@@ -39,6 +39,7 @@
     <div class="card-head">
       <h2>温度 temp_1</h2>
       <span class="src-tag modeled">物理建模</span>
+      <span class="src-tag" id="lvTemp">--</span>
     </div>
     <div><span class="value" id="temp">--</span><span class="unit">℃</span></div>
     <canvas id="cTemp" height="150"></canvas>
@@ -48,6 +49,7 @@
     <div class="card-head">
       <h2>电压 voltage_1</h2>
       <span class="src-tag modeled">物理建模</span>
+      <span class="src-tag" id="lvVolt">--</span>
     </div>
     <div><span class="value" id="volt">--</span><span class="unit">V</span></div>
     <canvas id="cVolt" height="150"></canvas>
@@ -57,6 +59,7 @@
     <div class="card-head">
       <h2>电流 current_1</h2>
       <span class="src-tag modeled">物理建模</span>
+      <span class="src-tag" id="lvCurr">--</span>
     </div>
     <div><span class="value" id="curr">--</span><span class="unit">A</span></div>
     <canvas id="cCurr" height="150"></canvas>
@@ -151,6 +154,7 @@
       <button class="dev-btn warn" onclick="disconnectAllDevs()">一键断开全部</button>
       <button class="dev-btn" onclick="sendCoordinated()">多设备协同动作</button>
       <button class="dev-btn" onclick="showAddProfile()">新增设备档案</button>
+      <button class="dev-btn" onclick="switchToTwin()">一键切到数字孪生</button>
     </div>
     <div class="dev-list" id="devList">加载中…</div>
     <div class="dev-stat" id="devStat"></div>
@@ -191,6 +195,60 @@
       </div>
     </div>
     <div class="dev-stat" id="periStat"></div>
+  </div>
+</div>
+
+<!-- ================= 一致性验证（决赛要求：验证虚拟仿真与实体控制逻辑一致性）=================
+     移植自 web/src/components/ConsistencyPanel.jsx（React 版）。
+     现场跑的是单文件版，所以这个面板必须在这里存在，
+     否则「一致性验证」这个决赛硬指标在页面上没有入口。 -->
+<div class="grid">
+  <div class="card" style="grid-column:1/-1">
+    <h2>一致性验证</h2>
+    <div class="cv-note" style="margin-bottom:12px">
+      方法：向每个可写信号写入已知探测值 → 立即读回 → 比对 → 恢复原值。
+      被动只读只能证明「有数据」，写后读回才能证明「字节序与地址映射没有错位」。
+    </div>
+
+    <div class="cv-row">
+      <button class="btn" id="cvVerifyBtn" onclick="runConsistencyVerify()">执行一致性验证</button>
+      <button class="btn" id="cvMethodsBtn" onclick="loadConsistencyMethods()">查看方法与安装位置</button>
+      <span id="cvBadge"></span>
+    </div>
+
+    <div id="cvMetrics" class="cv-metrics"></div>
+    <div id="cvWarn"></div>
+    <div id="cvChecks"></div>
+    <div id="cvMethods"></div>
+    <div id="cvInstall"></div>
+  </div>
+</div>
+
+<!-- ================= 运动学参数库与轨迹优化（赛题 2.2.1 第②条）=================
+     移植自 web/src/components/TrajectoryPanel.jsx（React 版）。
+     对应「运动轨迹优化，自动规避奇异点与碰撞风险，缩短无效运动路径」。 -->
+<div class="grid">
+  <div class="card" style="grid-column:1/-1">
+    <h2>运动学参数库与轨迹优化</h2>
+    <div id="tjModels" class="tj-models"></div>
+
+    <div class="cv-sub">轨迹优化</div>
+    <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+      <div class="tj-field" style="width:210px">
+        <label>机器人型号</label>
+        <select id="tjModel" onchange="tjModelChanged()"></select>
+      </div>
+      <div class="tj-field" style="flex:1;min-width:280px">
+        <label>关节轨迹点（JSON，每点 [a1..a6]）</label>
+        <textarea id="tjPoints" rows="4" spellcheck="false"></textarea>
+      </div>
+      <button class="btn" id="tjRunBtn" onclick="runTrajectoryOptimize()">执行优化</button>
+    </div>
+
+    <div id="tjError"></div>
+    <div id="tjMetrics" class="tj-metrics"></div>
+    <div id="tjResult"></div>
+    <div id="tjMethods"></div>
   </div>
 </div>
 

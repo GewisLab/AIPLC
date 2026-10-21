@@ -1,0 +1,281 @@
+/**
+ * 移植验证脚本 —— 模拟浏览器实际执行 app.js
+ *
+ * 【为什么要这样验证】
+ * 只看代码或只 curl 页面都不算验证：静态资源可能没刷新，
+ * 代码里定义了函数不代表调用链真的通。
+ * 做法：造最小 DOM 桩 → eval 整个 app.js → 实际调用新函数
+ *       → 检查渲染出的 innerHTML 里有没有真实数据。
+ *
+ * 依据：docs/前端优化接续.md 第三节第 3 条（昨天踩过的坑）
+ */
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = 'D:/new-ai-robot-competition';
+const APP = path.join(ROOT, 'web/static/js/app.js');
+
+// ---------- 最小 DOM 桩 ----------
+const store = {};
+function makeEl(id) {
+  const el = {
+    id,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    disabled: false,
+    className: '',
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    parentElement: null,   // 下面立刻指向自己，模拟真实 DOM 的父子关系
+    style: {},
+    children: [],
+    clientWidth: 400,
+    clientHeight: 150,
+    width: 400,
+    height: 150,
+    getContext: () => ({
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+      lineTo() {}, stroke() {}, fill() {}, arc() {}, fillText() {},
+      measureText: () => ({ width: 10 }), save() {}, restore() {},
+      setLineDash() {}, rect() {}, fillRect() {}, strokeText() {},
+    }),
+    appendChild(c) { this.children.push(c); return c; },
+    insertBefore(n) { this.children.unshift(n); return n; },
+    removeChild() {},
+    addEventListener() {},
+    removeEventListener() {},
+    setAttribute() {}, getAttribute: () => null,
+    querySelector: () => null, querySelectorAll: () => [],
+    closest: () => null, focus() {}, blur() {},
+    getBoundingClientRect: () => ({ top: 0, left: 0, width: 400, height: 150 }),
+    insertAdjacentHTML() {},
+  };
+  /* 真实 DOM 里 el.parentElement 至少不为 null（可能是 body 或容器），
+     旧代码会访问 spMax.parentElement.classList.remove('idle') */
+  el.parentElement = el;
+  return el;
+}
+
+const fetched = [];
+global.document = {
+  getElementById(id) {
+    if (!store[id]) store[id] = makeEl(id);
+    return store[id];
+  },
+  createElement(tag) { return makeEl('created-' + tag); },
+  createTextNode(text) { return { textContent: text, nodeType: 3 }; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  body: makeEl('body'),
+  documentElement: makeEl('html'),
+  readyState: 'complete',
+};
+global.window = {
+  addEventListener() {},
+  removeEventListener() {},
+  devicePixelRatio: 1,
+  innerWidth: 1920,
+  innerHeight: 1080,
+  location: { protocol: 'http:', host: '127.0.0.1:8000' },
+  requestAnimationFrame(cb) { return setTimeout(() => cb(Date.now()), 0); },
+  cancelAnimationFrame(id) { clearTimeout(id); },
+  /* WebSocket 桩：只记录连接，不触发 onmessage。
+     避免旧代码的实时推送路径（renderAlarms/addLog）干扰本次验证 ——
+     那些路径与两个新面板无关。 */
+  WebSocket: class {
+    constructor(url) { this.url = url; this.readyState = 1; }
+    send() {}
+    close() {}
+    set onmessage(fn) { /* 不触发 */ }
+    set onopen(fn) { /* 不触发 */ }
+    set onclose(fn) { /* 不触发 */ }
+  },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+};
+global.navigator = { userAgent: 'node', language: 'zh-CN' };
+global.location = global.window.location;
+global.requestAnimationFrame = global.window.requestAnimationFrame;
+global.setInterval = () => 0;
+global.clearInterval = () => {};
+global.clearTimeout = () => {};
+global.AudioContext = class { createOscillator() { return { connect() {}, start() {}, stop() {} }; } createGain() { return { connect() {}, gain: { value: 0 } }; } };
+global.fetch = async (url, opts) => {
+  fetched.push({ url, method: (opts && opts.method) || 'GET' });
+  const payload = (o) => JSON.stringify(o);
+  /* 旧代码用 .json()，新代码用 .text() 后自行 parse —— 两种都支持 */
+  const j = async (o) => ({
+    ok: true, status: 200,
+    json: async () => o,
+    text: async () => payload(o),
+  });
+  if (url.includes('/api/kinematics/models')) {
+    return j({ models: [{
+      model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
+      payload_kg: 3.0, repeatability_mm: 0.01, max_reach_mm: 580,
+      config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false,
+    }] });
+  }
+  if (url.includes('/api/agent/optimize-methods')) {
+    return j({ checks: [{ key: 'singularity', name: '奇异点规避', desc: '按构型分类识别退化点并推离' }],
+               thresholds: {}, note: '基于公开约束' });
+  }
+  if (url.includes('/api/consistency/methods')) {
+    return j({ method: '写后读回（round-trip）', steps: ['写入已知探测值', '立即读回'],
+               writable_signals: ['robot_running', 'gripper_close'], safety: ['只验证平台可写信号'] });
+  }
+  if (url.includes('/api/consistency/verify')) {
+    return j({ ok: true, total: 5, passed: 5, restored: true, checks: [
+      { name: 'robot_running', kind: 'coil', expected: 1, actual: 1, ok: true },
+      { name: 'gripper_close', kind: 'coil', expected: 0, actual: 0, ok: true },
+    ] });
+  }
+  if (url.includes('/api/agent/optimize-trajectory')) {
+    return j({ ok: true, model_key: 'abb_irb120', point_count_before: 7, point_count_after: 5,
+      issues: [{ point_index: 4, joint_index: 5, kind: 'singularity', severity: 'corrected', detail: 'A5=0.0° 接近 0°，腕心退化；已推离至 10.0°' }],
+      stats: { singularity_fixed: 1, limit_clamped: 3, points_removed: 2, travel_saved_deg: 0 },
+      optimized: [[0,0,0,0,0,0],[60,120,180,240,120,400]] });
+  }
+  if (url.includes('/api/integration/install')) {
+    return j({ found: true, root: 'D:\\机器人大赛\\Sim IPT\\Sim IPT', version: 'V3.3', source: 'env', executable: 'Sim IPT.exe' });
+  }
+  return j({});
+};
+
+(async () => {
+  const src = fs.readFileSync(APP, 'utf8');
+  try {
+    eval(src);
+  } catch (e) {
+    console.error('❌ app.js 执行抛异常:', e.message);
+    process.exit(1);
+  }
+  console.log('✅ app.js 在 DOM 桩下执行成功，无语法/初始化异常');
+
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
+  await wait(300);
+
+  // 检查初始化是否自动调用了后端
+  const initCalls = fetched.filter(f => f.url.includes('/api/kinematics/models') || f.url.includes('/api/agent/optimize-methods'));
+  console.log(initCalls.length >= 2
+    ? '✅ 页面初始化自动请求了运动学参数库 + 优化项'
+    : '❌ 初始化未发出预期请求: ' + JSON.stringify(initCalls));
+
+  // 检查运动学参数库渲染
+  const tjModels = store['tjModels'];
+  console.log(tjModels && tjModels.innerHTML.includes('ABB IRB120')
+    ? '✅ 运动学参数库已渲染出型号卡片'
+    : '❌ 运动学参数库未渲染');
+
+  // 检查优化项渲染
+  const tjMethods = store['tjMethods'];
+  console.log(tjMethods && tjMethods.innerHTML.includes('奇异点规避')
+    ? '✅ 优化项与阈值已渲染'
+    : '❌ 优化项未渲染');
+
+  // 检查型号下拉已填充
+  const tjModel = store['tjModel'];
+  console.log(tjModel && tjModel.innerHTML.includes('abb_irb120')
+    ? '✅ 型号下拉已填充选项'
+    : '❌ 型号下拉未填充');
+
+  // 检查示例轨迹已预填
+  const tjPoints = store['tjPoints'];
+  console.log(tjPoints && tjPoints.value.includes('[40,80,120,160,200,0]')
+    ? '✅ 示例轨迹已预填（含奇异点与超限位样本）'
+    : '❌ 示例轨迹未预填: ' + (tjPoints ? tjPoints.value : 'null'));
+
+  // 实际调用：轨迹优化
+  await runTrajectoryOptimize();
+  const tjMetrics = store['tjMetrics'];
+  console.log(tjMetrics && tjMetrics.innerHTML.includes('奇异点修复')
+    ? '✅ 执行优化后渲染出 6 项统计（含奇异点修复）'
+    : '❌ 优化统计未渲染: ' + (tjMetrics ? tjMetrics.innerHTML.slice(0, 120) : 'null'));
+
+  const tjResult = store['tjResult'];
+  console.log(tjResult && tjResult.innerHTML.includes('A5=0.0°')
+    ? '✅ 问题记录表渲染出奇异点说明'
+    : '❌ 问题记录未渲染');
+
+  // 实际调用：一致性验证
+  await runConsistencyVerify();
+  const cvMetrics = store['cvMetrics'];
+  console.log(cvMetrics && cvMetrics.innerHTML.includes('一致项')
+    ? '✅ 一致性验证渲染出一致项统计'
+    : '❌ 一致性统计未渲染: ' + (cvMetrics ? cvMetrics.innerHTML.slice(0, 120) : 'null'));
+
+  const cvChecks = store['cvChecks'];
+  console.log(cvChecks && cvChecks.innerHTML.includes('机器人启停')
+    ? '✅ 逐项结果表渲染出中文信号标签（机器人启停）'
+    : '❌ 逐项结果未渲染中文标签: ' + (cvChecks ? cvChecks.innerHTML.slice(0, 200) : 'null'));
+
+  const cvBadge = store['cvBadge'];
+  console.log(cvBadge && cvBadge.innerHTML.includes('全部一致')
+    ? '✅ 状态徽标显示「全部一致」'
+    : '❌ 徽标未渲染');
+
+  // 实际调用：方法与安装位置
+  await loadConsistencyMethods();
+  const cvMethods = store['cvMethods'];
+  console.log(cvMethods && cvMethods.innerHTML.includes('写后读回')
+    ? '✅ 验证方法与安全约束已渲染'
+    : '❌ 验证方法未渲染');
+
+  const cvInstall = store['cvInstall'];
+  console.log(cvInstall && cvInstall.innerHTML.includes('Sim IPT')
+    ? '✅ 孪生软件安装位置已渲染'
+    : '❌ 安装位置未渲染: ' + (cvInstall ? cvInstall.innerHTML.slice(0, 120) : 'null'));
+
+  // 所有实际发出的请求
+  console.log('\n--- 实际发出的 API 请求 ---');
+  for (const f of fetched) console.log('  ' + f.method + ' ' + f.url);
+
+  // ---- 传感器阈值分级 + 一键切孪生 ----
+
+  await new Promise(r => setTimeout(r, 200));
+
+  // 阈值分级
+  setSensorLevel('lvTemp', 65, 70, 80, 90, '℃');
+  const t1 = store['lvTemp'];
+  console.log(t1 && t1.textContent.includes('正常')
+    ? '✅ 温度 65℃ → 显示「正常」'
+    : '❌ 温度阈值分级异常: ' + (t1 ? t1.textContent : 'null'));
+
+  setSensorLevel('lvTemp', 75, 70, 80, 90, '℃');
+  console.log(store['lvTemp'].textContent.includes('提示')
+    ? '✅ 温度 75℃ → 显示「提示」'
+    : '❌ 温度提示级异常: ' + store['lvTemp'].textContent);
+
+  setSensorLevel('lvTemp', 85, 70, 80, 90, '℃');
+  console.log(store['lvTemp'].textContent.includes('警告')
+    ? '✅ 温度 85℃ → 显示「警告」'
+    : '❌ 温度警告级异常: ' + store['lvTemp'].textContent);
+
+  setSensorLevel('lvTemp', 95, 70, 80, 90, '℃');
+  console.log(store['lvTemp'].textContent.includes('紧急')
+    ? '✅ 温度 95℃ → 显示「紧急」'
+    : '❌ 温度紧急级异常: ' + store['lvTemp'].textContent);
+
+  setSensorLevel('lvCurr', 12, null, 10, 15, 'A');
+  console.log(store['lvCurr'].textContent.includes('警告')
+    ? '✅ 电流 12A → 显示「警告」（阈值 10/15）'
+    : '❌ 电流阈值分级异常: ' + store['lvCurr'].textContent);
+
+  // 一键切孪生
+  const before = fetched.length;
+  await switchToTwin();
+  const twinCall = fetched.slice(before).find(f => f.url.includes('/api/connection/twin'));
+  console.log(twinCall && twinCall.method === 'POST'
+    ? '✅ 一键切数字孪生调用了 POST /api/connection/twin'
+    : '❌ 一键切孪生未发出请求');
+
+  /* devMsg() 用的是 textContent 而不是 innerHTML（见 app.js devMsg 实现），
+     所以这里要查 textContent，别误判成代码没生效。 */
+  const devMsgEl = store['devMsg'];
+  const msgText = devMsgEl ? (devMsgEl.textContent || devMsgEl.innerHTML || '') : '';
+  console.log(msgText.includes('数字孪生')
+    ? '✅ 切换结果已显示到设备联调区：' + msgText.slice(0, 40)
+    : '❌ 切换结果未显示: ' + JSON.stringify(msgText));
+
+})();
