@@ -1933,9 +1933,15 @@ async function loadConsistencyMethods(){
    【注意】写的是原生 JS，不是 React。现场加载的是这一份。 */
 
 /* 示例轨迹：故意包含三类问题，便于现场演示优化效果
-   第 5 点 A5=0        → 奇异点（Cross456 构型看 A5）
-   第 7 点 A6=500      → 超 ABB IRB120 的 A6 限位（±400°）
-   若干共线中间点      → 无效路径可缩短 */
+   —— 按默认型号 IRB 2600-12/1.85 的限位设计：
+      第 5 点 A5=0        → 奇异点（Cross456 构型看 A5，腕心退化）
+      第 7 点 A2=170      → 超 IRB 2600 的 A2 上限（+155°）
+      第 6 点 A3=120      → 超 IRB 2600 的 A3 上限（+75°）
+      若干共线中间点      → 无效路径可缩短
+
+   ⚠️ 这组数值是照着 IRB 2600 的限位挑的。
+   切到 IRB 120 时限位完全不同（A2 -100~130、A3 -70~200），
+   同一组点会呈现不同的优化结果 —— 这本身就是很好的演示素材。 */
 const TJ_SAMPLE_POINTS = [
   [0, 0, 0, 0, 0, 0],
   [10, 20, 30, 40, 50, 60],
@@ -1943,7 +1949,7 @@ const TJ_SAMPLE_POINTS = [
   [30, 60, 90, 120, 150, 180],
   [40, 80, 120, 160, 200, 0],
   [50, 100, 150, 200, 60, 300],
-  [60, 120, 180, 240, 120, 500],
+  [60, 170, 120, 240, 120, 350],
 ];
 
 const TJ_KIND_LABEL = {
@@ -1989,8 +1995,15 @@ async function loadKinematicsModels(){
       let opts = '';
       for(const m of list) opts += '<option value="' + m.model_key + '">' + m.name + '</option>';
       sel.innerHTML = opts;
-      /* 保留用户已选的型号，列表里没有才回落到第一个 */
-      if(cur && list.some(m => m.model_key === cur)) sel.value = cur;
+      /* 保留用户已选的型号；没有就默认选产线实际用的 IRB 2600-12/1.85。
+         注意：IRB 2600 的 A3 限位方向与 IRB 120 相反（-180~+75 vs -70~+200），
+         用错型号会把合法姿态判成超限，然后往错方向"夹"。 */
+      const preferred = 'abb_irb2600_12_185';
+      if(cur && list.some(m => m.model_key === cur)){
+        sel.value = cur;
+      }else if(list.some(m => m.model_key === preferred)){
+        sel.value = preferred;
+      }
     }
   }catch(e){
     if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
@@ -2040,7 +2053,7 @@ async function runTrajectoryOptimize(){
     }
     const r = await api('/api/agent/optimize-trajectory', 'POST', {
       points: points,
-      model_key: sel ? sel.value : 'abb_irb120',
+      model_key: sel ? sel.value : 'abb_irb2600_12_185',
       interval_s: 1.0,
     });
     renderTrajectoryResult(r);

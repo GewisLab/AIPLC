@@ -33,7 +33,7 @@ const KIND_LABEL = {
 export function TrajectoryPanel() {
   const [models, setModels] = useState(null);
   const [methods, setMethods] = useState(null);
-  const [modelKey, setModelKey] = useState("abb_irb120");
+  const [modelKey, setModelKey] = useState("abb_irb2600_12_185");
   const [pointsText, setPointsText] = useState(
     JSON.stringify(SAMPLE_TRAJECTORY));
   const [result, setResult] = useState(null);
