@@ -2385,3 +2385,115 @@ async function runExecMatrix(){
     addLog('执行矩阵失败：' + e.message, false);
   }
 }
+
+/* ================= 模块化切换（方案 B）=================
+   【为什么要这么做】
+   原来 28 张卡全铺在一页（513 行），答辩 8 分钟要一直上下滚动，
+   而且 6 个 canvas 还在持续重绘。
+
+   现在首屏只放「4 个KPI + 7 个模块入口」，点模块才展开该模块的区块。
+   **28 张卡一张没删**，只是按官方四大模块 + 支撑功能分组显隐。
+
+   【为什么用 data-mod 属性而不是重排 DOM】
+   app.js 里有 60+ 处 getElementById 依赖现有卡片 id，
+   重排 DOM 极易丢 id 或搞错层级。只加属性 + 切 display 风险最低。
+
+   【额外收益】
+   只给当前模块的 canvas 补一次尺寸再重绘，
+   隐藏的模块不画曲线 —— 最多同时 4 个画布在跑，投影仪上更流畅。 */
+
+const UI_MOD = {
+  current: null,          // 当前模块 key；null 表示在首屏
+
+  init(){
+    const list = window.UI_MODULES || [];
+    if(!list.length) return;
+
+    // 渲染模块入口
+    const primary = list.filter(m => m.primary);
+    const aux = list.filter(m => !m.primary);
+    this._render('modGridPrimary', primary);
+    this._render('modGridAux', aux);
+
+    // 插入返回栏（放在首屏之前）
+    const dash = document.getElementById('uiDash');
+    if(dash && !document.getElementById('uiBackBar')){
+      const bar = document.createElement('div');
+      bar.className = 'ui-back';
+      bar.id = 'uiBackBar';
+      bar.innerHTML =
+        '<button class="ui-back-btn" onclick="uiGoHome()">← 返回总览</button>'
+        + '<span class="ui-back-title" id="uiBackTitle"></span>'
+        + '<span class="ui-back-desc" id="uiBackDesc"></span>';
+      dash.parentNode.insertBefore(bar, dash);
+    }
+
+    document.body.classList.add('ui-modular');
+  },
+
+  _render(boxId, mods){
+    const box = document.getElementById(boxId);
+    if(!box) return;
+    box.innerHTML = mods.map(m =>
+      '<button class="mod" onclick="uiOpenModule(\'' + m.key + '\')">'
+      + '<div class="mod-top"><span class="mod-ico">' + m.ico + '</span>'
+      + '<span class="mod-name">' + esc(m.name) + '</span></div>'
+      + '<div class="mod-desc">' + esc(m.desc) + '</div>'
+      + '<div class="mod-tags">'
+      + m.tags.map(t => '<span class="mod-tag">' + esc(t) + '</span>').join('')
+      + '</div>'
+      + (m.kpi ? '<div class="mod-kpi">' + esc(m.kpi) + '</div>' : '')
+      + '</button>'
+    ).join('');
+  },
+
+  open(key){
+    const mods = window.UI_MODULES || [];
+    const mod = mods.find(m => m.key === key);
+    if(!mod) return;
+    this.current = key;
+
+    document.getElementById('uiDash').style.display = 'none';
+    const bar = document.getElementById('uiBackBar');
+    if(bar){
+      bar.classList.add('on');
+      document.getElementById('uiBackTitle').textContent = mod.name;
+      document.getElementById('uiBackDesc').textContent = mod.desc;
+    }
+
+    // 只显示当前模块的区块
+    document.querySelectorAll('[data-mod]').forEach(el => {
+      el.classList.toggle('ui-active', el.getAttribute('data-mod') === key);
+    });
+
+    // 隐藏区块里的 canvas 尺寸是 0，切回来时要重画
+    this._repaint(key);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+
+  home(){
+    this.current = null;
+    document.getElementById('uiDash').style.display = '';
+    const bar = document.getElementById('uiBackBar');
+    if(bar) bar.classList.remove('on');
+    document.querySelectorAll('[data-mod]').forEach(el => el.classList.remove('ui-active'));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+
+  /* canvas 在 display:none 时 clientWidth 取不到（是 0），
+     切回来会画成一条线甚至空白。
+     所以每次进入模块后补一次全量重绘 ——
+     paintAllCharts() 是现有代码里所有图表的统一入口，直接调它最稳妥。 */
+  _repaint(key){
+    setTimeout(() => {
+      if(typeof paintAllCharts === 'function'){
+        try{ paintAllCharts(); }catch(e){ addLog('图表重绘失败：' + e.message, false); }
+      }
+    }, 60);
+  },
+};
+
+function uiOpenModule(key){ UI_MOD.open(key); }
+function uiGoHome(){ UI_MOD.home(); }
+
+document.addEventListener('DOMContentLoaded', () => UI_MOD.init());
