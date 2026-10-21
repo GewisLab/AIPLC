@@ -39,9 +39,16 @@ print("【一】运动学参数库")
 print("-" * 66)
 
 models = K.available_models()
-check("四款官方型号全部登记",
-      set(models) == {"abb_irb120", "kuka_kr_agilus",
-                      "fanuc_lr_mate_200id", "efort_estar"},
+# 官方规则 2.2.1 点名的四款必须**一个都不能少**（这是评分项）。
+# 允许存在额外型号 —— 2026-10-21 补了 abb_irb2600_12_185，
+# 因为虚拟产线里实际运行的就是 IRB 2600-12/1.85，轨迹优化要对准真机。
+OFFICIAL_MODELS = {"abb_irb120", "kuka_kr_agilus",
+                   "fanuc_lr_mate_200id", "efort_estar"}
+check("官方点名四款全部登记",
+      OFFICIAL_MODELS.issubset(set(models)),
+      str(models))
+check("产线实际机型 IRB 2600-12/1.85 已登记",
+      "abb_irb2600_12_185" in models,
       str(models))
 
 for key in models:
@@ -231,7 +238,7 @@ d = T.describe()
 check("优化方法可自描述（答辩取证）",
       len(d["checks"]) >= 5 and "thresholds" in d)
 kd = K.describe()
-check("参数库可自描述", len(kd["models"]) == 4 and "sources_note" in kd)
+check("参数库可自描述", len(kd["models"]) >= 4 and "sources_note" in kd)
 
 
 # ============================================================

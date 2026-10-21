@@ -111,11 +111,14 @@ global.fetch = async (url, opts) => {
     text: async () => payload(o),
   });
   if (url.includes('/api/kinematics/models')) {
-    return j({ models: [{
-      model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
-      payload_kg: 3.0, repeatability_mm: 0.01, max_reach_mm: 580,
-      config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false,
-    }] });
+    return j({ models: [
+      { model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
+        payload_kg: 3.0, repeatability_mm: 0.01, max_reach_mm: 580,
+        config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
+      { model_key: 'abb_irb2600_12_185', name: 'ABB IRB 2600-12/1.85', maker: 'ABB', axes: 6,
+        payload_kg: 12.0, repeatability_mm: 0.04, max_reach_mm: 1850,
+        config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
+    ] });
   }
   if (url.includes('/api/agent/optimize-methods')) {
     return j({ checks: [{ key: 'singularity', name: '奇异点规避', desc: '按构型分类识别退化点并推离' }],
@@ -261,6 +264,11 @@ global.fetch = async (url, opts) => {
   console.log(store['lvCurr'].textContent.includes('警告')
     ? '✅ 电流 12A → 显示「警告」（阈值 10/15）'
     : '❌ 电流阈值分级异常: ' + store['lvCurr'].textContent);
+
+  // 默认型号必须是产线实际用的 IRB 2600
+  console.log(store['tjModel'].value === 'abb_irb2600_12_185'
+    ? '✅ 型号下拉默认选中 IRB 2600-12/1.85（产线实际机型）'
+    : '❌ 默认型号错误: ' + store['tjModel'].value);
 
   // 一键切孪生
   const before = fetched.length;
