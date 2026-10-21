@@ -302,6 +302,31 @@ global.fetch = async (url, opts) => {
     ? '✅ 切回 IRB 2600 后轨迹恢复'
     : '❌ 切回后轨迹不一致');
 
+  // 【用户输入保护】用户手改的轨迹不能被切型号静默冲掉
+  store['tjPoints'].value = '[[99,99,99,99,99,99]]';
+  store['tjModel'].value = 'abb_irb120';
+  tjModelChanged();
+  console.log(store['tjPoints'].value === '[[99,99,99,99,99,99]]'
+    ? '✅ 用户手输的轨迹未被切型号冲掉'
+    : '❌ 用户输入被静默覆盖: ' + store['tjPoints'].value.slice(0, 60));
+
+  // 【异步竞态】初始化后用户输入，loadKinematicsModels 异步返回时也不该冲掉
+  store['tjPoints'].value = '[[1,1,1,1,1,1]]';
+  tjApplySample('abb_irb2600_12_185', false);
+  console.log(store['tjPoints'].value === '[[1,1,1,1,1,1]]'
+    ? '✅ 异步返回未冲掉用户输入'
+    : '❌ 异步竞态导致输入丢失: ' + store['tjPoints'].value.slice(0, 60));
+
+  // 保护生效后，未被改过的场景仍要能正常跟随切换（演示路径不能坏）
+  store['tjPoints'].value = '';
+  tjApplySample('abb_irb2600_12_185', true);
+  store['tjModel'].value = 'abb_irb120';
+  tjModelChanged();
+  console.log(store['tjPoints'].value !== '[[99,99,99,99,99,99]]'
+    && store['tjPoints'].value.length > 0
+    ? '✅ 演示路径未受影响（未编辑时仍跟随型号切换）'
+    : '❌ 演示路径被破坏');
+
   // 解释执行验证（第四层）
   store['agInput'] = store['agInput'] || { value: '帮我把工件抓起来' };
   await runExecVerify();
