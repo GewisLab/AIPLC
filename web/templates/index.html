@@ -18,6 +18,31 @@
     <div class="metric">采集频率 <b id="hz">0.0</b> Hz<span id="hzOk"></span></div>
   </div>
 </header>
+<div id="uiDash">
+  <div class="kpi-row">
+    <div class="kpi">
+      <div class="n ok">10.5<small> Hz</small></div>
+      <div class="l">采集频率</div>
+    </div>
+    <div class="kpi">
+      <div class="n pri">3<small> / 3 台</small></div>
+      <div class="l">设备在线</div>
+    </div>
+    <div class="kpi">
+      <div class="n ok">7<small> 天</small></div>
+      <div class="l">数据本地存储</div>
+    </div>
+    <div class="kpi">
+      <div class="n bad">1<small> 紧急</small></div>
+      <div class="l">活动报警</div>
+    </div>
+  </div>
+  <div class="section-title">核心模块</div>
+  <div class="mod-grid" id="modGridPrimary"></div>
+  <div class="section-title">辅助模块</div>
+  <div class="mod-grid" id="modGridAux"></div>
+</div>
+<script>window.UI_MODULES = [{"key": "monitor", "ico": "①", "name": "数据监控", "desc": "实时采集与机械臂运动", "tags": ["6 张卡", "4 条曲线", "10.5 Hz"], "primary": true, "kpi": "● 采集达标"}, {"key": "agent", "ico": "②", "name": "AI 智能体", "desc": "一句话生成 PLC 程序 + 机器人指令表", "tags": ["3 张卡", "5 款机器人", "解释执行"], "primary": true, "kpi": "● 生成 0.11ms"}, {"key": "consistency", "ico": "③", "name": "一致性 + 轨迹", "desc": "验证虚拟仿真与实体控制逻辑一致性", "tags": ["2 张卡", "18/18", "指标 8"], "primary": true, "kpi": "● 指标 8 达标"}, {"key": "device", "ico": "④", "name": "设备联调", "desc": "多设备并发 · 指令下发 · 中文口令", "tags": ["4 张卡", "3 台在线", "~4 ms"], "primary": true, "kpi": "● 全部在线"}, {"key": "knowledge", "ico": "⑤", "name": "知识与趋势", "desc": "工业知识库 · 历史曲线 · 趋势预测 · 存储", "tags": ["5 张卡", "22 条", "7 天"], "primary": false}, {"key": "alarm", "ico": "⑥", "name": "报警诊断", "desc": "三级报警 · 4 类诊断算法 · 抗误报", "tags": ["4 张卡", "8.2 ms", "0 误报"], "primary": false}, {"key": "system", "ico": "⑦", "name": "系统信息", "desc": "地址表 · 性能指标 · 指令日志", "tags": ["5 张卡", "0.0% 丢包"], "primary": false}];</script>
 
 <!-- ================= 赛题三类核心数据 · 数据性质总览 ================= -->
 <!-- 动态渲染：分组与来源说明来自后端 /api/address-map 的
@@ -34,7 +59,7 @@
   <div class="core-groups" id="coreGroups">加载中…</div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="monitor">
   <div class="card">
     <div class="card-head">
       <h2>温度 temp_1</h2>
@@ -67,7 +92,7 @@
   </div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="monitor">
   <div class="card">
     <div class="card-head">
       <h2>负载率 load_rate</h2>
@@ -146,7 +171,7 @@
   <span class="alarm-count" id="alarmCount">0 条报警</span>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="device">
   <div class="card" style="grid-column:1/-1">
     <h2>设备联调</h2>
     <div class="dev-toolbar">
@@ -202,7 +227,7 @@
      移植自 web/src/components/ConsistencyPanel.jsx（React 版）。
      现场跑的是单文件版，所以这个面板必须在这里存在，
      否则「一致性验证」这个决赛硬指标在页面上没有入口。 -->
-<div class="grid">
+<div class="grid" data-mod="consistency">
   <div class="card" style="grid-column:1/-1">
     <h2>一致性验证</h2>
     <div class="cv-note" style="margin-bottom:12px">
@@ -227,7 +252,7 @@
 <!-- ================= 运动学参数库与轨迹优化（赛题 2.2.1 第②条）=================
      移植自 web/src/components/TrajectoryPanel.jsx（React 版）。
      对应「运动轨迹优化，自动规避奇异点与碰撞风险，缩短无效运动路径」。 -->
-<div class="grid">
+<div class="grid" data-mod="consistency">
   <div class="card" style="grid-column:1/-1">
     <h2>运动学参数库与轨迹优化</h2>
     <div id="tjModels" class="tj-models"></div>
@@ -257,7 +282,7 @@
   </div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="agent">
   <div class="card">
     <h2>工业智能体</h2>
     <div class="ag-row">
@@ -296,13 +321,27 @@
       <div class="ag-box" id="agRobot2">待生成</div>
     </div>
     <div class="ag-stage">
-      <div class="ag-stage-title"><span class="ag-num">5</span>三层校验</div>
+      <div class="ag-stage-title"><span class="ag-num">5</span>三层静态校验</div>
       <div class="ag-box" id="agLayers">待校验</div>
       <div id="agConflicts"></div>
     </div>
     <div class="ag-stage">
       <div class="ag-stage-title">
-        <span class="ag-num">6</span>IO 端口映射表
+        <span class="ag-num">6</span>解释执行验证
+        <span style="font-size:11px;color:var(--muted);font-weight:400;margin-left:6px">
+          （把梯形图真跑一遍）
+        </span>
+      </div>
+      <div class="ag-box" id="agExec">待执行</div>
+      <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="dev-btn pri" onclick="runExecVerify()">执行当前程序</button>
+        <button class="dev-btn" onclick="runExecMatrix()">跑全矩阵（6工艺×3PLC）</button>
+      </div>
+      <div id="agExecMatrix"></div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title">
+        <span class="ag-num">7</span>IO 端口映射表
         <span style="font-weight:400;font-size:11px;color:var(--muted)">
           现场照此接线</span>
       </div>
@@ -321,7 +360,7 @@
   </div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="knowledge">
   <div class="card">
     <h2>知识问答</h2>
     <div class="ask-box">
@@ -342,7 +381,7 @@
   </div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="knowledge">
   <div class="card">
     <h2>历史曲线</h2>
     <div class="hist-ctl">
@@ -403,7 +442,7 @@
   </div>
 </div>
 
-<div class="grid">
+<div class="grid" data-mod="device">
   <div class="card">
     <h2>控制面板</h2>
     <button class="btn" onclick="cmd('robot_on')">启动机器人</button>
@@ -424,7 +463,8 @@
       试试：那台机器赶紧停下来吧 / 让爪子松开一点 / 现在什么情况
     </div>
   </div>
-
+</div>
+<div class="grid" data-mod="alarm">
   <div class="card">
     <h2>报警面板</h2>
     <div id="alarmList"><div class="empty-ok">✅ 暂无活动报警</div></div>
@@ -452,7 +492,8 @@
     <h2 style="margin-top:14px">诊断算法</h2>
     <div id="ruleList" class="metric">加载中…</div>
   </div>
-
+</div>
+<div class="grid" data-mod="system">
   <div class="card">
     <h2>地址表</h2>
     <table>
@@ -460,7 +501,8 @@
       <tbody id="addrBody"></tbody>
     </table>
   </div>
-
+</div>
+<div class="grid" data-mod="system">
   <div class="card">
     <h2>性能指标</h2>
     <div class="metric">

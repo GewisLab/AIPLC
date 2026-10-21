@@ -352,7 +352,13 @@ class LadderGenerator:
                 d_gf = dialect["word_prefix"] + "202"
                 ladder.append(f"LD   {R}")
                 ladder.append(f"MOV  K{int(full['grip_f'])}  {d_gf}")
-                ladder.append(f"LD   {d_gf}")
+                # 【修复 2026-10-21】触点必须用中间位 R，不能用数据寄存器。
+                # 原写法 `LD {d_gf}` 把 D202（16 位数据寄存器）当位触点读，
+                # 在真实 PLC 里位与字是两个存储区，读到的位状态不可靠 ——
+                # 由 ladder_runtime 解释器执行验证时发现：
+                #   Y20 永远为 False，夹爪输出点从不导通，
+                #   而静态校验（LadderValidator）却给出 valid=True / score=1.0。
+                ladder.append(f"LD   {R}")
                 ladder.append(f"OUT  {dialect['output_prefix']}20")
                 ladder.append("")
             if action == "place":

@@ -143,6 +143,19 @@ global.fetch = async (url, opts) => {
       stats: { singularity_fixed: 1, limit_clamped: 3, points_removed: 2, travel_saved_deg: 0 },
       optimized: [[0,0,0,0,0,0],[60,120,180,240,120,400]] });
   }
+  if (url.includes('/api/agent/verify-execution')) {
+    return j({ ok: true, action_name: '取件', plc_name: '西门子 S7-1200',
+      stage_parse: 'ok', stage_exec: 'ok', stage_assert: 'ok', scans: 10,
+      expected_outputs: ['Q0.0'], outputs_on: ['Q0.0'],
+      bits_on: ['M100', 'M101', 'M102'], regs: { DB1: 30 }, problems: [] });
+  }
+  if (url.includes('/api/agent/execution-matrix')) {
+    return j({ total: 18, passed: 18, failed: 0, success_rate: 100.0,
+      metric_ok: true, metric_threshold: 95.0, cells: [
+        { action_name: '取件', plc_name: '西门子 S7-1200', instructions: 8,
+          expected_outputs: ['Q0.0'], outputs_on: ['Q0.0'], ok: true, problems: [] },
+      ] });
+  }
   if (url.includes('/api/integration/install')) {
     return j({ found: true, root: 'D:\\机器人大赛\\Sim IPT\\Sim IPT', version: 'V3.3', source: 'env', executable: 'Sim IPT.exe' });
   }
@@ -288,6 +301,31 @@ global.fetch = async (url, opts) => {
   console.log(store['tjPoints'].value === traj2600
     ? '✅ 切回 IRB 2600 后轨迹恢复'
     : '❌ 切回后轨迹不一致');
+
+  // 解释执行验证（第四层）
+  store['agInput'] = store['agInput'] || { value: '帮我把工件抓起来' };
+  await runExecVerify();
+  const execBox = store['agExec'];
+  console.log(execBox && execBox.innerHTML.includes('解释执行通过')
+    ? '✅ 解释执行验证渲染出「通过」结论'
+    : '❌ 解释执行验证未渲染: ' + (execBox ? execBox.innerHTML.slice(0, 120) : 'null'));
+  console.log(execBox && execBox.innerHTML.includes('Q0.0')
+    ? '✅ 渲染出期望输出与实际输出'
+    : '❌ 未渲染输出点');
+
+  await runExecMatrix();
+  const mxBox = store['agExecMatrix'];
+  /* JS 里 100.0 会渲染成 "100"，所以两种写法都算通过 */
+  const mxHtml = mxBox ? mxBox.innerHTML : '';
+  console.log(mxHtml.includes('100')
+    ? '✅ 执行矩阵渲染出成功率 100%'
+    : '❌ 执行矩阵未渲染: ' + mxHtml.slice(0, 120));
+  console.log(mxHtml.includes('格通过')
+    ? '✅ 矩阵渲染出通过格数（18/18）'
+    : '❌ 未渲染格数');
+  console.log(mxBox && mxBox.innerHTML.includes('达标')
+    ? '✅ 矩阵显示官方指标达标'
+    : '❌ 未显示达标结论');
 
   // 一键切孪生
   const before = fetched.length;

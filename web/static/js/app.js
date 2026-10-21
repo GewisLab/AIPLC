@@ -1673,7 +1673,7 @@ function renderCoreGroups(groups){
       +   `<span class="core-group-name">${esc(g.group)}</span>`
       +   `<span class="src-tag ${meta.cls}">${esc(meta.tag)}</span>`
       + `</div>`
-      + `<div class="core-group-official">官方要求：${esc(g.official)}</div>`
+      + `<div class="core-group-official">${esc(g.official)}</div>`
       + `<div class="core-group-signals">${esc((g.signals || []).join(' · '))}</div>`
       + `<div class="core-group-note">${esc(note)}</div>`;
     box.appendChild(div);
@@ -2266,3 +2266,234 @@ async function switchToTwin(){
     addLog('切换数字孪生失败：' + e.message, false);
   }
 }
+
+/* ================= PLC 程序解释执行验证 =================
+   【为什么要第四层】
+   原来的三层校验全是**静态**的：读文本、数格式、查冲突。
+   它们回答不了「这段程序跑起来对不对」。
+
+   典型案例（2026-10-21 实测）：三菱版取件曾写
+       MOV K30  D202      ← 夹持力写进数据寄存器
+       LD   D202           ← 把数据寄存器当位触点用
+       OUT  Y20            ← 夹爪输出
+   数据寄存器与中间位是不同的存储区，Y20 永远不导通，
+   **而静态校验给的是 valid=True / score=1.0（满分）**。
+
+   第四层用软件PLC 解释器把梯形图真跑一遍，
+   置位启动信号 → 执行 N 个扫描周期 → 检查输出是否按工艺动作。
+   这证明的是**行为正确性**。
+
+   对应官方量化指标 8「程序编译执行成功率 ≥95%」。 */
+
+/* 执行当前程序的解释验证 */
+async function runExecVerify(){
+  const el = document.getElementById('agExec');
+  const text = (document.getElementById('agInput') || {}).value || '';
+  if(!text.trim()){
+    el.className = 'ag-box';
+    el.innerHTML = '<span style="color:var(--warn)">请先在上方输入工艺需求</span>';
+    return;
+  }
+  el.className = 'ag-box';
+  el.innerHTML = '正在解释执行…';
+
+  try{
+    const plc = (document.getElementById('agPlc') || {}).value;
+    const robot = (document.getElementById('agRobot') || {}).value;
+    const r = await api('/api/agent/verify-execution', 'POST', {
+      text: text, plc: plc, robot: robot, use_llm: 'auto',
+    });
+
+    if(r.error){
+      el.innerHTML = '<span style="color:var(--danger)">解析失败：'
+        + esc(r.error) + '</span>';
+      return;
+    }
+
+    const stages = [
+      ['解析', r.stage_parse], ['执行', r.stage_exec], ['断言', r.stage_assert],
+    ];
+    let html = '<div class="ag-layer"><div class="ag-layer-name">'
+      + esc(r.action_name || '') + ' · ' + esc(r.plc_name || '')
+      + '</div>';
+    for(const [nm, st] of stages){
+      const ok = st === 'ok';
+      html += '<div class="ag-layer-mark" style="color:' + (ok ? 'var(--success)' : 'var(--danger)') + '">'
+        + (ok ? '✓' : '✗') + ' ' + nm + '</div>';
+    }
+    html += '<div class="ag-layer-desc">执行 ' + (r.scans || 0) + ' 个扫描周期'
+      + '｜期望输出 ' + ((r.expected_outputs || []).join('、') || '无')
+      + '｜实际输出 ' + ((r.outputs_on || []).join('、') || '无')
+      + '｜导通中间位 ' + ((r.bits_on || []).join('、') || '无')
+      + '</div>';
+    const regs = r.regs || {};
+    if(Object.keys(regs).length){
+      const items = Object.entries(regs).map(([k, v]) => k + '=' + v).join('，');
+      html += '<div class="ag-layer-desc">寄存器：' + esc(items) + '</div>';
+    }
+    if((r.problems || []).length){
+      html += '<div class="ag-deploy bad">✗ '
+        + r.problems.map(esc).join('；') + '</div>';
+    }else{
+      html += '<div class="ag-deploy ok">✓ 解释执行通过：'
+        + '输出行为符合工艺预期，可下发现场</div>';
+    }
+    html += '</div>';
+    el.innerHTML = html;
+    addLog('解释执行验证：' + (r.ok ? '通过' : '未通过'
+      + '（' + (r.problems || []).join('；') + ''), !!r.ok);
+  }catch(e){
+    el.innerHTML = '<span style="color:var(--danger)">执行失败：'
+      + esc(e.message) + '</span>';
+    addLog('解释执行验证失败：' + e.message, false);
+  }
+}
+
+/* 跑「6 工艺 × 3 PLC」执行成功率矩阵 —— 官方指标 8 的取证入口 */
+async function runExecMatrix(){
+  const box = document.getElementById('agExecMatrix');
+  box.innerHTML = '<div class="cv-note" style="margin-top:8px">正在跑 18 格矩阵…</div>';
+  try{
+    const m = await api('/api/agent/execution-matrix');
+    let html = '<div class="cv-sub" style="margin-top:12px">'
+      + '执行成功率矩阵（官方指标 8：程序编译执行成功率 ≥'
+      + m.metric_threshold + '%）</div>'
+      + '<div class="cv-metrics"><div class="cv-metric"><span class="v '
+      + (m.metric_ok ? 'ok' : 'bad') + '">' + m.success_rate + '%</span>'
+      + '<span class="l">' + m.passed + '/' + m.total + ' 格通过</span></div>'
+      + '<div class="cv-metric"><span class="v ' + (m.metric_ok ? 'ok' : 'bad') + '">'
+      + (m.metric_ok ? '达标' : '未达标') + '</span><span class="l">官方指标</span></div></div>';
+
+    html += '<div class="cv-tbl-wrap"><table class="cv-tbl"><thead><tr>'
+      + '<th>工艺</th><th>PLC</th><th>指令</th><th>期望输出</th>'
+      + '<th>实际输出</th><th>结论</th></tr></thead><tbody>';
+    for(const c of m.cells){
+      html += '<tr><td>' + esc(c.action_name) + '</td>'
+        + '<td>' + esc(c.plc_name) + '</td>'
+        + '<td class="num">' + c.instructions + '</td>'
+        + '<td>' + esc((c.expected_outputs || []).join('、') || '—') + '</td>'
+        + '<td>' + esc((c.outputs_on || []).join('、') || '—') + '</td>'
+        + '<td><span class="tag ' + (c.ok ? 'write' : 'read') + '">'
+        + (c.ok ? '通过' : '不通过') + '</span></td></tr>';
+    }
+    html += '</tbody></table></div>';
+    box.innerHTML = html;
+    addLog('执行矩阵：' + m.passed + '/' + m.total + ' = ' + m.success_rate
+      + '%（官方阈值 ' + m.metric_threshold + '%）', !!m.metric_ok);
+  }catch(e){
+    box.innerHTML = '<div class="cv-warn">矩阵执行失败：' + esc(e.message) + '</div>';
+    addLog('执行矩阵失败：' + e.message, false);
+  }
+}
+
+/* ================= 模块化切换（方案 B）=================
+   【为什么要这么做】
+   原来 28 张卡全铺在一页（513 行），答辩 8 分钟要一直上下滚动，
+   而且 6 个 canvas 还在持续重绘。
+
+   现在首屏只放「4 个KPI + 7 个模块入口」，点模块才展开该模块的区块。
+   **28 张卡一张没删**，只是按官方四大模块 + 支撑功能分组显隐。
+
+   【为什么用 data-mod 属性而不是重排 DOM】
+   app.js 里有 60+ 处 getElementById 依赖现有卡片 id，
+   重排 DOM 极易丢 id 或搞错层级。只加属性 + 切 display 风险最低。
+
+   【额外收益】
+   只给当前模块的 canvas 补一次尺寸再重绘，
+   隐藏的模块不画曲线 —— 最多同时 4 个画布在跑，投影仪上更流畅。 */
+
+const UI_MOD = {
+  current: null,          // 当前模块 key；null 表示在首屏
+
+  init(){
+    const list = window.UI_MODULES || [];
+    if(!list.length) return;
+
+    // 渲染模块入口
+    const primary = list.filter(m => m.primary);
+    const aux = list.filter(m => !m.primary);
+    this._render('modGridPrimary', primary);
+    this._render('modGridAux', aux);
+
+    // 插入返回栏（放在首屏之前）
+    const dash = document.getElementById('uiDash');
+    if(dash && !document.getElementById('uiBackBar')){
+      const bar = document.createElement('div');
+      bar.className = 'ui-back';
+      bar.id = 'uiBackBar';
+      bar.innerHTML =
+        '<button class="ui-back-btn" onclick="uiGoHome()">← 返回总览</button>'
+        + '<span class="ui-back-title" id="uiBackTitle"></span>'
+        + '<span class="ui-back-desc" id="uiBackDesc"></span>';
+      dash.parentNode.insertBefore(bar, dash);
+    }
+
+    document.body.classList.add('ui-modular');
+  },
+
+  _render(boxId, mods){
+    const box = document.getElementById(boxId);
+    if(!box) return;
+    box.innerHTML = mods.map(m =>
+      '<button class="mod" onclick="uiOpenModule(\'' + m.key + '\')">'
+      + '<div class="mod-top"><span class="mod-ico">' + m.ico + '</span>'
+      + '<span class="mod-name">' + esc(m.name) + '</span></div>'
+      + '<div class="mod-desc">' + esc(m.desc) + '</div>'
+      + '<div class="mod-tags">'
+      + m.tags.map(t => '<span class="mod-tag">' + esc(t) + '</span>').join('')
+      + '</div>'
+      + (m.kpi ? '<div class="mod-kpi">' + esc(m.kpi) + '</div>' : '')
+      + '</button>'
+    ).join('');
+  },
+
+  open(key){
+    const mods = window.UI_MODULES || [];
+    const mod = mods.find(m => m.key === key);
+    if(!mod) return;
+    this.current = key;
+
+    document.getElementById('uiDash').style.display = 'none';
+    const bar = document.getElementById('uiBackBar');
+    if(bar){
+      bar.classList.add('on');
+      document.getElementById('uiBackTitle').textContent = mod.name;
+      document.getElementById('uiBackDesc').textContent = mod.desc;
+    }
+
+    // 只显示当前模块的区块
+    document.querySelectorAll('[data-mod]').forEach(el => {
+      el.classList.toggle('ui-active', el.getAttribute('data-mod') === key);
+    });
+
+    // 隐藏区块里的 canvas 尺寸是 0，切回来时要重画
+    this._repaint(key);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+
+  home(){
+    this.current = null;
+    document.getElementById('uiDash').style.display = '';
+    const bar = document.getElementById('uiBackBar');
+    if(bar) bar.classList.remove('on');
+    document.querySelectorAll('[data-mod]').forEach(el => el.classList.remove('ui-active'));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  },
+
+  /* canvas 在 display:none 时 clientWidth 取不到（是 0），
+     切回来会画成一条线甚至空白。
+     所以每次进入模块后补一次全量重绘 ——
+     paintAllCharts() 是现有代码里所有图表的统一入口，直接调它最稳妥。 */
+  _repaint(key){
+    setTimeout(() => {
+      if(typeof paintAllCharts === 'function'){
+        try{ paintAllCharts(); }catch(e){ addLog('图表重绘失败：' + e.message, false); }
+      }
+    }, 60);
+  },
+};
+
+function uiOpenModule(key){ UI_MOD.open(key); }
+function uiGoHome(){ UI_MOD.home(); }
+
+document.addEventListener('DOMContentLoaded', () => UI_MOD.init());
