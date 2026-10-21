@@ -360,8 +360,9 @@ async function loadAiStatus(){
     const s = await (await fetch('/api/ai-status')).json();
     const el = document.getElementById('aiBadge');
     if(s.available){
-      el.innerHTML = '✅ 已接入 ' + s.provider + ' · 模型 <b>' + s.model
-                    + '</b> · 已调用 ' + s.call_count + ' 次';
+      /* 【issue #8 · L1 修复 2026-10-21】provider/model 来自后端，转义 */
+      el.innerHTML = '✅ 已接入 ' + esc(s.provider) + ' · 模型 <b>' + esc(s.model)
+                    + '</b> · 已调用 ' + esc(s.call_count) + ' 次';
       el.className = 'metric ok';
     } else {
       el.textContent = '⚠️ 大模型未接入，当前使用关键词规则兜底';
@@ -538,10 +539,16 @@ async function loadAlarmHistory(){
       const tr = document.createElement('tr');
       const dur = h.ended_at ? (h.duration_ms/1000).toFixed(1) + 's'
                              : '持续中';
-      tr.innerHTML = `<td>${h.started_at_text}</td>`
-        + `<td><span class="lvl-tag" style="background:${h.color}">${h.level_name}</span></td>`
-        + `<td>${h.name}<br><span style="color:#6b7280">${dur}</span></td>`
-        + `<td>${h.detail}</td>`;
+      /* 【issue #8 · L1 修复 2026-10-21】
+         原来 h.color 直接插进 style="background:${h.color}" ——
+         这是**属性注入**：内容里只要有一个双引号就能闭合属性、
+         塞进 onmouseover 之类的事件处理器。
+         h.detail / h.name / h.level_name 也都是后端来的字符串。
+         全部走 esc() 转义。 */
+      tr.innerHTML = `<td>${esc(h.started_at_text)}</td>`
+        + `<td><span class="lvl-tag" style="background:${esc(h.color)}">${esc(h.level_name)}</span></td>`
+        + `<td>${esc(h.name)}<br><span style="color:#6b7280">${esc(dur)}</span></td>`
+        + `<td>${esc(h.detail)}</td>`;
       body.appendChild(tr);
     });
   }catch(e){ addLog('历史加载失败不阻塞页面：' + e.message, false); }
@@ -750,8 +757,9 @@ async function togglePeripheral(device) {
   }
   const el = document.getElementById('periStat');
   if (el) {
-    el.innerHTML = '上次控制：' + r.device_name + ' -> ' + r.state
-      + '，耗时 ' + r.cost_ms + 'ms'
+    /* 【issue #8 · L1 修复 2026-10-21】device_name/state 来自后端，转义 */
+    el.innerHTML = '上次控制：' + esc(r.device_name) + ' -> ' + esc(r.state)
+      + '，耗时 ' + esc(r.cost_ms) + 'ms'
       + ' <span class="' + (r.metric_ok ? 'dev-ok' : 'dev-bad') + '">'
       + (r.metric_ok ? '达标' : '超标') + '</span>';
   }
