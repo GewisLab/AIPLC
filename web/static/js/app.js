@@ -2230,6 +2230,14 @@ async function switchToTwin(){
     const r = await api('/api/connection/twin', 'POST', {});
     const target = (r && r.current_target) || '1502';
     devMsg('已切到数字孪生产线：' + target
+    const r = await api('/api/connection/twin', 'POST', {});
+    if(!(r && r.ok)){
+      devMsg('切换失败：' + ((r && r.message) || '未连上 1502，请确认 Sim IPT 已启动'), false);
+      addLog('切换数字孪生失败：' + ((r && r.message) || '未连上 1502'), false);
+      return;
+    }
+    const target = (r && r.current_target) || '1502';
+    devMsg('已切到数字孪生产线：' + target
       + '。若关节角仍显示 0.00，请确认 Sim IPT 已启动并连上 1502。', true);
     addLog('设备已切换到数字孪生：' + target, true);
     await loadDevices();
