@@ -1942,15 +1942,79 @@ async function loadConsistencyMethods(){
    ⚠️ 这组数值是照着 IRB 2600 的限位挑的。
    切到 IRB 120 时限位完全不同（A2 -100~130、A3 -70~200），
    同一组点会呈现不同的优化结果 —— 这本身就是很好的演示素材。 */
-const TJ_SAMPLE_POINTS = [
-  [0, 0, 0, 0, 0, 0],
-  [10, 20, 30, 40, 50, 60],
-  [20, 40, 60, 80, 100, 120],
-  [30, 60, 90, 120, 150, 180],
-  [40, 80, 120, 160, 200, 0],
-  [50, 100, 150, 200, 60, 300],
-  [60, 170, 120, 240, 120, 350],
-];
+/* 各型号专属的示例轨迹
+   —— 切换型号时自动换成对应的那一组。
+
+   【为什么要按型号准备不同的轨迹】
+   每款机器人的关节限位不同，同一组轨迹在不同型号下的判定结果自然不同。
+   这里给每款都配一组「刚好能触发该型号典型问题」的轨迹，
+   现场演示时切下拉框 → 轨迹和优化结果同时变，效果一目了然。
+
+   实测各型号触发的超限关节（后端 optimize_trajectory 跑出来的）：
+     ABB IRB120          限位 5 项：A5×3 / A2 / A6      （A5 上限 130）
+     ABB IRB 2600-12/1.85 限位 7 项：A3×4 / A5×2 / A2   （A3 上限仅 75，且方向反）
+     库卡 KR AGILUS      限位 10 项：A2×5 / A5×3 / A3 / A6（A2 上限仅 25°，最严）
+     发那科 LR Mate 200iD 限位 7 项：A5×3 / A4×2 / A2 / A6
+     埃夫特 ESTAR        限位 7 项：A5×3 / A4×2 / A2 / A6
+
+   每组都含 A5=0 的奇异点（第 5 点）与共线中间点，三类问题都会报到。 */
+const TJ_SAMPLES = {
+  /* 产线实际机型。含 A2=170（超 +155）、A3=120（超 +75） */
+  'abb_irb2600_12_185': [
+    [0, 0, 0, 0, 0, 0],
+    [10, 20, 30, 40, 50, 60],
+    [20, 40, 60, 80, 100, 120],
+    [30, 60, 90, 120, 150, 180],
+    [40, 80, 120, 160, 200, 0],
+    [50, 100, 150, 200, 60, 300],
+    [60, 170, 120, 240, 120, 350],
+  ],
+  /* 官方点名款。含 A2=140（超 +130）、A6=500（超 ±400） */
+  'abb_irb120': [
+    [0, 0, 0, 0, 0, 0],
+    [10, 20, 30, 40, 50, 60],
+    [20, 40, 60, 80, 100, 120],
+    [30, 60, 90, 120, 150, 180],
+    [40, 80, 120, 160, 200, 0],
+    [50, 100, 150, 200, 60, 300],
+    [60, 140, 180, 240, 140, 500],
+  ],
+  /* 库卡 A2 上限只有 25°，所以 A2 全程偏高 → 触发最多 */
+  'kuka_kr_agilus': [
+    [0, 0, 0, 0, 0, 0],
+    [10, 15, 30, 40, 50, 60],
+    [20, 30, 60, 80, 100, 120],
+    [30, 40, 90, 120, 150, 180],
+    [40, 50, 120, 160, 200, 0],
+    [50, 60, 150, 200, 60, 300],
+    [60, 80, 180, 240, 130, 400],
+  ],
+  /* 发那科 A4 限位较窄（±190）→ 触发 A4 */
+  'fanuc_lr_mate_200id': [
+    [0, 0, 0, 0, 0, 0],
+    [10, 20, 30, 40, 50, 60],
+    [20, 40, 60, 80, 100, 120],
+    [30, 60, 90, 120, 150, 180],
+    [40, 80, 120, 160, 200, 0],
+    [50, 100, 150, 200, 60, 300],
+    [60, 150, 180, 240, 130, 400],
+  ],
+  /* 埃夫特 A4 ±180 / A2 ±110 → 触发 A4 与 A2 */
+  'efort_estar': [
+    [0, 0, 0, 0, 0, 0],
+    [10, 20, 30, 40, 50, 60],
+    [20, 40, 60, 80, 100, 120],
+    [30, 60, 90, 120, 150, 180],
+    [40, 80, 120, 160, 200, 0],
+    [50, 100, 150, 200, 60, 300],
+    [60, 120, 180, 240, 130, 400],
+  ],
+};
+
+/* 取某型号的示例轨迹；没有专属的就用产线机型那组 */
+function tjSampleFor(modelKey){
+  return TJ_SAMPLES[modelKey] || TJ_SAMPLES['abb_irb2600_12_185'];
+}
 
 const TJ_KIND_LABEL = {
   singularity: '奇异点',
@@ -2004,6 +2068,10 @@ async function loadKinematicsModels(){
       }else if(list.some(m => m.model_key === preferred)){
         sel.value = preferred;
       }
+      /* 下拉定下来之后，轨迹要跟着换成该型号的专属示例。
+         否则会出现「型号是 IRB 2600、轨迹却是 IRB 120 的那组」的不一致。 */
+      const ta = document.getElementById('tjPoints');
+      if(ta) ta.value = JSON.stringify(tjSampleFor(sel.value));
     }
   }catch(e){
     if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
@@ -2014,8 +2082,12 @@ async function loadKinematicsModels(){
 function tjModelChanged(){
   const sel = document.getElementById('tjModel');
   if(!sel) return;
+  /* 切换型号时换成该型号专属的示例轨迹 ——
+     不同机器人的限位不同，同一组点在不同型号下判定结果不同。
+     现场演示时切一下下拉框，轨迹与优化结果同时变化，
+     能直观说明「我们按实际机型做约束，不是套模板」。 */
   const ta = document.getElementById('tjPoints');
-  if(ta && !ta.value.trim()) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+  if(ta) ta.value = JSON.stringify(tjSampleFor(sel.value));
 }
 
 /* 加载优化项与阈值说明 */
@@ -2119,8 +2191,10 @@ function renderTrajectoryResult(r){
 
 /* 页面加载时初始化这两个面板 */
 (function initVerifyPanels(){
+  /* 轨迹初值先按默认型号填；loadKinematicsModels() 拿到真实列表后会再同步一次，
+     保证「下拉选中什么，轨迹就是哪款型号的」始终一致。 */
   const ta = document.getElementById('tjPoints');
-  if(ta) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+  if(ta) ta.value = JSON.stringify(tjSampleFor('abb_irb2600_12_185'));
   loadKinematicsModels();
   loadOptimizeMethods();
 })();

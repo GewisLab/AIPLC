@@ -34,7 +34,7 @@ function CodeBlock({ title, lines = [] }) {
 export function AgentPanel({ caps }) {
   const [text, setText] = useState("搬运500g物料从工位A到工位B，高度提升15mm");
   const [plc, setPlc] = useState("siemens_s7_1200");
-  const [robot, setRobot] = useState("abb_irb120");
+  const [robot, setRobot] = useState("abb_irb2600_12_185");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
