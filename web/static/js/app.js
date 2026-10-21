@@ -726,7 +726,11 @@ async function sendCoordinated() {
   if (r.errors && r.errors.length) {
     devMsg('部分设备失败：' + r.errors.join('；'), false);
   } else {
-    devMsg('已向 ' + r.device_count + ' 台设备下发，动作时序误差 '
+    /* 【issue #8 · H4 修复 2026-10-21】口径要说准：
+       这个数测的是「命令下发时序离散度」（各设备实际发出时刻的最大差），
+       **不是**物理动作同步误差 —— 后者要设备侧时间戳/硬件触发才能测。
+       所以措辞上区分开，别笼统说「动作时序误差」。 */
+    devMsg('已向 ' + r.device_count + ' 台设备下发，命令下发时序离散度 '
       + r.timing_spread_ms + 'ms（要求≤' + r.limit_ms + 'ms）'
       + (r.meets_limit ? '，已达标' : '，超标'), r.meets_limit);
   }
