@@ -2016,6 +2016,31 @@ function tjSampleFor(modelKey){
   return TJ_SAMPLES[modelKey] || TJ_SAMPLES['abb_irb2600_12_185'];
 }
 
+/* ---- 示例轨迹的填充保护 -------------------------------------------
+   【为什么需要这个】
+   型号切换时要把轨迹换成该型号的专属示例，但**不能无条件覆盖**：
+   用户手输的轨迹点会被静默冲掉，且不可撤销。
+
+   判据：只有「内容为空」或「内容仍等于上一次自动填充的示例」
+   时才覆盖。也就是——
+     用户没动过      → 跟着换（正常演示路径）
+     用户手改过      → 保留用户输入，不动
+   记录 lastAutoFilled 就是为了区分这两种情况。 */
+let TJ_LAST_AUTO_FILLED = '';
+
+/* 按型号填充示例轨迹；返回 true 表示确实填了 */
+function tjApplySample(modelKey, force){
+  const ta = document.getElementById('tjPoints');
+  if(!ta) return false;
+  const cur = (ta.value || '').trim();
+  /* 已被用户改过（既非空、也不等于上次自动填的内容）→ 保留 */
+  if(!force && cur && cur !== TJ_LAST_AUTO_FILLED) return false;
+  const next = JSON.stringify(tjSampleFor(modelKey));
+  ta.value = next;
+  TJ_LAST_AUTO_FILLED = next;
+  return true;
+}
+
 const TJ_KIND_LABEL = {
   singularity: '奇异点',
   limit: '关节限位',
@@ -2069,9 +2094,11 @@ async function loadKinematicsModels(){
         sel.value = preferred;
       }
       /* 下拉定下来之后，轨迹要跟着换成该型号的专属示例。
-         否则会出现「型号是 IRB 2600、轨迹却是 IRB 120 的那组」的不一致。 */
-      const ta = document.getElementById('tjPoints');
-      if(ta) ta.value = JSON.stringify(tjSampleFor(sel.value));
+         否则会出现「型号是 IRB 2600、轨迹却是 IRB 120 的那组」的不一致。
+
+         用同一个保护判据（不 force）：这个请求是异步的，
+         若用户在它返回前已经手输了轨迹，不能被冲掉。 */
+      tjApplySample(sel.value, false);
     }
   }catch(e){
     if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
@@ -2085,9 +2112,11 @@ function tjModelChanged(){
   /* 切换型号时换成该型号专属的示例轨迹 ——
      不同机器人的限位不同，同一组点在不同型号下判定结果不同。
      现场演示时切一下下拉框，轨迹与优化结果同时变化，
-     能直观说明「我们按实际机型做约束，不是套模板」。 */
-  const ta = document.getElementById('tjPoints');
-  if(ta) ta.value = JSON.stringify(tjSampleFor(sel.value));
+     能直观说明「我们按实际机型做约束，不是套模板」。
+
+     但**用户手输的轨迹不会被覆盖** ——
+     判据见 tjApplySample：内容为空或仍等于上次自动填充值时才替换。 */
+  tjApplySample(sel.value, false);
 }
 
 /* 加载优化项与阈值说明 */
@@ -2192,9 +2221,12 @@ function renderTrajectoryResult(r){
 /* 页面加载时初始化这两个面板 */
 (function initVerifyPanels(){
   /* 轨迹初值先按默认型号填；loadKinematicsModels() 拿到真实列表后会再同步一次，
-     保证「下拉选中什么，轨迹就是哪款型号的」始终一致。 */
-  const ta = document.getElementById('tjPoints');
-  if(ta) ta.value = JSON.stringify(tjSampleFor('abb_irb2600_12_185'));
+     保证「下拉选中什么，轨迹就是哪款型号的」始终一致。
+
+     走 tjApplySample 是为了登记 TJ_LAST_AUTO_FILLED ——
+     之后才能区分「用户没动过」与「用户手改过」，
+     切型号时才不会冲掉用户输入。 */
+  tjApplySample('abb_irb2600_12_185', true);
   loadKinematicsModels();
   loadOptimizeMethods();
 })();
