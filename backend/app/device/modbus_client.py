@@ -31,6 +31,7 @@ Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from backend.app.device import config
@@ -80,7 +81,15 @@ class ModbusDeviceClient:
         self._profile = profile            # None = 跟随当前档案
         self._client: Optional[object] = None
         self._connected = False
-        self._lock = threading.Lock()      # 同一设备的操作串行化
+        # 【issue #8 · H1 修复 2026-10-21】
+        # 这把锁原来建了但**从未使用**。PyModbus 的 TCP 客户端不是线程安全的，
+        # 采集线程（10Hz）与 FastAPI 写接口可能同时收发，
+        # 会导致报文交错、响应错配或通信状态异常。
+        #
+        # 用 RLock（可重入）而不是 Lock：switch_profile() 内部会
+        # disconnect() → _rebuild_client() → connect()，
+        # 这条链上多处都要持锁，普通 Lock 会自死锁。
+        self._lock = threading.RLock()   # 同一设备的操作串行化
         self._latencies: list[float] = []
         self._connected_target = ""# 记录实际连到哪，便于排查
         self._rebuild_client(self._resolve_target())
@@ -107,20 +116,26 @@ class ModbusDeviceClient:
         （重）创建底层 pymodbus 客户端。
 
         换设备或改IP 后必须重建——pymodbus 的连接参数在构造时固定。
-        """
-        host, port, slave_id = target or self._resolve_target()
-        from pymodbus.client import ModbusTcpClient
 
-        if self._client is not None:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
-        self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
-        self._host, self._port, self._slave_id = host, port, slave_id
-        self._connected = False
-        self._connected_target = f"{host}:{port}#{slave_id}"
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：这里会 close 旧客户端并替换 self._client，
+        必须与采集线程的读操作互斥。
+        调用方 connect() / switch_profile() 也持同一把锁（RLock，可重入）。
+        """
+        with self._lock:
+            host, port, slave_id = target or self._resolve_target()
+            from pymodbus.client import ModbusTcpClient
+
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+            # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
+            self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
+            self._host, self._port, self._slave_id = host, port, slave_id
+            self._connected = False
+            self._connected_target = f"{host}:{port}#{slave_id}"
 
     # ---------- 档案访问 ----------
 
@@ -244,44 +259,61 @@ class ModbusDeviceClient:
 
         返回 True 表示连上了，False 表示失败。
         失败时会在日志里写明可能原因，方便现场排查。
+
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：连接/重建会替换底层 socket，
+        必须与采集线程的读操作互斥，
+        否则采集线程可能正拿着旧客户端读，而这里把它 close 掉了。
         """
         if self._connected:
             return True
 
-        host, port, slave_id = self._resolve_target()
-        # 目标变了（用户切了档案或改了 IP）→ 重建再连
-        if self._connected_target != f"{host}:{port}#{slave_id}":
-            logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
-                        self._connected_target, host, port, slave_id)
-            self._rebuild_client((host, port, slave_id))
+        with self._lock:
+            # 双检：等锁期间可能已被别的线程连上
+            if self._connected:
+                return True
 
-        ok = False
-        try:
-            ok = bool(self._client.connect())
-        except Exception as e:
-            logger.error("连接异常 %s：%s", self._connected_target, e)
+            host, port, slave_id = self._resolve_target()
+            # 目标变了（用户切了档案或改了 IP）→ 重建再连
+            if self._connected_target != f"{host}:{port}#{slave_id}":
+                logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
+                            self._connected_target, host, port, slave_id)
+                self._rebuild_client((host, port, slave_id))
+
             ok = False
+            try:
+                ok = bool(self._client.connect())
+            except Exception as e:
+                logger.error("连接异常 %s：%s", self._connected_target, e)
+                ok = False
 
-        self._connected = ok
-        if ok:
-            logger.info("已连接设备「%s」%s", self.name, self._connected_target)
-        else:
-            logger.error(
-                "连接失败 %s（设备：%s）—— 请确认："
-                "1) 从站是否已启动（双击 1_start_slave.bat）；"
-                "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
-                self._connected_target, self.name)
-        return ok
+            self._connected = ok
+            if ok:
+                logger.info("已连接设备「%s」%s", self.name, self._connected_target)
+            else:
+                logger.error(
+                    "连接失败 %s（设备：%s）—— 请确认："
+                    "1) 从站是否已启动（双击 1_start_slave.bat）；"
+                    "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
+                    self._connected_target, self.name)
+            return ok
 
     def disconnect(self) -> None:
-        """断开连接，释放 socket。"""
-        try:
-            if self._client is not None:
-                self._client.close()
-        except Exception:
-            pass
-        self._connected = False
-        logger.info("已断开设备「%s」%s", self.name, self._connected_target)
+        """
+        断开连接，释放 socket。
+
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：close() 会让采集线程手里的 socket 失效，
+        必须等它这轮的读操作结束再关。
+        """
+        with self._lock:
+            try:
+                if self._client is not None:
+                    self._client.close()
+            except Exception:
+                pass
+            self._connected = False
+            logger.info("已断开设备「%s」%s", self.name, self._connected_target)
 
     def switch_profile(self, profile: DeviceProfile) -> bool:
         """
@@ -289,11 +321,18 @@ class ModbusDeviceClient:
 
         这是「切换当前档案」的底层实现：
         页面点「连接」时调用，后端无需重启即可换设备。
+
+        【issue #8 · H5 修复 2026-10-21】
+        整个切换过程持一把锁：断开 → 换档案 → 重建 → 连接。
+        采集线程要么在切换前完成这轮读，要么在切换完成后开始，
+        不会拿到「已被关闭的旧客户端」或「档案与客户端不匹配」的中间态。
+        锁是 RLock，所以内部调 disconnect/connect 不会自死锁。
         """
-        self.disconnect()
-        self._profile = profile
-        self._rebuild_client((profile.host, profile.port, profile.slave_id))
-        return self.connect()
+        with self._lock:
+            self.disconnect()
+            self._profile = profile
+            self._rebuild_client((profile.host, profile.port, profile.slave_id))
+            return self.connect()
 
     @property
     def connected(self) -> bool:
@@ -314,10 +353,18 @@ class ModbusDeviceClient:
 
         这是验证「指令下发 <=100ms、状态回传 <=200ms」指标的关键：
         每次调用都会把耗时毫秒数记进 _latencies 环形缓冲。
+
+        【issue #8 · H1 修复 2026-10-21】
+        这里是**所有底层 I/O 的唯一出口** —— 读、写、置位走的都是这里。
+        所以锁加在这一处，一处覆盖全部报文收发，
+        不用逐个方法改（逐个改容易漏，也会造成锁粒度不一致）。
         """
         t0 = time.perf_counter()
         try:
-            result = func(*args, **kwargs)
+            # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
+            # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
+            with self._lock:
+                result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self._latencies.append(elapsed_ms)
@@ -757,6 +804,12 @@ class DeviceManager:
     def __init__(self):
         self._clients: dict[str, ModbusDeviceClient] = {}
         self._lock = threading.Lock()
+        # 【issue #8 · L2 修复 2026-10-21】
+        # _stats 的复合读改写（+= / append / 截断）需要独立的锁。
+        # 不用 self._lock：那个锁是保护 _clients 字典的，
+        # 统计更新如果抢它，会把「设备列表操作」和「计数」耦合在一起，
+        # 粒度不一致还容易把持锁时间拉长。
+        self._stats_lock = threading.Lock()
         self._stats = {
             "connect_ok": 0,
             "connect_fail": 0,
@@ -789,9 +842,11 @@ class DeviceManager:
             ok = cli.connect()
             ms = round((time.perf_counter() - t0) * 1000, 2)
             if ok:
-                self._stats["connect_ok"] += 1
+                with self._stats_lock:
+                    self._stats["connect_ok"] += 1
             else:
-                self._stats["connect_fail"] += 1
+                with self._stats_lock:
+                    self._stats["connect_fail"] += 1
             results.append({
                 "id": p.id,
                 "name": p.name,
@@ -874,20 +929,57 @@ class DeviceManager:
         参数 actions：
             [{"profile_id": "xxx", "coil": "robot_running", "value": True}, ...]
 
+        【issue #8 · H4 修复 2026-10-21 —— 测量口径澄清】
+        原来的实现只记录每台设备的**完成时刻**（at_ms），
+        算 spread = max - min。
+
+        问题：这个值把**串行 I/O 的累积耗时**也算进去了 ——
+        第 1 台写完（含网络往返）之后第 2 台才开始写，
+        所以第 2 台的 at_ms 天然比第 1 台大。
+        测到的是「串行写操作的完成时刻差」，
+        **不是**「各设备实际开始动作的时间差」。
+
+        前一台设备的网络延迟/超时/响应慢，都会累积到后续设备的时间戳里。
+        所以原来的数字不能用来证明「多设备动作时序误差 ≤50ms」。
+
+        修复：**改为并行下发** + 分别记录两个时刻 ——
+          1. `timing_spread_ms`：**实际发出时刻**的最大值 - 最小值
+             （命令下发离散度 —— 这是我们能测、也确实测准的）
+          2. `done_spread_ms`：完成时刻的最大值 - 最小值
+             （含各设备自身响应耗时，**只作参考，不能当指标**）
+        并在返回值里用 `metric_scope` 明确写出测的是什么。
+
+        ⚠️ 只改记法不够：原来**串行**下发时，
+        第 1 台写完（含量 RTT）之后第 2 台才开始，
+        所以第 2 台的"发出时刻"天然晚了一个 RTT ——
+        实测设备B 慢 120ms 时 send 离散度也是 121ms，与 done 几乎一样。
+        真正的解法是**并行下发**（各设备独立客户端 + 独立锁，互不阻塞）。
+
+        诚实边界：
+          本函数测量的是**命令下发时序**，不是**物理动作同步误差**。
+          后者需要设备侧时间戳、硬件触发或外部测量设备才能验证。
+          答辩口径：「命令下发时序离散度 ≤Xms（要求≤50ms）；
+          物理动作同步靠 Sim IPT 实机验证」。
+
         实现要点：
-          1. **先连接所有设备**（连接耗时不计入时序误差，
+          1. **先连接所有设备**（连接耗时不计入时序，
              因为现场「动作时序」指的是设备收到指令的时间差，
              不是指令发起的时间差）
-          2. **用同一基准时刻** 逐个下发，记录每台的实际完成时刻
-          3. 时序误差 = 各设备完成时刻的最大值 - 最小值
-
-        这样测出来的误差反映的是「设备间响应离散度」，
-        正是官方要考的东西。
+          2. **并行下发**，各设备独立客户端独立锁
+          3. 分别记录发出与完成时刻，两个口径分别给结论，不混用
         """
         if not actions:
             return {"ok": False, "error": "没有要下发的指令"}
 
         # ---- 第1 步：确保所有目标设备在线（不计入时序）----
+        # 【bug 修复 2026-10-21】这里必须把 action 一起存进 targets。
+        # 原来的写法是第 1 步循环用变量 a，第 2 步循环又用 a，
+        # 而第 1 步循环结束后 a 指向【最后一个】action ——
+        # 于是第 2 步给**所有**设备下发的都是最后一个 action 的指令。
+        # 实测复现：actions=[A:robot_running, B:gripper_close] 时，
+        # 设备 A 收到的是 gripper_close 而不是自己的 robot_running。
+        # 多设备协同是决赛要求（官方 2.2.3「动作时序精准匹配」），
+        # 错发指令会让这个演示直接失效。
         targets = []
         for a in actions:
             p = profile_store.get(a.get("profile_id", ""))
@@ -898,65 +990,124 @@ class DeviceManager:
             if not cli.connected and not cli.connect():
                 return {"ok": False,
                         "error": f"设备「{p.name}」{cli.target} 连接失败"}
-            targets.append((p, cli))
+            targets.append((p, cli, a))
 
-        # ---- 第 2 步：以同一基准时刻下发 ----
+        # ---- 第 2 步：并行下发 ----
+        # 【issue #8 · H4 修复 2026-10-21 —— 改为并行】
+        # 原来这里是**串行**的，即使记录"发出时刻"也会被污染：
+        # 第 1 台的 write_coil 返回之前，第 2 台根本没开始，
+        # 所以第 2 台的"发出时刻"天然晚了一个 RTT。
+        # 实测：设备B 慢 120ms → 串行下 send 离散度也是 121ms，
+        # 跟 done_spread 几乎一样 —— 换个记法没解决问题。
+        #
+        # 真正的问题在"串行"本身。改成并行下发：
+        #   - 每个设备有独立客户端（client_for 按档案 id 缓存）
+        #   - 每个客户端有自己的锁，互不阻塞
+        #   - ThreadPoolExecutor 提交后各线程几乎同时进入 write_coil
+        # 这样"实际发出时刻"的离散度才真正反映下发同步性，
+        # 而单台设备慢只影响它自己的完成时刻。
+        #
+        # 诚实边界（不变）：这测的是**命令下发时序**，
+        # 不是物理动作同步误差。后者需设备侧时间戳/硬件触发/外部测量设备。
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
-        for p, cli in targets:
-            try:
-                addr = cli._map("coils", a["coil"])
-                cli._timed(cli._client.write_coil,
-                           address=addr, value=bool(a["value"]),
-                           device_id=cli._slave_id)
-                marks.append({
-                    "id": p.id,
-                    "name": p.name,
-                    "role": p.role,
-                    "coil": a["coil"],
-                    "value": bool(a["value"]),
-                    "at_ms": round((time.perf_counter() - base) * 1000, 3),
-                })
-            except Exception as e:
-                errors.append(f"{p.name}: {e}")
 
-        # ---- 第 3 步：算时序误差 ----
+        def _send_one(p, cli, act):
+            """下发一条指令，返回该设备的时刻记录。"""
+            send_at = time.perf_counter()
+            addr = cli._map("coils", act["coil"])
+            cli._timed(cli._client.write_coil,
+                       address=addr, value=bool(act["value"]),
+                       device_id=cli._slave_id)
+            done_at = time.perf_counter()
+            return {
+                "id": p.id,
+                "name": p.name,
+                "role": p.role,
+                "coil": act["coil"],
+                "value": bool(act["value"]),
+                "send_at_ms": round((send_at - base) * 1000, 3),
+                "at_ms": round((done_at - base) * 1000, 3),
+                "io_ms": round((done_at - send_at) * 1000, 3),
+            }
+
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            futures = {pool.submit(_send_one, p, cli, act): (p, cli, act)
+                       for p, cli, act in targets}
+            for fut, (p, cli, act) in futures.items():
+                try:
+                    marks.append(fut.result(timeout=30))
+                except Exception as e:
+                    errors.append(f"{p.name}: {e}")
+
+        # ---- 第 3 步：算两个口径的时序误差 ----
         if len(marks) >= 2:
-            times = [m["at_ms"] for m in marks]
-            spread = max(times) - min(times)
+            send_times = [m["send_at_ms"] for m in marks]
+            done_times = [m["at_ms"] for m in marks]
+            # 口径 1（指标口径）：命令下发的离散度
+            send_spread = max(send_times) - min(send_times)
+            # 口径 2（参考）：含串行 I/O 累积的完成时刻差
+            done_spread = max(done_times) - min(done_times)
         else:
-            spread = 0.0
+            send_spread = 0.0
+            done_spread = 0.0
 
-        self._stats["coordinated_total"] += 1
-        self._stats["timing_errors"].append(round(spread, 3))
-        if len(self._stats["timing_errors"]) > 100:
-            self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
+        # 【issue #8 · L2 修复 2026-10-21】统计更新持锁
+        with self._stats_lock:
+            self._stats["coordinated_total"] += 1
+            self._stats["timing_errors"].append(round(send_spread, 3))
+            if len(self._stats["timing_errors"]) > 100:
+                self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
 
-        logger.info("多设备协同下发 %d 台，时序误差 %.3fms", len(marks), spread)
+        logger.info("多设备协同下发 %d 台，命令下发离散度 %.3fms（完成时刻差 %.3fms，含串行 I/O 累积）",
+                    len(marks), send_spread, done_spread)
         return {
             "ok": not errors,
             "devices": marks,
             "device_count": len(marks),
-            "timing_spread_ms": round(spread, 3),
+            # 指标口径：命令下发时序离散度
+            "timing_spread_ms": round(send_spread, 3),
             "limit_ms": 50,
-            "meets_limit": spread <= 50,
+            "meets_limit": send_spread <= 50,
+            # 参考口径：完成时刻差（含串行 I/O 累积，不作指标）
+            "done_spread_ms": round(done_spread, 3),
+            "metric_scope": "命令下发时序离散度（各设备实际发出时刻的最大差）",
+            "metric_limit_note": (
+                "本值测的是命令下发时序，不是物理动作同步误差。"
+                "物理动作同步需设备侧时间戳/硬件触发/外部测量设备验证。"),
             "errors": errors,
-            "metric_desc": "官方表3：多设备动作时序误差 <=50ms",
+            "metric_desc": "官方表3：多设备动作时序误差 <=50ms（命令下发口径）",
         }
 
     def get_stats(self) -> dict:
-        """调度统计，供答辩取证。"""
-        errs = self._stats["timing_errors"]
+        """
+        调度统计，供答辩取证。
+
+        【issue #8 · H4 修复 2026-10-21】
+        timing_* 系列现在是**命令下发时序离散度**（各设备实际发出时刻的最大差），
+        不是物理动作同步误差 —— 口径见 coordinated_send 的说明。
+        """
+        # 【issue #8 · L2 修复 2026-10-21】读取也要持锁取快照 ——
+        # 否则可能读到「append 了但还没截断」的中间状态。
+        with self._stats_lock:
+            errs = list(self._stats["timing_errors"])
+            connect_ok = self._stats["connect_ok"]
+            connect_fail = self._stats["connect_fail"]
+            coordinated_total = self._stats["coordinated_total"]
         return {
-            "connect_ok": self._stats["connect_ok"],
-            "connect_fail": self._stats["connect_fail"],
-            "coordinated_total": self._stats["coordinated_total"],
+            "connect_ok": connect_ok,
+            "connect_fail": connect_fail,
+            "coordinated_total": coordinated_total,
             "timing_last_ms": errs[-1] if errs else None,
             "timing_max_ms": max(errs) if errs else None,
             "timing_avg_ms": round(sum(errs) / len(errs), 3) if errs else None,
             "limit_ms": 50,
             "all_within_limit": all(e <= 50 for e in errs) if errs else None,
+            "metric_scope": "命令下发时序离散度（各设备实际发出时刻的最大差）",
+            "metric_limit_note": (
+                "命令下发时序，不等于物理动作同步误差；"
+                "后者需设备侧时间戳/硬件触发/外部测量设备验证。"),
         }
 
 
