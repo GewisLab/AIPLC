@@ -296,13 +296,27 @@
       <div class="ag-box" id="agRobot2">待生成</div>
     </div>
     <div class="ag-stage">
-      <div class="ag-stage-title"><span class="ag-num">5</span>三层校验</div>
+      <div class="ag-stage-title"><span class="ag-num">5</span>三层静态校验</div>
       <div class="ag-box" id="agLayers">待校验</div>
       <div id="agConflicts"></div>
     </div>
     <div class="ag-stage">
       <div class="ag-stage-title">
-        <span class="ag-num">6</span>IO 端口映射表
+        <span class="ag-num">6</span>解释执行验证
+        <span style="font-size:11px;color:var(--muted);font-weight:400;margin-left:6px">
+          （把梯形图真跑一遍）
+        </span>
+      </div>
+      <div class="ag-box" id="agExec">待执行</div>
+      <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="dev-btn pri" onclick="runExecVerify()">执行当前程序</button>
+        <button class="dev-btn" onclick="runExecMatrix()">跑全矩阵（6工艺×3PLC）</button>
+      </div>
+      <div id="agExecMatrix"></div>
+    </div>
+    <div class="ag-stage">
+      <div class="ag-stage-title">
+        <span class="ag-num">7</span>IO 端口映射表
         <span style="font-weight:400;font-size:11px;color:var(--muted)">
           现场照此接线</span>
       </div>
