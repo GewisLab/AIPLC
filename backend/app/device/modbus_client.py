@@ -32,6 +32,7 @@ import functools
 import logging
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
@@ -120,7 +121,24 @@ class ModbusDeviceClient:
         #   而 _timed 内部又会取 self._lock），
         # 普通 Lock 在这种嵌套下会自死锁。
         self._lock = threading.RLock()   # 同一设备的操作串行化
-        self._latencies: list[float] = []
+        # 延迟样本分读写两个桶（2026-10-21 拆分，issue #8 延续）。
+        #
+        # 为什么原来必须拆：master 版的 _latencies 是**读写混合**的单一缓冲，
+        # 而赛题里「指令下发 <=100ms」与「状态回传 <=200ms」是**两个独立**取证项。
+        # 一次 150ms 的写线圈会让 max_ms=150，于是「状态回传达标」被判false——
+        # 可状态回传本身很快，指标是被一次无关的写操作冤枉的。反过来亦然。
+        # 混在一起算等于拿一个指标证明另一个，自证材料不可信。
+        #
+        # 为什么用 deque 而不是 list + 手动截断：
+        #   list 的 `self._x = self._x[-200:]` 是**非原子**的重绑定，
+        #   多线程下（采集线程 + 事件循环线程都调 _timed）
+        #   正在 append 到旧列表的那次采样会被丢掉。
+        #   而 max_ms 正是「状态回传 <=200ms」的唯一判据——
+        #   采样丢失会让 max_ms 偏小、指标"变好看"了。
+        #   这比超标准更危险：是**指标可信度**问题。
+        #   deque(maxlen=200) 的截断是原子的（内部环形数组），append 永不丢失。
+        self._latencies_read: deque = deque(maxlen=200)
+        self._latencies_write: deque = deque(maxlen=200)
         self._connected_target = ""# 记录实际连到哪，便于排查
         self._rebuild_client(self._resolve_target())
 
@@ -536,7 +554,8 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, method_name: str, *args, on_send=None, resolve=None, **kwargs):
+    def _timed(self, method_name: str, *args, kind: str = "read",
+               on_send=None, resolve=None, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -659,15 +678,29 @@ class ModbusDeviceClient:
                 # 进锁前就出错了（getattr 失败等），没有有效的计时起点
                 t0 = time.perf_counter()
             elapsed_ms = (time.perf_counter() - t0) * 1000
-            self._latencies.append(elapsed_ms)
-            # 只保留最近 200 条，防止内存无限增长
-            if len(self._latencies) > 200:
-                self._latencies = self._latencies[-200:]
+            self._record_latency(elapsed_ms, kind)
 
         # 异常响应也算一次操作，要记录成功/失败
         if result is not None and hasattr(result, "isError") and result.isError():
             raise ModbusError(str(result))
         return result
+
+    def _record_latency(self, elapsed_ms: float, kind: str) -> None:
+        """
+        把一次操作的耗时记进对应的桶。
+
+        【2026-10-21 读写分桶】
+        kind="read"  -> _latencies_read   （状态回传 <=200ms 判据）
+        kind="write" -> _latencies_write  （指令下发 <=100ms 判据）
+        kind="all"   -> 两边都记（用于不区分读写的一般性统计）
+
+        为什么必须拆：见 __init__ 里 _latencies_read/_latencies_write 的注释。
+        核心一句话——**两项指标在赛题里各自独立，混算等于自证不可信。**
+        """
+        if kind in ("read", "all"):
+            self._latencies_read.append(elapsed_ms)
+        if kind in ("write", "all"):
+            self._latencies_write.append(elapsed_ms)
 
     # ================= 读传感器 =================
 
@@ -721,6 +754,7 @@ class ModbusDeviceClient:
 
             rr = self._timed(
                 'read_holding_registers',
+                kind="read",
                 address=base_addr, count=span)
             regs = rr.registers
             bo = self._byte_order()
@@ -746,6 +780,7 @@ class ModbusDeviceClient:
             try:
                 rr = self._timed(
                     'read_holding_registers',
+                    kind="read",
                     address=addr, count=2)
                 out[key] = round(
                     decode_real(rr.registers[:2], self._byte_order()), 2)
@@ -781,6 +816,7 @@ class ModbusDeviceClient:
         count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
         rr = self._timed(
             'read_holding_registers',
+            kind="read",
             address=base, count=count)
         bo = self._byte_order()
 
@@ -824,6 +860,7 @@ class ModbusDeviceClient:
         if addr_a == addr_v + 2:
             rr = self._timed(
                 'read_holding_registers',
+                kind="read",
                 address=addr_v, count=4)
             regs = rr.registers
             bo = self._byte_order()
@@ -832,9 +869,11 @@ class ModbusDeviceClient:
         else:
             rv = self._timed(
                 'read_holding_registers',
+                kind="read",
                 address=addr_v, count=2)
             ra = self._timed(
                 'read_holding_registers',
+                kind="read",
                 address=addr_a, count=2)
             bo = self._byte_order()
             vel = round(decode_real(rv.registers[:2], bo), 2)
@@ -861,6 +900,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
+            kind="read",
             address=self._map("coils", "material_arrived"), count=1)
         return bool(rr.bits[0])
 
@@ -884,6 +924,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_holding_registers',
+            kind="read",
             address=address, count=1)
         return int(rr.registers[0])
 
@@ -913,6 +954,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
+            kind="read",
             address=address, count=1)
         return bool(rr.bits[0])
 
@@ -929,6 +971,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
+            kind="read",
             address=self._map("coils", key), count=1)
         return bool(rr.bits[0])
 
@@ -948,6 +991,7 @@ class ModbusDeviceClient:
 
         self._timed(
             'write_coil',
+            kind="write",
             address=address, value=value)
         logger.info("设备「%s」写线圈 address=%s -> %s",
                     self.name, address, value)
@@ -982,6 +1026,7 @@ class ModbusDeviceClient:
 
         self._timed(
             'write_register',
+            kind="write",
             address=address, value=int(value))
         logger.info("设备「%s」写寄存器 address=%s -> %s",
                     self.name, address, value)
@@ -1006,6 +1051,7 @@ class ModbusDeviceClient:
         payload = [int(v) for v in values]
         self._timed(
             'write_registers',
+            kind="write",
             address=address, values=payload)
         logger.info("设备「%s」写寄存器段 address=%s -> %s",
                     self.name, address, payload)
@@ -1052,15 +1098,47 @@ class ModbusDeviceClient:
             max_ms  最大耗时
             min_ms  最小耗时
             count   样本数
+
+        【2026-10-21 读写分桶】
+        上面 4 个字段仍表示「全部操作」的汇总（向后兼容，页面与既有测试不受影响），
+        另外补充两组按读写分列的字段：
+            read_*仅统计读操作 —— 「状态回传 <=200ms」判据用这组
+            write_*   仅统计写操作 —— 「指令下发 <=100ms」判据用这组
+
+        为什么必须分列：两项指标在赛题里是各自独立的取证项。
+        读写混算时，一次 150ms 的写线圈会把 max_ms 抬到 150，
+        于是「状态回传达标」被判 false —— 可状态回传本身很快，
+        指标是被一次无关的写操作冤枉的（反向亦然）。
         """
-        if not self._latencies:
-            return {"avg_ms": 0.0, "max_ms": 0.0, "min_ms": 0.0, "count": 0}
+        all_samples = list(self._latencies_read) + list(self._latencies_write)
         return {
-            "avg_ms": round(sum(self._latencies) / len(self._latencies), 2),
-            "max_ms": round(max(self._latencies), 2),
-            "min_ms": round(min(self._latencies), 2),
-            "count": len(self._latencies),
+            # ---- 全部操作（向后兼容，旧字段语义不变）----
+            "avg_ms": self._stat(all_samples, "avg"),
+            "max_ms": self._stat(all_samples, "max"),
+            "min_ms": self._stat(all_samples, "min"),
+            "count": len(all_samples),
+            # ---- 仅读操作（「状态回传 <=200ms」判据）----
+            "read_avg_ms": self._stat(self._latencies_read, "avg"),
+            "read_max_ms": self._stat(self._latencies_read, "max"),
+            "read_min_ms": self._stat(self._latencies_read, "min"),
+            "read_count": len(self._latencies_read),
+            # ---- 仅写操作（「指令下发 <=100ms」判据）----
+            "write_avg_ms": self._stat(self._latencies_write, "avg"),
+            "write_max_ms": self._stat(self._latencies_write, "max"),
+            "write_min_ms": self._stat(self._latencies_write, "min"),
+            "write_count": len(self._latencies_write),
         }
+
+    @staticmethod
+    def _stat(seq, which: str) -> float:
+        """对deque/list 取 avg/max/min，空序列返回 0.0。"""
+        if not seq:
+            return 0.0
+        if which == "avg":
+            return round(sum(seq) / len(seq), 2)
+        if which == "max":
+            return round(max(seq), 2)
+        return round(min(seq), 2)
 
     def sample_once(self) -> dict:
         """
@@ -1403,6 +1481,7 @@ class DeviceManager:
             # device_id 同样**不显式传** —— 实参会锁外求值；
             # 传 None 让 _timed 在锁内取 cli 当前的 _slave_id。
             cli._timed('write_coil',
+            kind="write",
                        resolve=lambda: {
                            "address": cli._map("coils", act["coil"])},
                        value=bool(act["value"]),
