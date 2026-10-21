@@ -40,6 +40,13 @@ import time
 from collections import deque
 from typing import Any
 
+# 负载率推算引用设备层的权威实现。
+# 【为什么不用 services 层自己算】
+#   负载率换算规则是「设备语义」（跟地址表、字节序同性质），
+#   放device 层只有一份实现，diagnostics 引用它，
+#   fallback 模拟器侧另有等价实现并由 test_load_rate.py 锁住一致性。
+from backend.app.device.config import estimate_load_rate
+
 logger = logging.getLogger(__name__)
 
 
@@ -766,11 +773,32 @@ class DiagnosticService:
                 "connected": inj.get("connected", True),
                 "simulated": True,
             }
-            # 注入故障时负载率一并推算，保证告警文案里不会出现恒为 0 的负载
+            # 注入故障时负载率一并推算，保证告警文案里不会出现恒为 0 的负载。
+            #
+            # 【2026-10-21 修复：原实现是恒等式，负载率永远是 100%】
+            #   原代码：
+            #       idle = inj["cur"] * 0.5
+            #       load_rate = (inj["cur"] - idle) / idle * 100
+            #   代入即得 (cur - 0.5cur) / 0.5cur = 1.0，
+            #   无论注入多大的电流，负载率恒为 100.0%——
+            #   于是「负载已达额定 100%」的文案对任何故障都照抄一遍，
+            #   定量信息完全失效，反而成了自证材料的漏洞。
+            #
+            #   修法：改用与从站侧同款的换算公式
+            #       load_rate = (curr - idle) / (rated - idle) × 100
+            #   其中 idle = rated × LOAD_IDLE_RATIO。
+            #   关键是要有 **rated（额定电流）** 这个基准——
+            #   没有额定值就无法定义「负载占额定的百分之几」。
+            #
+            #   额定电流取自注入预设里的 rated 字段；
+            #   预设未指定时回退到 THRESHOLDS 的电流紧急线（15A），
+            #   它是本项目认定的「额定电流」量级，与从站侧 5.0/7.5/3.2A 同属一个工程量级。
             if inj.get("cur") is not None:
-                idle = inj["cur"] * 0.5
-                frame["load_rate"] = max(
-                    0.0, min(100.0, (inj["cur"] - idle) / idle * 100.0))
+                rated = inj.get("rated")
+                if rated is None:
+                    rated = THRESHOLDS["current_crit_high"]
+                frame["load_rate"] = estimate_load_rate(
+                    inj["cur"], float(rated))
             connected = inj.get("connected", True)
         else:
             frame.setdefault("sensors", {})
@@ -1016,21 +1044,35 @@ class DiagnosticService:
         """
         fault = (fault or "").strip().lower()
 
+        # 【2026-10-21 新增 rated 字段】
+        #   负载率要表达「占额定的百分之几」，就必须有额定电流这个基准。
+        #   修复前注入路径没有 rated，导致负载率只能被算成一个恒等式（永远 100%），
+        #   定量信息完全失效。现在每个预设都给出额定电流，
+        #   取值与从站侧 SLAVE_DEVICES 的 rated_curr 同量级
+        #   （PLC 5.0A / 机器人 7.5A / 传感器 3.2A），
+        #   这样注入出来的负载率与真实采集路径的负载率可以横向对比。
         presets = {
             "overheat":  {"temp": 100.0, "volt": 220.0, "cur": 2.0,
+                          "rated": 5.0,
                           "connected": True,
                           "desc": "温度超限至 100℃（提示级→紧急级）"},
             "warm":      {"temp": 75.0, "volt": 220.0, "cur": 2.0,
+                          "rated": 5.0,
                           "connected": True, "desc": "温度 75℃（提示级）"},
             "hot":       {"temp": 85.0, "volt": 220.0, "cur": 2.0,
+                          "rated": 5.0,
                           "connected": True, "desc": "温度 85℃（警告级）"},
             "overload":  {"temp": 40.0, "volt": 220.0, "cur": 22.0,
+                          "rated": 5.0,
                           "connected": True, "desc": "电流 22A（电机过载）"},
             "lowvolt":   {"temp": 25.0, "volt": 175.0, "cur": 2.0,
+                          "rated": 5.0,
                           "connected": True, "desc": "电压 175V（欠压）"},
             "collide":   {"temp": 30.0, "volt": 220.0, "cur": 19.0,
+                          "rated": 5.0,
                           "connected": True, "desc": "电流突升（碰撞检测）"},
             "commbreak": {"temp": 25.0, "volt": 220.0, "cur": 2.0,
+                          "rated": 5.0,
                           "connected": False, "desc": "模拟链路中断"},
             "recover":   None,
         }
