@@ -565,7 +565,14 @@ function devMsg(text, ok) {
   el.textContent = text;
   el.className = 'dev-msg show ' + (ok ? 'ok' : 'bad');
   clearTimeout(devMsg._t);
-  devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  /* 【review 修正 2026-10-21】成功消息 5 秒后自动消失没问题，
+     但**失败消息不能消失** ——
+     「设备状态读取失败」这种提示如果 5 秒后就没了，
+     操作员根本没看见，却以为设备是正常的。
+     失败消息必须常驻，直到下一次成功或用户重新操作。 */
+  if(ok){
+    devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  }
 }
 
 //设备档案 id 可能含中文（历史数据），拼接前要编码
@@ -620,6 +627,11 @@ function renderDevices(d) {
     + (meets ? 'dev-ok' : 'dev-bad') + '">'
     + (meets ? '已达标' : '未达标') + '</b></span>'
     + '<span>当前目标 <b>' + esc(d.current_target || '') + '</b></span>';
+
+  /* 标记「已经成功渲染过」——
+     loadDevices 失败时据此判断能不能覆盖列表：
+     成功过一次就别清空（清空会让操作员误以为设备全没了）。 */
+  list.dataset.loaded = '1';
 }
 
 async function loadDevices() {
@@ -629,9 +641,17 @@ async function loadDevices() {
   } catch (e) {
     /* 这里原来完全吞掉异常，设备面板会永远停在「加载中…」，
        操作员会以为设备没连上，实际是接口报错。
-       现在明确写出来 —— 失败要说人话。 */
+       现在明确写出来 —— 失败要说人话。
+
+       【review 修正 2026-10-21】原来失败时直接把 devList.innerHTML
+       整个替换成错误消息 —— 这会把**已经渲染出来的设备列表清空**，
+       操作员看到的不是"读取失败"而是"设备全没了"，更容易误判。
+       改成：保留原列表，错误信息单独显示在提示条里。 */
     const box = document.getElementById('devList');
-    if(box) box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + e.message + '</div>';
+    if(box && !box.dataset.loaded){
+      /* 首次就失败（还没有过成功的列表）—— 这时才显示占位错误 */
+      box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + esc(e.message) + '</div>';
+    }
     devMsg('设备状态读取失败：' + e.message, false);
     addLog('设备状态读取失败：' + e.message, false);
   }
@@ -1793,6 +1813,21 @@ function cvSetText(id, text, cls){
   el.innerHTML = cls ? ('<span class="' + cls + '">' + text + '</span>') : text;
 }
 
+/* 设置**已转义**的 HTML 片段。
+   【为什么需要它 —— review 修正 2026-10-21】
+   cvSetText 直接拼 innerHTML，调用方若把用户输入或异常信息塞进去就成了 XSS。
+   典型例子：轨迹优化里 JSON.parse 失败时，V8 的报错会**回显输入原文**：
+       SyntaxError: Unexpected token '<', "<img src=x onerror=alert(1)>" is not valid JSON
+   这个字符串原样进 innerHTML 就会执行。
+
+   用法：凡是内容里可能混入用户输入或异常信息的，**必须**走这个函数，
+   并且在拼接前对动态部分调用 esc()。 */
+function cvSetHtml(id, html, cls){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.innerHTML = cls ? ('<span class="' + cls + '">' + html + '</span>') : html;
+}
+
 /* 执行写后读回一致性验证 */
 async function runConsistencyVerify(){
   const btn = document.getElementById('cvVerifyBtn');
@@ -1808,7 +1843,7 @@ async function runConsistencyVerify(){
     addLog('一致性验证：' + (r && r.passed) + '/' + (r && r.total) + ' 一致'
       + ((r && r.restored) ? '，探测值已恢复' : '，探测值未恢复'), !!(r && r.ok && r.restored));
   }catch(e){
-    cvSetText('cvWarn', '验证失败：' + e.message, 'cv-warn');
+    cvSetHtml('cvWarn', '验证失败：' + esc(e.message), 'cv-warn');
     addLog('一致性验证失败：' + e.message, false);
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '执行一致性验证'; }
@@ -1918,7 +1953,7 @@ async function loadConsistencyMethods(){
       }
     }
   }catch(e){
-    cvSetText('cvMethods', '<div class="cv-warn">加载失败：' + e.message + '</div>');
+    cvSetHtml('cvMethods', '<div class="cv-warn">加载失败：' + esc(e.message) + '</div>');
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '查看方法与安装位置'; }
   }
@@ -2163,7 +2198,9 @@ async function runTrajectoryOptimize(){
       + '，限位夹紧 ' + (s.limit_clamped ?? 0)
       + '，共线点移除 ' + (s.points_removed ?? 0), r.ok !== false);
   }catch(e){
-    cvSetText('tjError', '<div class="cv-warn">优化失败：' + e.message + '</div>');
+    /* e.message 会回显用户输入原文（JSON.parse 的报错带输入片段），
+       必须转义后再进 DOM —— 见 cvSetHtml 的说明。 */
+    cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
     addLog('轨迹优化失败：' + e.message, false);
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '执行优化'; }
@@ -2174,8 +2211,9 @@ async function runTrajectoryOptimize(){
 function renderTrajectoryResult(r){
   if(!r) return;
   if(r.ok === false){
-    cvSetText('tjError', '<div class="cv-warn">'
-      + ((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
+    /* r.stats.error 来自后端响应，同样不能裸进 innerHTML */
+    cvSetHtml('tjError', '<div class="cv-warn">'
+      + esc((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
     return;
   }
   const s = r.stats || {};
@@ -2266,8 +2304,16 @@ function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
     el.style.background = 'var(--success-light)';
     el.style.color = 'var(--success)';
     el.style.borderColor = '#86efac';
-    if(critHigh !== null && critHigh !== undefined) text = '正常 <' + warnHigh + unit;
-    else text = '正常 <' + warnHigh + unit;
+    /* 正常级的上界是「提示阈值」而不是「警告阈值」。
+       【review 修正 2026-10-21】原来这里写的是 warnHigh，
+       导致温度 65℃ 时徽标显示「正常 <80℃」，
+       可 70℃ 就已经进「提示 ≥70℃」了 —— 同一块面板上两个判据自相矛盾。
+       判据应该与实际分级严格一致：
+         正常 < hint  →  提示 ≥ hint  →  警告 ≥ warn  →  紧急 ≥ crit
+       没有提示级的量（如电流 hint=null），
+       正常级上界就退到警告阈值。 */
+    const normalBound = (hintHigh !== null && hintHigh !== undefined) ? hintHigh : warnHigh;
+    text = '正常 <' + normalBound + unit;
   }
   el.className = 'src-tag';
   el.textContent = text;

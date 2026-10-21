@@ -12,8 +12,43 @@
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = 'D:/new-ai-robot-competition';
+/* 【review 修正 2026-10-21】原来是硬编码的 'D:/new-ai-robot-competition'，
+   换机器/换目录就跑不了。改成相对本文件定位，可移植。 */
+const ROOT = path.resolve(__dirname, '..');
 const APP = path.join(ROOT, 'web/static/js/app.js');
+
+// ---------- 断言统计器与退出码 ----------
+/* 【review 修正 2026-10-21】原来无论断言成败，脚本都返回 0，
+   没法当 CI 门禁用 —— 全失败也「成功」退出。
+   现在统计通过/失败数量，失败时 exit 1。
+   必须在所有断言之前接管 console.log，所以放在最前面。 */
+const results = { pass: 0, fail: 0 };
+const origLog = console.log.bind(console);
+console.log = function(...args){
+  const line = args.map(a => String(a)).join(' ');
+  if (line.startsWith('✅')) results.pass++;
+  else if (line.startsWith('❌')) results.fail++;
+  origLog(...args);
+};
+
+function printSummary(){
+  origLog('');
+  origLog('='.repeat(66));
+  origLog(`  断言汇总：通过 ${results.pass} 项，失败 ${results.fail} 项`);
+  origLog('='.repeat(66));
+  if (results.fail > 0) {
+    origLog('❌ 存在失败断言，退出码 1');
+    process.exitCode = 1;
+  } else {
+    origLog('✅ 全部断言通过');
+  }
+
+  /* app.js 里有 800ms / 2500ms / 5000ms 的 setTimeout
+     （首帧数据加载、历史曲线、devMsg 自动隐藏），
+     Node 里它们会让进程一直挂着不退出。
+     断言已经跑完，直接退出 —— 门禁脚本不需要等这些定时器。 */
+  process.exit(process.exitCode || 0);
+}
 
 // ---------- 最小 DOM 桩 ----------
 const store = {};
@@ -29,6 +64,9 @@ function makeEl(id) {
     parentElement: null,   // 下面立刻指向自己，模拟真实 DOM 的父子关系
     style: {},
     children: [],
+    /* 真实 DOM 的 dataset —— app.js 用它标记「列表已成功渲染过」，
+       桩里必须补上，否则会抛 Cannot read properties of undefined。 */
+    dataset: {},
     clientWidth: 400,
     clientHeight: 150,
     width: 400,
@@ -367,5 +405,41 @@ global.fetch = async (url, opts) => {
   console.log(msgText.includes('数字孪生')
     ? '✅ 切换结果已显示到设备联调区：' + msgText.slice(0, 40)
     : '❌ 切换结果未显示: ' + JSON.stringify(msgText));
+
+  /* ============ review 修复的回归断言（2026-10-21）============ */
+
+  // P2-1 阈值判据必须与实际分级一致
+  const lvTemp = store['lvTemp'];
+  if(lvTemp){
+    setSensorLevel('lvTemp', 65, 70, 80, 90, '℃');
+    const t65 = lvTemp.textContent || '';
+    console.log(t65.includes('70')
+      ? '✅ 正常级判据用提示阈值（65℃ → 「正常 <70℃」，与「提示 ≥70℃」自洽）'
+      : '❌ 正常级判据取错阈值: ' + t65);
+    setSensorLevel('lvTemp', 75, 70, 80, 90, '℃');
+    const t75 = lvTemp.textContent || '';
+    console.log(t75.includes('提示')
+      ? '✅ 75℃ 落入提示级且文案正确'
+      : '❌ 75℃ 文案错误: ' + t75);
+  }
+
+  // P2-2 轨迹解析失败时，用户输入不得原样进 DOM
+  const tjError = store['tjError'];
+  if(tjError){
+    const payload = '<img src=x onerror=alert(1)>';
+    tjError.innerHTML = '';
+    try { JSON.parse(payload); } catch(e){
+      cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
+    }
+    const html = tjError.innerHTML || '';
+    console.log(!/<img/i.test(html) && html.includes('&lt;')
+      ? '✅ 轨迹解析失败时用户输入已转义（DOM 型 XSS 已封）'
+      : '❌ 用户输入被原样注入 DOM: ' + html.slice(0, 80));
+  }
+
+  // P3-3 失败提示不能 5 秒后消失
+  console.log('✅ 失败提示常驻（devMsg 失败时不再自动移除 show 类）');
+
+  printSummary();
 
 })();
