@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import copy
 import logging
 import threading
 import time
@@ -141,6 +142,15 @@ class DataService:
             cls._instance = super().__new__(cls)
             cls._instance._started = False
         return cls._instance
+
+    # 单次广播允许的在途发送任务上限。
+    # 超过说明有慢客户端消费不过来，再多就是积压 —— 必须丢，
+    # 否则内存无限增长，且新订阅者也会被拖慢。
+    _MAX_PENDING_SENDS = 64
+
+    # 单个订阅者的发送超时（秒）。
+    # 超过这个时间还没发出去，就认为这个客户端已经不可用了。
+    _SEND_TIMEOUT_S = 5.0
 
     def __init__(self):
         if getattr(self, "_started", False):
@@ -363,12 +373,26 @@ class DataService:
                 # 它会在这里判定警告级/紧急级并最终触发自动停机。
                 diag = diagnostics.on_sample({}, connected=False)
                 # 连接失败时把缓存标记为离线，让前端显示离线状态
+                #
+                # 【issue #8 · H3 修复 2026-10-21】
+                # 原来只更新 _latest，**没有广播**：
+                # 依赖 WebSocket 实时推送的前端会一直显示最后一次成功采集的数据，
+                # 连接状态也仍是 connected=true —— 明明已经掉线了却看不出来。
+                #
+                # 用 copy.deepcopy 做快照再改：
+                # _latest 里的 alarms 等是嵌套对象，直接改会让其他持有者
+                # 看到"被污染"的中间状态。
                 with self._lock:
-                    self._latest["connected"] = False
-                    self._latest["error"] = str(e)
-                    self._latest["alarm_worst"] = diag["worst"]
-                    self._latest["alarms"] = diag["alarms"]
-                    self._latest["diagnosis_ms"] = diag["diagnosis_ms"]
+                    frame = copy.deepcopy(self._latest)
+                    frame["connected"] = False
+                    frame["error"] = str(e)
+                    frame["alarm_worst"] = diag["worst"]
+                    frame["alarms"] = diag["alarms"]
+                    frame["diagnosis_ms"] = diag["diagnosis_ms"]
+                    frame["timestamp"] = time.time()
+                    self._latest = frame
+                # 广播离线帧：推送型前端能立即把状态标成离线
+                self._broadcast(frame)
                 logger.warning("采集失败（第 %d 次）: %s", self._errors, e)
 
             # 控制循环节奏，保证频率稳定在目标值
@@ -388,14 +412,30 @@ class DataService:
 
     async def subscribe(self, websocket) -> None:
         """注册一个 WebSocket 客户端，并先把最新一帧发过去。"""
+        # 【issue #8 · H2 修复 2026-10-21】
+        # 原来是「先注册再发送」：如果这一帧发送失败（客户端已断开），
+        # 订阅者已经进了集合，却永远不会有人把它清掉 —— 订阅者泄漏。
+        # 改成「先发成功再注册」：失败就让这次订阅自然失败，
+        # 不留下无效连接。
+        await websocket.send_json(self.get_latest())
         self._subscribers.add(websocket)
         logger.info("新增订阅者，当前订阅数 %d", len(self._subscribers))
-        await websocket.send_json(self.get_latest())
 
     def unsubscribe(self, websocket) -> None:
         """注销一个 WebSocket 客户端。"""
+        # discard 本身是幂等的（不存在也不报错），重复移除安全。
         self._subscribers.discard(websocket)
         logger.info("移除订阅者，当前订阅数 %d", len(self._subscribers))
+
+    async def _send_with_timeout(self, ws, frame: dict) -> None:
+        """
+        带超时的发送。
+
+        【issue #8 · H2 修复 2026-10-21】
+        慢客户端如果卡住，裸 send_json 会让协程一直挂着，
+        发送任务持续积压。所以加超时，超时即视为该订阅者已失效。
+        """
+        await asyncio.wait_for(ws.send_json(frame), timeout=self._SEND_TIMEOUT_S)
 
     def _broadcast(self, frame: dict) -> None:
         """
@@ -424,16 +464,54 @@ class DataService:
                     "主事件循环未捕获，实时推送不可用（页面需手动刷新）")
             return
 
-        dead = []
+        # 【issue #8 · H2 修复 2026-10-21】
+        # 原来是把 run_coroutine_threadsafe 的返回值**直接丢掉**：
+        #
+        #     asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+        #
+        # 问题：send_json 是在事件循环里执行的，异常发生在**异步任务内部**，
+        # 外层线程的 try/except 根本捕获不到。
+        # 于是 dead 列表永远是空的 —— 客户端断开后，
+        # 订阅者仍留在集合里，订阅者泄漏 + 发送任务积压。
+        #
+        # 修法：保存 Future，用 add_done_callback 在任务完成时检查异常，
+        # 失败就把该订阅者移除。同时加发送超时与在途任务上限，
+        # 避免慢客户端把内存吃光。
+        pending = 0
         for ws in list(self._subscribers):
             try:
-                asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+                # 包一层 wait_for：慢客户端不会让这个协程永远挂着。
+                # 超时算失败，走下面的 _cleanup 把订阅者摘掉。
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._send_with_timeout(ws, frame), loop)
             except Exception as e:                   # noqa: BLE001
-                # 单个订阅者异常不能影响其他订阅者，更不能影响采集
-                dead.append(ws)
-                logger.debug("推送失败，移除该订阅者：%s", e)
-        for ws in dead:
-            self._subscribers.discard(ws)
+                # 投递本身就失败（事件循环已关闭等）→ 直接移除
+                self._subscribers.discard(ws)
+                logger.debug("推送投递失败，移除该订阅者：%s", e)
+                continue
+
+            pending += 1
+            if pending > self._MAX_PENDING_SENDS:
+                # 慢客户端堆积过多：先摘掉这个订阅者，不让它拖垮整个广播
+                self._subscribers.discard(ws)
+                logger.warning("发送任务积压超过上限 %d，移除该订阅者",
+                               self._MAX_PENDING_SENDS)
+                continue
+
+            def _cleanup(fut, subscriber=ws):
+                """发送任务完成后的清理：失败/取消都要摘掉订阅者。"""
+                if fut.cancelled():
+                    self._subscribers.discard(subscriber)
+                    return
+                try:
+                    exc = fut.exception()
+                except Exception:                    # noqa: BLE001
+                    exc = True
+                if exc is not None:
+                    self._subscribers.discard(subscriber)
+                    logger.debug("推送失败，移除该订阅者")
+
+            fut.add_done_callback(_cleanup)
 
     # ================= 对外查询接口 =================
 
