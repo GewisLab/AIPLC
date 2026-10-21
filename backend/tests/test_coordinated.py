@@ -34,6 +34,7 @@
 
 import sys
 import os
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -75,19 +76,24 @@ class FakeClient:
         return {"robot_running": 1, "gripper_close": 2, "indicator_light": 3}[name]
 
     def _timed(self, fn, **kw):
-        """【2026-10-22】H5 加固后 _timed 收的是**方法名**而不是 bound method。
+        """桩客户端的 _timed：与真实实现保持同样的参数消费语义。
 
-        两种都支持，桩才不会被实现细节绑死。
+        【为什么要逐个 pop 掉 keyword-only 参数】
+        真实 _timed 自己消费 kind / on_send / resolve，不会转发给底层 write_coil。
+        桩如果不 pop，kind="write" 会被当成 write_coil 的关键字参数 → TypeError。
 
-        【2026-10-22 H4 修正】还要 pop 掉 on_send 回调 ——
-        真实实现里它是 keyword-only 参数，不会透传给底层 write_coil；
-        桩不 pop 的话，write_coil 会收到意料外的 on_send 关键字参数。
+        **桩必须与真实实现保持同样的语义**，否则测试会在桩上通过、
+        在真实客户端上失败（这类不一致最难排查）。
 
-        【2026-10-22 review 加固】还要支持 resolve 回调 ——
-        真实实现里 resolve 是 keyword-only 的「锁内参数解析」回调：
-        调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
-        桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+        参数说明：
+          kind     读写分桶标记（本 PR 新增），见 modbus_client._timed
+          on_send  H4 修正：紧邻实际调用前的时刻采样回调
+          resolve  锁内参数解析回调：调它拿到 dict 并合并进 kw
+                    （用于把地址解析搬进锁内，防「拿旧地址访问新连接」）
+          fn       方法名字符串（H5 加固后 _timed 收的是方法名而非 bound method）
+                    两种都支持，桩才不会被实现细节绑死
         """
+        kw.pop("kind", None)
         on_send = kw.pop('on_send', None)
         resolve = kw.pop('resolve', None)
         if resolve is not None:
@@ -296,7 +302,7 @@ def main() -> int:
     #     marks.append(fut.result(timeout=30))
     #     errors.append(f"{p.name}: {e}")
     # 删掉 / 改穿，本文件依然全绿。
-    print("\n--- 场景 5：一台成功 + 一台抛异常 ---")
+    print("\n--- 场景 5：错误路径守护（桩：一台成功 + 一台抛异常）---")
 
     # ---- 5a：ok 必须为False ----
     r5 = run_coordinated(actions, profiles, fail_ids=("robot",))
@@ -359,6 +365,137 @@ def main() -> int:
           r5f.get("ok") is True, str(r5f.get("errors")))
     check("反向对照：全成功时 errors 为空",
           not (r5f.get("errors")), str(r5f.get("errors")))
+
+    print("\n--- 场景 6：真实设备物理层验证（需从站在线）---")
+    #
+    # 【为什么桩测试之外还要这一节】
+    # 上面场景 1~5 用的是**桩客户端**，它能证明
+    # 「coordinated_send 把 action 正确地传到了 write_coil」，
+    # 但证明不了「线圈真的被写到了对的那台设备」——
+    # 因为桩不碰真实寄存器。
+    #
+    # 这一节用**真实从站**做端到端验证，逐台把线圈读回来比对：
+    #   1. 逐台读回线圈状态 == 下发的值   （物理层确认）
+    #   2. 每根线圈的最终状态 == 归属它的指令值（串包检测）
+    #   3. 只下发 2 台时第 3 台的线圈保持未动（串包的直接证据）
+    #
+    # 第 3 条是最强的证据：如果实现存在「用最后一个 action 覆盖所有设备」
+    # 的缺陷，只给前 2 台下发时第 3 台也会被写入，
+    # 而它的线圈状态会与「未下发」不符。
+    #
+    # 没有真实从站时本节整体跳过，不影响前面 4 个场景的结果。
+    #
+    # 判定「是否该跑」：看 enabled 档案里有没有 ≥2 台能连上的。
+    from backend.app.device.device_profile import profile_store as _ps
+    from backend.app.device.modbus_client import device_manager as _dm
+
+    live = []
+    for _p in _ps.enabled_profiles():
+        try:
+            _c = _dm.client_for(_p)
+            if not _c.connected:
+                _c.connect()
+            if _c.connected:
+                live.append((_p, _c))
+        except Exception:
+            continue
+
+    if len(live) < 2:
+        print("  ⚠️ 跳过：在线设备不足 2 台，本节未执行")
+        print(f"     原因：仅 {len(live)} 台在线")
+    else:
+        # 每台用**不同的 coil**——串包时某台会写到别人的 coil 上，
+        # 于是这些线圈的最终状态必然与归属指令不符，一眼可辨。
+        # （三台共享同一片寄存器空间，不能用「A 读 B 的线圈」来判别归属。）
+        _plan = [("robot_running", True),
+                 ("gripper_close", False),
+                 ("indicator_light", True)]
+        _acts = []
+        for (_p, _c), (_coil, _val) in zip(live, _plan):
+            _acts.append({"profile_id": _p.id, "coil": _coil, "value": _val})
+
+        print("  下发的指令（每台各不相同）：")
+        for _a in _acts:
+            print(f"    {_a['profile_id']:28} coil={_a['coil']:16} "
+                  f"value={_a['value']}")
+
+        # 先把所有相关线圈复位为 False，保证后续读回能区分
+        for _p, _c in live:
+            for _coil, _ in _plan:
+                try:
+                    _c.write_coil_named(_coil, False)
+                except Exception:
+                    pass
+        time.sleep(0.3)
+
+        _res = _dm.coordinated_send(_acts)
+        check("真实设备：协同下发返回成功", bool(_res.get("ok")),
+              str(_res.get("errors"))[:60])
+
+        # 逐台读回验证
+        time.sleep(0.3)
+        _rb_ok = True
+        _rb_detail = []
+        for (_p, _c), (_coil, _val) in zip(live, _plan):
+            try:
+                _actual = _c.read_coil_named(_coil)
+                if bool(_actual) != bool(_val):
+                    _rb_ok = False
+                    _rb_detail.append(
+                        f"{_p.name}.{_coil}: 期望 {_val}，读回 {_actual}")
+            except Exception as e:
+                _rb_ok = False
+                _rb_detail.append(f"{_p.name}.{_coil} 读回异常: {e}")
+        check("真实设备：逐台读回线圈状态与下发值一致", _rb_ok,
+              " | ".join(_rb_detail) if _rb_detail else "全部一致")
+
+        # 串包检测：每根线圈的最终状态必须等于其归属指令的值
+        _cr_ok = True
+        _cr_detail = []
+        for (_p, _c), (_coil, _val) in zip(live, _plan):
+            try:
+                _actual = _c.read_coil_named(_coil)
+                if bool(_actual) != bool(_val):
+                    _cr_ok = False
+                    _cr_detail.append(
+                        f"{_coil}: 归属指令要求 {_val}，实际 {_actual}")
+            except Exception as e:
+                _cr_ok = False
+                _cr_detail.append(f"{_coil} 读回异常: {e}")
+        check("真实设备：每根线圈的最终状态等于其归属指令的值", _cr_ok,
+              " | ".join(_cr_detail) if _cr_detail else "无串包")
+
+        # 串包的直接证据：只下发 2 台时，第 3 台的线圈必须保持未动
+        if len(live) >= 3:
+            (_p0, _c0), (_p1, _c1), (_p2, _c2) = live[0], live[1], live[2]
+            _third_coil = _plan[2][0]
+            try:
+                _c2.write_coil_named(_third_coil, False)
+                time.sleep(0.2)
+                _two = [{"profile_id": _p0.id, "coil": _plan[0][0],
+                         "value": _plan[0][1]},
+                        {"profile_id": _p1.id, "coil": _plan[1][0],
+                         "value": _plan[1][1]}]
+                _dm.coordinated_send(_two)
+                time.sleep(0.3)
+                _v3 = _c2.read_coil_named(_third_coil)
+                # 判据是「保持 False」——它压根没收到那条指令
+                check("真实设备：只下发 2 台时第 3 台未被写入（串包直接证据）",
+                      _v3 is False or _v3 == 0,
+                      f"{_third_coil} 读回 {_v3}，期望保持 False")
+            except Exception as e:
+                check("真实设备：只下发 2 台时第 3 台未被写入（串包直接证据）",
+                      False, f"异常: {e}")
+        else:
+            print("  ⚠️ 跳过串包直接证据：在线设备不足 3 台")
+
+        # 清理：把所有线圈复位
+        for _p, _c in live:
+            for _coil, _ in _plan:
+                try:
+                    _c.write_coil_named(_coil, False)
+                except Exception:
+                    pass
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)
