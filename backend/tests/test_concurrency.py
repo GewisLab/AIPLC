@@ -49,6 +49,7 @@ import os
 import io
 import threading
 import time
+from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -288,7 +289,15 @@ def make_client(detector):
     c._slave_id = 1
     c._connected = True
     c._connected_target = "127.0.0.1:502#1"
-    c._latencies = []
+    # 【2026-10-22 同步 PR #7 的读写分桶】
+    # 原来这里是单个 `c._latencies = []`（读写混合缓冲），
+    # 现在生产代码改成_read / _write 两个 deque 桶
+    # （见 modbus_client._record_latency）。
+    # 若这里不同步，_record_latency 会抛
+    #     AttributeError: 'ModbusDeviceClient' object has no attribute '_latencies_read'
+    # ——因为本文件用 __new__ 绕过了 __init__，字段必须手工补齐。
+    c._latencies_read = deque(maxlen=200)
+    c._latencies_write = deque(maxlen=200)
     c._profile_store = None
     # 地址表用最简单的：直接给几项
     c._addr_map = {"coils": {"robot_running": 1, "gripper_close": 2},

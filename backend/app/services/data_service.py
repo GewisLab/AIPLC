@@ -787,7 +787,17 @@ class DataService:
         """
         lat = device_client.get_latency_stats()
         hz_ok = self._sample_hz >= config.METRIC_SAMPLE_MIN_HZ
-        lat_ok = lat["max_ms"] <= config.METRIC_STATUS_MAX_MS
+        # 【2026-10-21 口径修正：状态回传指标只认「读」操作】
+        #
+        # 原来用的是 lat["max_ms"]——读写混合缓冲的最大值。
+        # 后果：一次耗时 150ms 的写线圈会把 max_ms 顶到 150，
+        # 于是「状态回传 <=200ms」被判不达标，
+        # 可状态回传本身很快，指标是被一次**无关的写操作**冤枉的。
+        #
+        # 赛题里「指令下发 <=100ms」与「状态回传 <=200ms」是两个独立取证项，
+        # 判据必须各自对应自己的操作类型，否则就是拿一个指标证明另一个。
+        # 现在读延迟取 read_max_ms（仅读操作），写延迟由指令下发接口自己报。
+        lat_ok = lat["read_max_ms"] <= config.METRIC_STATUS_MAX_MS
         # 把报警状态并入系统状态，前端一个接口就能拿到全部运行信息
         return {
             "connected": device_client.connected,
