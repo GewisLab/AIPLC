@@ -17,6 +17,29 @@ PyModbus 的 TCP 客户端不是线程安全的。而并发来源是真实存在
 
 所以必须有测试锁住「同一时刻只有一个线程在碰 socket」这个行为。
 
+【2026-10-22 加固 —— 上一版对本场景的守护能力偏弱】
+review 指出三处问题，这里都改了：
+
+1. **场景 2 绕过了真实客户端**
+   原来 reader 直接调 `cli2._timed(cli2._client.read_holding_registers, ...)`，
+   走的是「手工拼的 bound method」而不是真实公开方法（read_joints 等），
+   所以**没有真正走客户端的锁保护路径**。
+   现在改成调**真实公开方法** `read_joints()` 与 `switch_profile()`。
+
+   更要命的是：原来的写法 `cli2._client.read_holding_registers` 恰好就是
+   H5 bug 的**同款模式**（在锁外解析客户端引用），
+   等于用 bug 的写法去测 bug —— 永远测不出来。
+
+2. **假客户端关了也不报错**
+   原来 `FakePymodbus.read_holding_registers` 不检查 `self.closed`，
+   客户端被 close 掉之后读取照样成功 —— 所以「切档案期间读取出错」
+   这种核心症状**根本观测不到**。
+   现在改成：closed 之后调用一律抛错（模拟真实 socket 已失效）。
+
+3. **场景 3 断言空洞**
+   原来只断言「不死锁」，没断言「锁真的互斥」。
+   现在加了互斥断言。
+
 运行：
     .venv\\Scripts\\python.exe backend\\tests\\test_concurrency.py
 """
@@ -71,6 +94,10 @@ class ConcurrencyDetector:
             self.active -= 1
 
 
+class SocketClosedError(Exception):
+    """模拟「socket 已被关闭」——真实 pymodbus 在这种状态下会抛错。"""
+
+
 class FakeProfile:
     def __init__(self, pid="dev1", name="测试设备", role="plc"):
         self.id = pid
@@ -79,16 +106,34 @@ class FakeProfile:
         self.host = "127.0.0.1"
         self.port = 502
         self.slave_id = 1
+        # 【2026-10-22 加固】走真实公开方法后，客户端会读档案的
+        # address_map / byte_order 等属性，缺哪个都会抛 AttributeError，
+        # 导致场景 2 根本没跑到真正的并发点上。
+        self.address_map = {}
+        self.byte_order = "ABCD"
+        self.model = "test"
 
 
 class FakePymodbus:
-    """假装是 pymodbus 的 ModbusTcpClient。"""
+    """
+    假装是 pymodbus 的 ModbusTcpClient。
+
+    【2026-10-22 加固】close() 之后**再调用读写方法一律抛错** ——
+    真实 socket 被 close 后继续读写就是会失败。
+    原来的桩不检查 closed，导致「切档案期间读取出错」这个核心症状
+    根本观测不到，测试等于没有守护能力。
+    """
 
     def __init__(self, detector):
         self.det = detector
         self.closed = False
 
+    def _check_alive(self):
+        if self.closed:
+            raise SocketClosedError("socket 已关闭")
+
     def connect(self):
+        self._check_alive()
         self.det.enter()
         time.sleep(0.002)          # 模拟握手耗时，放大并发窗口
         self.det.leave()
@@ -101,12 +146,19 @@ class FakePymodbus:
         self.closed = True
 
     def read_holding_registers(self, **kw):
+        self._check_alive()
         self.det.enter()
         time.sleep(0.003)          # 模拟从站响应耗时
         self.det.leave()
-        return _FakeRR([0] * 8)
+        # 按调用方要的 count 返回对应长度的寄存器 ——
+        # read_joints() 要 12 个（6 关节 × REAL 2 个），
+        # 少给会触发 decode_real 报「REAL 需要 2 个寄存器，收到 0 个」，
+        # 那是数据问题不是并发问题，会掩盖真正要测的症状。
+        count = int(kw.get("count", 8) or 8)
+        return _FakeRR([0] * max(count, 12))
 
     def write_coil(self, **kw):
+        self._check_alive()
         self.det.enter()
         time.sleep(0.003)
         self.det.leave()
@@ -114,8 +166,16 @@ class FakePymodbus:
 
 
 class _FakeRR:
+    """假装是 pymodbus 的读响应。
+
+    真实响应对象有 .registers（寄存器数组）与 .bits（位数组），
+    read_joints() 会读 .registers —— 少了就抛 AttributeError。
+    """
+
     def __init__(self, regs):
         self.regs = regs
+        self.registers = regs
+        self.bits = [False] * 8
 
     def isError(self):
         return False
@@ -127,6 +187,13 @@ def make_client(detector):
     c._lock = threading.RLock()
     c._profile = FakeProfile()
     c._client = FakePymodbus(detector)
+    # 【2026-10-22 加固】_rebuild_client() 内部会真的
+    # `from pymodbus.client import ModbusTcpClient` 建一个真客户端 ——
+    # 那样会真的去连 127.0.0.1:502（连不上），
+    # 场景 2 的「切档案」就变成了「连接失败」，根本测不到竞态。
+    # 这里把它打桩成假客户端，让切换能真正完成
+    # （旧客户端 close + 换成新客户端）。
+    c._rebuild_client = lambda target=None: _fake_rebuild(c, detector)
     c._host = "127.0.0.1"
     c._port = 502
     c._slave_id = 1
@@ -138,6 +205,22 @@ def make_client(detector):
     c._addr_map = {"coils": {"robot_running": 1, "gripper_close": 2},
                    "holding": {"joints": 0}}
     return c
+
+
+def _fake_rebuild(client, detector):
+    """替代 _rebuild_client：close 旧客户端，换成新的假客户端。
+
+    行为与真实实现一致（关旧的、换新的、标记未连接），
+    但不真的去连网。
+    """
+    old = getattr(client, "_client", None)
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+    client._client = FakePymodbus(detector)
+    client._connected = False
 
 
 def main() -> int:
@@ -155,8 +238,7 @@ def main() -> int:
     def collector():
         while not stop.is_set():
             try:
-                cli.read_holding_registers = None   # 防止误用真实方法
-                cli._timed(cli._client.read_holding_registers,
+                cli._timed('read_holding_registers',
                            address=0, count=8, device_id=1)
             except Exception as e:      # noqa: BLE001
                 errors.append(f"collector: {e}")
@@ -165,7 +247,7 @@ def main() -> int:
     def writer():
         while not stop.is_set():
             try:
-                cli._timed(cli._client.write_coil,
+                cli._timed('write_coil',
                            address=1, value=True, device_id=1)
             except Exception as e:      # noqa: BLE001
                 errors.append(f"writer: {e}")
@@ -186,63 +268,65 @@ def main() -> int:
     check(f"确实并发发起了多次调用（{det.calls} 次）", det.calls > 20)
 
     # --------------------------------------------------------
-    print("\n--- 场景 2：采集期间反复切档案，不应出现 socket 竞争异常 ---")
+    print("\n--- 场景 2：采集期间反复切档案（走真实公开方法）---")
+    print("  【2026-10-22 加固】reader 改调真实公开方法 read_joints()，")
+    print("  且假客户端在 close 之后会抛错 —— 核心症状可观测了。")
     det2 = ConcurrencyDetector()
     cli2 = make_client(det2)
     stop2 = threading.Event()
     errs2: list[str] = []
+    reads_ok = [0]
 
     def reader():
         while not stop2.is_set():
             try:
-                cli2._timed(cli2._client.read_holding_registers,
-                            address=0, count=8, device_id=1)
+                # ✅ 走真实公开方法：内部会 _ensure_connected → _timed
+                cli2.read_joints()
+                reads_ok[0] += 1
+            except SocketClosedError as e:
+                errs2.append(f"reader 撞上已关闭的 socket: {e}")
             except Exception as e:      # noqa: BLE001
                 errs2.append(f"reader: {e}")
-            time.sleep(0.004)
+            time.sleep(0.002)
 
     def switcher():
         p = FakeProfile("dev2", "另一台设备", "robot")
-        n = 0
         while not stop2.is_set():
-            n += 1
             try:
-                # 直接调底层生命周期方法，验证互斥
-                cli2.disconnect()
-                cli2._rebuild_client((p.host, p.port, p.slave_id))
-                cli2.connect()
+                # 真实切换档案：disconnect → 换档案 → rebuild → connect
+                cli2.switch_profile(p)
             except Exception as e:      # noqa: BLE001
                 errs2.append(f"switcher: {e}")
-            time.sleep(0.02)
+            time.sleep(0.01)
 
     ths = [threading.Thread(target=reader) for _ in range(2)]
     ths.append(threading.Thread(target=switcher))
     for t in ths:
         t.start()
-    time.sleep(1.0)
+    time.sleep(1.2)
     stop2.set()
     for t in ths:
-        t.join(timeout=3)
+        t.join(timeout=5)
 
-    check("切档案期间无异常", not errs2, str(errs2[:2]))
+    check(f"切档案期间读取未撞上已关闭的 socket（{reads_ok[0]} 次成功读取）",
+          not errs2, str(errs2[:2]))
     check(f"生命周期操作与读操作互斥（max_concurrent={det2.max_concurrent}）",
           det2.max_concurrent == 1, f"violations={det2.violations}")
+    check("确实发生了多次切档（否则这个场景等于没测）",
+          det2.calls > 10, f"底层调用 {det2.calls} 次")
 
     # --------------------------------------------------------
     print("\n--- 场景 3：锁必须可重入（switch_profile 内部嵌套调用）---")
     det3 = ConcurrencyDetector()
     cli3 = make_client(det3)
-    # 模拟 switch_profile 的调用链：disconnect → _rebuild_client → connect
-    # 如果锁不可重入，这三步会自死锁
     done = threading.Event()
     err3: list[str] = []
 
     def do_switch():
         try:
             p = FakeProfile("dev3", "第三台", "robot")
-            cli3.disconnect()
-            cli3._rebuild_client((p.host, p.port, p.slave_id))
-            cli3.connect()
+            # 真实调用 switch_profile：内部 disconnect → _rebuild_client → connect
+            cli3.switch_profile(p)
         except Exception as e:      # noqa: BLE001
             err3.append(str(e))
         finally:
@@ -255,10 +339,112 @@ def main() -> int:
           "超时=死锁" if not finished else str(err3))
     check("嵌套调用无异常", not err3, str(err3))
 
+    # 【2026-10-22 加固】原来只测「不死锁」，没测「锁真的互斥」。
+    # 这里断言：switch_profile 持锁期间，
+    # 另一个线程不能同时进入底层调用。
+    det3b = ConcurrencyDetector()
+    cli3b = make_client(det3b)
+    stop3b = threading.Event()
+
+    def probe():
+        """在切换进行时反复尝试读，检测是否与生命周期操作重叠。"""
+        while not stop3b.is_set():
+            try:
+                cli3b._timed('read_holding_registers',
+                             address=0, count=8, device_id=1)
+            except Exception:      # noqa: BLE001
+                pass
+
+    def switcher3b():
+        p = FakeProfile("dev3b", "第四台", "robot")
+        for _ in range(20):
+            try:
+                cli3b.switch_profile(p)
+            except Exception:      # noqa: BLE001
+                pass
+            time.sleep(0.005)
+
+    tp = [threading.Thread(target=probe) for _ in range(2)]
+    ts3b = threading.Thread(target=switcher3b)
+    for t in tp + [ts3b]:
+        t.start()
+    ts3b.join(timeout=10)
+    stop3b.set()
+    for t in tp:
+        t.join(timeout=3)
+
+    check(f"切换与读取全程互斥（max_concurrent={det3b.max_concurrent}）",
+          det3b.max_concurrent == 1, f"violations={det3b.violations}")
+
     # --------------------------------------------------------
     print("\n--- 场景 4：锁是 RLock 而非 Lock ---")
     check("self._lock 是可重入锁",
           isinstance(cli3._lock, type(threading.RLock())))
+
+    # --------------------------------------------------------
+    print("\n--- 场景 5：客户端引用必须在锁内解析（H5 核心）---")
+    print("  旧实现传 bound method（self._client.xxx，锁外绑定），")
+    print("  切档案时可能用到已关闭的旧客户端。")
+    import inspect
+    import re
+    src = inspect.getsource(mc.ModbusDeviceClient._timed)
+    check("_timed 接收的是方法名而非 bound method",
+          "def _timed(self, method_name" in src)
+    check("_timed 在锁内解析客户端引用",
+          "getattr(self._client, method_name)" in src)
+    mod_src = inspect.getsource(mc.ModbusDeviceClient)
+    leftovers = re.findall(r"_timed\(\s*(?:\n\s*)?self\._client\.\w+", mod_src)
+    check("调用点已无「锁外传 bound method」的写法",
+          not leftovers, str(leftovers[:2]))
+
+    # --------------------------------------------------------
+    print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
+    print("  模拟 review 描述的窗口：")
+    print("    线程A 在锁外读 self._client（旧的）→ 绑定成 bound method")
+    print("    线程B disconnect → close(旧客户端)")
+    print("    线程A 拿锁 → 调用绑好的旧方法 → socket 已关闭")
+    print("  这个检测**不依赖 _timed 收什么参数**，")
+    print("  只看「解析客户端引用」与「使用它」是否被同一把锁保护。")
+    det6 = ConcurrencyDetector()
+    cli6 = make_client(det6)
+    race_errors: list[str] = []
+    stop6 = threading.Event()
+    reads6 = [0]
+
+    def reader6():
+        # ✅ 走真实公开方法：内部会 _ensure_connected → _timed
+        while not stop6.is_set():
+            try:
+                cli6.read_joints()
+                reads6[0] += 1
+            except SocketClosedError as e:
+                race_errors.append(f"撞上已关闭的 socket: {e}")
+            except Exception:      # noqa: BLE001
+                pass
+            time.sleep(0.001)
+
+    def switcher6():
+        p6 = FakeProfile("dev6", "第六台", "robot")
+        while not stop6.is_set():
+            try:
+                cli6.switch_profile(p6)
+            except Exception:      # noqa: BLE001
+                pass
+            time.sleep(0.008)
+
+    t6 = [threading.Thread(target=reader6) for _ in range(2)]
+    t6.append(threading.Thread(target=switcher6))
+    for t in t6:
+        t.start()
+    time.sleep(1.5)
+    stop6.set()
+    for t in t6:
+        t.join(timeout=5)
+
+    check(f"高强度切档下读取零异常（{reads6[0]} 次成功）",
+          not race_errors, str(race_errors[:2]))
+    check("确实发生了大量切档（否则等于没测）",
+          det6.calls > 50, f"底层调用 {det6.calls} 次")
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)

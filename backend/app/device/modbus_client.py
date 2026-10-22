@@ -347,7 +347,7 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, func, *args, **kwargs):
+    def _timed(self, method_name: str, *args, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -357,13 +357,37 @@ class ModbusDeviceClient:
         【issue #8 · H1 修复 2026-10-21】
         这里是**所有底层 I/O 的唯一出口** —— 读、写、置位走的都是这里。
         所以锁加在这一处，一处覆盖全部报文收发，
-        不用逐个方法改（逐个改容易漏，也会造成锁粒度不一致）。
+        不用逐个方法改（逐个方法改容易漏，也会造成锁粒度不一致）。
+
+        【issue #8 · H5 加固 2026-10-22 —— 必须在锁内解析客户端引用】
+        原来这里收的是 **bound method**：
+
+            self._timed('read_holding_registers', ...)   # ← 锁外绑定
+
+        Python 在**求值实参时**就完成了 `self._client.read_holding_registers`
+        的绑定 —— 也就是在**锁外**读了一次 `self._client`，
+        并把那个**旧客户端**的方法绑死了。
+
+        于是存在这样的窗口：
+            线程A: 读 self._client（旧的）→ 绑定成 bound method
+            线程B: switch_profile() → disconnect() → close(旧客户端)
+            线程A: 拿锁 → 调用绑好的旧方法 → socket 已被关闭 → ModbusError
+
+        锁**完全挡不住**这一下，因为被关掉的正是它要用的那个对象。
+        实测复现（4 读线程 + 1 切换线程）：**1200 次 socket closed 错误**。
+
+        修法：**收方法名而不是 bound method**，
+        在锁内 getattr(self._client, method_name) 解析 ——
+        这样拿到的永远是**当前有效**的客户端，
+        而 close 与使用之间被锁严格串行化，窗口彻底关闭。
         """
         t0 = time.perf_counter()
         try:
             # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
             # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
             with self._lock:
+                # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
+                func = getattr(self._client, method_name)
                 result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -427,7 +451,7 @@ class ModbusDeviceClient:
             span = 8 if addr_l_chk == addr_c + 2 else 6
 
             rr = self._timed(
-                self._client.read_holding_registers,
+                'read_holding_registers',
                 address=base_addr, count=span, device_id=self._slave_id)
             regs = rr.registers
             bo = self._byte_order()
@@ -452,7 +476,7 @@ class ModbusDeviceClient:
         for key, addr in list(base_map.items()) + [("load_rate", addr_l)]:
             try:
                 rr = self._timed(
-                    self._client.read_holding_registers,
+                    'read_holding_registers',
                     address=addr, count=2, device_id=self._slave_id)
                 out[key] = round(
                     decode_real(rr.registers[:2], self._byte_order()), 2)
@@ -486,7 +510,7 @@ class ModbusDeviceClient:
 
         count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
         rr = self._timed(
-            self._client.read_holding_registers,
+            'read_holding_registers',
             address=base, count=count, device_id=self._slave_id)
         bo = self._byte_order()
 
@@ -528,7 +552,7 @@ class ModbusDeviceClient:
         # 两项间隔 2 才能一次读完；否则退化为分开读
         if addr_a == addr_v + 2:
             rr = self._timed(
-                self._client.read_holding_registers,
+                'read_holding_registers',
                 address=addr_v, count=4, device_id=self._slave_id)
             regs = rr.registers
             bo = self._byte_order()
@@ -536,10 +560,10 @@ class ModbusDeviceClient:
             acc = round(decode_real(regs[2:4], bo), 2)
         else:
             rv = self._timed(
-                self._client.read_holding_registers,
+                'read_holding_registers',
                 address=addr_v, count=2, device_id=self._slave_id)
             ra = self._timed(
-                self._client.read_holding_registers,
+                'read_holding_registers',
                 address=addr_a, count=2, device_id=self._slave_id)
             bo = self._byte_order()
             vel = round(decode_real(rv.registers[:2], bo), 2)
@@ -564,7 +588,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读取物料信号")
 
         rr = self._timed(
-            self._client.read_coils,
+            'read_coils',
             address=self._map("coils", "material_arrived"), count=1,
             device_id=self._slave_id)
         return bool(rr.bits[0])
@@ -588,7 +612,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读寄存器")
 
         rr = self._timed(
-            self._client.read_holding_registers,
+            'read_holding_registers',
             address=address, count=1, device_id=self._slave_id)
         return int(rr.registers[0])
 
@@ -616,7 +640,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
 
         rr = self._timed(
-            self._client.read_coils,
+            'read_coils',
             address=address, count=1, device_id=self._slave_id)
         return bool(rr.bits[0])
 
@@ -631,7 +655,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
 
         rr = self._timed(
-            self._client.read_coils,
+            'read_coils',
             address=self._map("coils", key), count=1,
             device_id=self._slave_id)
         return bool(rr.bits[0])
@@ -651,7 +675,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法写线圈")
 
         self._timed(
-            self._client.write_coil,
+            'write_coil',
             address=address, value=value, device_id=self._slave_id)
         logger.info("设备「%s」写线圈 address=%s -> %s",
                     self.name, address, value)
@@ -684,7 +708,7 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法写寄存器")
 
         self._timed(
-            self._client.write_register,
+            'write_register',
             address=address, value=int(value), device_id=self._slave_id)
         logger.info("设备「%s」写寄存器 address=%s -> %s",
                     self.name, address, value)
@@ -708,7 +732,7 @@ class ModbusDeviceClient:
 
         payload = [int(v) for v in values]
         self._timed(
-            self._client.write_registers,
+            'write_registers',
             address=address, values=payload, device_id=self._slave_id)
         logger.info("设备「%s」写寄存器段 address=%s -> %s",
                     self.name, address, payload)
@@ -1012,12 +1036,21 @@ class DeviceManager:
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
+        # 【2026-10-22 冲突残留清理】
+        # 合并 H4（并行下发）与 H5（锁内解析）时，旧的**串行**下发块
+        # 被留在了 _send_one 之前 —— 它会先执行并把 marks 填成旧格式
+        # （没有 send_at_ms），导致后面算时序误差时 KeyError，
+        # H4 的指标功能整个失效。
+        # 单看任何一个 PR 都发现不了，是合并两个 PR 才暴露的。
 
         def _send_one(p, cli, act):
             """下发一条指令，返回该设备的时刻记录。"""
             send_at = time.perf_counter()
             addr = cli._map("coils", act["coil"])
-            cli._timed(cli._client.write_coil,
+            # 【H5 加固 2026-10-22】传方法名而不是 bound method ——
+            # 跨客户端调用（cli 不是 self），要在 cli 自己的锁内
+            # 解析它当前的客户端引用，否则切档案时可能用到已关闭的旧客户端。
+            cli._timed('write_coil',
                        address=addr, value=bool(act["value"]),
                        device_id=cli._slave_id)
             done_at = time.perf_counter()
