@@ -228,21 +228,134 @@ def main() -> int:
           str(ds.DataService._MAX_PENDING_SENDS))
 
     # --------------------------------------------------------
-    print("\n--- 场景 6：H3 离线帧必须广播出去 ---")
-    # 直接检查代码路径：ModbusError 分支是否调用了 _broadcast
-    import inspect
-    src = inspect.getsource(ds.DataService._collect_loop)
-    err_branch = src[src.find("except ModbusError"):]
-    # 截到下一个 except / 块结束
-    err_branch = err_branch[:err_branch.find("logger.warning")]
-    check("ModbusError 分支里有 _broadcast 调用",
-          "_broadcast(" in err_branch)
-    check("离线帧设置了 connected=False",
-          '"connected"] = False' in err_branch or "'connected'] = False" in err_branch)
+    print("\n--- 场景 6：H3 离线帧必须广播出去（行为断言）---")
+    # 【2026-10-22 修正】原来是**源码字符串切片**检查：
+    #     err_branch = src[src.find("except ModbusError"):]
+    #     err_branch = err_branch[:err_branch.find("logger.warning")]
+    #     check("ModbusError 分支里有 _broadcast 调用", "_broadcast(" in err_branch)
+    #
+    # 这个写法有两个真实缺陷（review 指出，已实测复现）：
+    #
+    # ① **以 logger.warning 为截断点** —— 只要实现把日志写在这段之前
+    #    （「日志在前、广播在后」是极常见写法），截断会把 _broadcast
+    #    和 copy.deepcopy 整段裁掉 → 对**正确实现**误报 FAIL。
+    #    实测：把 logger.warning 挪到 except 块开头，
+    #    截断后只剩 41 字符，场景 6/7 双双误报。
+    #
+    # ② **find 返回 -1 时切片失控** —— `err_branch[:-1]` 只丢最后一个字符，
+    #    切片一路延伸到函数末尾，把**后续其它 except 分支**一并纳入。
+    #    于是别的分支里的 _broadcast 会让本断言**假通过** ——
+    #    恰恰是 H3 想覆盖的缺陷被漏检。
+    #
+    # 现在改为**行为断言**：真的让 _collect_loop 跑一次，
+    # 注入 ModbusError，观测 _broadcast 是否被调用、帧里 connected 是否为 False。
+    # 这样无论代码怎么重排、log 放哪，判据都成立。
+    svc6 = make_service()
+    svc6._stop_flag = threading.Event()
+    svc6._sample_count = 0
+    svc6._sample_hz = 0.0
+    svc6._errors = 0
+    svc6._last_error = ""
+    svc6._latest = {"connected": True, "value": 1, "alarms": []}
+    svc6._hires_timer = False
+
+    # 记录 _broadcast 收到的帧
+    broadcasted: list[dict] = []
+    svc6._broadcast = lambda frame: broadcasted.append(frame)
+
+    # 注入 ModbusError：让 sample_once 抛错
+    from backend.app.device.modbus_client import ModbusError
+
+    def _boom():
+        raise ModbusError("模拟通信失败")
+
+    orig_sample = ds.device_client.sample_once
+    ds.device_client.sample_once = _boom
+    # 让循环跑一轮就停
+    svc6._stop_flag.set()
+    svc6._stop_flag.clear()
+
+    def _stop_after_one():
+        svc6._stop_flag.set()
+
+    try:
+        # 直接调一次采集循环体：让它进入 try 并抛 ModbusError
+        # 用线程跑，避免 sleep 太久
+        t = threading.Thread(target=svc6._collect_loop, daemon=True)
+        # 让循环跑约 0.3 秒（够跑几轮），然后停
+        timer = threading.Timer(0.3, svc6._stop_flag.set)
+        timer.start()
+        t.start()
+        t.join(timeout=5)
+        timer.cancel()
+    finally:
+        ds.device_client.sample_once = orig_sample
+
+    check("ModbusError 触发了 _broadcast 调用（离线帧推给前端）",
+          len(broadcasted) > 0, f"广播 {len(broadcasted)} 次")
+    if broadcasted:
+        off = broadcasted[-1]
+        check("离线帧的 connected=False",
+              off.get("connected") is False, str(off.get("connected")))
+        check("离线帧带上了错误信息",
+              bool(off.get("error")), str(off.get("error"))[:40])
+        check("离线帧带上了诊断结果",
+              "alarm_worst" in off, str(list(off.keys())[:8]))
+    else:
+        check("离线帧的 connected=False", False, "没收到广播帧")
+        check("离线帧带上了错误信息", False, "没收到广播帧")
+        check("离线帧带上了诊断结果", False, "没收到广播帧")
 
     # --------------------------------------------------------
     print("\n--- 场景 7：H3 离线帧用 deepcopy，不污染共享对象 ---")
-    check("离线帧用了 copy.deepcopy", "copy.deepcopy" in err_branch)
+    # 【2026-10-22 修正】原来是源码里查 "copy.deepcopy" 字符串 ——
+    # 同样受切片截断影响，且查不到「到底有没有真的拷贝」。
+    # 改成行为断言：_latest 里的嵌套对象在广播后**不能被改**。
+    # 离线帧会写 frame["alarms"] 等字段，如果没 deepcopy，
+    # 就会直接改到 _latest 的同一个对象上。
+    svc7 = make_service()
+    svc7._stop_flag = threading.Event()
+    svc7._errors = 0
+    svc7._last_error = ""
+    svc7._hires_timer = False
+    shared_alarms = [{"level": "WARN"}]
+    # 探针放在 **sensors** 上，而不是 alarms ——
+    # 离线帧会**有意**用 diag["alarms"] 覆盖 alarms（带诊断结果），那是设计意图；
+    # 而 sensors 是原样搬运的，正好用来检验「拷贝是不是真的拷贝了」。
+    shared_sensors = {"temp_1": 36.5, "nested": {"deep": 1}}
+    svc7._latest = {"connected": True, "value": 1, "alarms": shared_alarms,
+                    "sensors": shared_sensors}
+    original_latest = svc7._latest          # 保留引用，用来比对
+    broadcasted7: list[dict] = []
+    svc7._broadcast = lambda frame: broadcasted7.append(frame)
+
+    def _boom7():
+        raise ModbusError("模拟通信失败")
+
+    orig_sample7 = ds.device_client.sample_once
+    ds.device_client.sample_once = _boom7
+    try:
+        t7 = threading.Thread(target=svc7._collect_loop, daemon=True)
+        timer7 = threading.Timer(0.3, svc7._stop_flag.set)
+        timer7.start()
+        t7.start()
+        t7.join(timeout=5)
+        timer7.cancel()
+    finally:
+        ds.device_client.sample_once = orig_sample7
+
+    # 判据：广播帧的 sensors 必须是**独立副本**，不是原对象。
+    #   有 deepcopy → frame 是新 dict，sensors 也是新 dict → 不同对象 ✅
+    #   无 deepcopy → frame 就是 _latest 本身 → 同一对象 ❌
+    _b7 = bool(broadcasted7)
+    check("广播的离线帧与 _latest 不共享嵌套对象（用了 deepcopy）",
+          _b7 and broadcasted7[-1].get("sensors") is not shared_sensors,
+          "" if _b7 else "没收到广播帧")
+    # 更深一层：两层嵌套也要独立
+    check("嵌套两层的对象也是独立副本",
+          _b7 and broadcasted7[-1].get("sensors", {}).get("nested")
+          is not shared_sensors["nested"],
+          "" if _b7 else "没收到广播帧")
 
     # --------------------------------------------------------
     runner.close()
