@@ -75,15 +75,27 @@ class FakeClient:
     def _map(self, kind, name):
         return {"robot_running": 1, "gripper_close": 2, "indicator_light": 3}[name]
 
-    def _timed(self, fn, **kw):
-        # 模拟底层 write_coil
-        #
-        # 【2026-10-22 适配】`_timed` 现在带 kind 参数了
-        # （读/写延迟分桶，见 modbus_client._timed）。
-        # 真实实现会把 kind 自己消费掉，不会转发给被包装的函数；
-        # 桩必须保持同样语义——否则 kind="write" 会被当成
-        # write_coil 的关键字参数传下去，触发 TypeError。
+    def _timed(self, fn_or_name, **kw):
+        """
+        模拟真实客户端的 _timed。
+
+        【2026-10-22 适配 PR #22 的签名变化】
+        真实的 _timed 现在收**方法名字符串**（在锁内 getattr 解析），
+        而不是 bound method——因为 bound method 在**锁外**求值时就绑定了
+        self._client，切档案瞬间可能拿到已关闭的旧 socket。
+
+        桩要保持同样语义：
+          - 第一个参数可能是字符串（方法名），也可能还是 bound method
+          - kind 是 _timed 自己消费的，不转发给底层函数
+          - device_id 由 _timed 在锁内自动填，桩这里原样接收即可
+        """
         kw.pop("kind", None)
+        kw.pop("on_send", None)
+        if isinstance(fn_or_name, str):
+            # 方法名形式：桩自己就是底层客户端，直接取同名方法
+            fn = getattr(self, fn_or_name)
+        else:
+            fn = fn_or_name
         fn(**kw)
 
     def write_coil(self, address=None, value=None, device_id=None):
@@ -95,6 +107,11 @@ def build_manager(actions, profiles):
     """构造一个只保留 coordinated_send 所需部分的 DeviceManager。"""
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)   # 绕过 __init__ 的真实连接
     mgr._lock = __import__("threading").Lock()
+    # 【2026-10-22 适配 PR #22】
+    # DeviceManager 新增了 _stats_lock（保护 _stats 的并发访问），
+    # coordinated_send 里读写 _stats 都要持它。
+    # 桩必须补上这个字段，否则会 AttributeError。
+    mgr._stats_lock = __import__("threading").Lock()
     mgr._stats = {
         "connect_ok": 0, "connect_fail": 0,
         "coordinated_total": 0, "timing_errors": [],

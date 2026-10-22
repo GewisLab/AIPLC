@@ -69,12 +69,42 @@ cli = ModbusDeviceClient(profile=None)
 cli._latencies_read.clear()
 cli._latencies_write.clear()
 
+
+# 假底层客户端：只实现被调用的方法，签名与 pymodbus 3.16 一致
+# （device_id 是 keyword-only 参数，由 _timed 在锁内自动填）。
+#
+# 【为什么不用 lambda】
+# 2026-10-22 适配 PR #22 后，_timed 会给底层调用补上 device_id，
+# lambda 不接受 **kwargs 会直接 TypeError。
+# 用与真实 pymodbus 同签名的假方法才能测出真实行为。
+class _FakeBottom:
+    def __init__(self):
+        self.delay = 0.0
+        self.tag = ""
+
+    def read_holding_registers(self, address, *, count=1, device_id=1,
+                               no_response_expected=False):
+        time.sleep(self.delay)
+        return f"read-{self.tag}"
+
+    def write_coil(self, address, value, *, device_id=1,
+                   no_response_expected=False):
+        time.sleep(self.delay)
+        return f"write-{self.tag}"
+
+
+bottom = _FakeBottom()
+cli._client = bottom
+
 # 模拟一次「慢读」：耗时 50ms
-cli._timed(lambda: (time.sleep(0.05), "read-result")[1], kind="read")
+bottom.delay, bottom.tag = 0.05, "slow-read"
+cli._timed("read_holding_registers", address=100, count=2, kind="read")
 # 模拟一次「慢写」：耗时 80ms
-cli._timed(lambda: (time.sleep(0.08), "write-result")[1], kind="write")
+bottom.delay, bottom.tag = 0.08, "slow-write"
+cli._timed("write_coil", address=1, value=True, kind="write")
 # 再来一次快读
-cli._timed(lambda: "fast-read", kind="read")
+bottom.delay, bottom.tag = 0.0, "fast-read"
+cli._timed("read_holding_registers", address=100, count=2, kind="read")
 
 st = cli.get_latency_stats()
 
@@ -103,7 +133,7 @@ check("count 字段向后兼容（总数）",
 # kind="all" 应两边都记
 cli._latencies_read.clear()
 cli._latencies_write.clear()
-cli._timed(lambda: None, kind="all")
+cli._timed("read_holding_registers", address=100, count=2, kind="all")
 st2 = cli.get_latency_stats()
 check("kind='all' 两边都记录",
       st2["read_count"] == 1 and st2["write_count"] == 1,
@@ -112,7 +142,7 @@ check("kind='all' 两边都记录",
 # 未指定 kind 时默认按读处理（保守：宁可算进状态回传，不要漏）
 cli._latencies_read.clear()
 cli._latencies_write.clear()
-cli._timed(lambda: None)
+cli._timed("read_holding_registers", address=100, count=2)
 st3 = cli.get_latency_stats()
 check("未指定 kind 时默认计入读桶",
       st3["read_count"] == 1 and st3["write_count"] == 0,
