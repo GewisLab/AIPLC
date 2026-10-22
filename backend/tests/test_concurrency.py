@@ -46,6 +46,7 @@ review 指出三处问题，这里都改了：
 
 import sys
 import os
+import io
 import threading
 import time
 
@@ -411,6 +412,28 @@ def main() -> int:
           "ThreadPoolExecutor" in csrc and "_send_one" in csrc)
     check("coordinated_send 的 marks 带 send_at_ms（指标口径字段）",
           "send_at_ms" in csrc)
+    # 【2026-10-22】检查**其他测试文件**里的桩也同步了新契约。
+    # 原来的检查只看 ModbusDeviceClient 类本身，
+    # 所以 test_coordinated.py 的桩停留在旧写法
+    # （`def _timed(self, fn, **kw): fn(**kw)`）时，
+    # 这个套件照样全绿 —— 盲区。
+    #
+    # 现在扫遍 backend/tests/ 下所有定义了 _timed 的文件，
+    # 任何一个桩没跟上新契约就报 FAIL。
+    import glob
+    import os as _os
+    tests_dir = _os.path.join(
+        _os.path.dirname(_os.path.dirname(_os.path.dirname(
+            _os.path.abspath(__file__)))), "backend", "tests")
+    stale_stubs = []
+    for f in sorted(glob.glob(_os.path.join(tests_dir, "test_*.py"))):
+        src2 = io.open(f, encoding="utf-8").read()
+        if "def _timed(" not in src2:
+            continue
+        if "isinstance(fn, str)" not in src2:
+            stale_stubs.append(_os.path.basename(f))
+    check("所有测试桩都已同步「按方法名分发」的新 _timed 契约",
+          not stale_stubs, "未同步: " + ", ".join(stale_stubs))
 
     # --------------------------------------------------------
     print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
