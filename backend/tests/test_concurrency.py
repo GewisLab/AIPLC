@@ -254,8 +254,8 @@ def main() -> int:
                 errors.append(f"writer: {e}")
             time.sleep(0.005)
 
-    threads = [threading.Thread(target=collector) for _ in range(3)]
-    threads += [threading.Thread(target=writer) for _ in range(3)]
+    threads = [threading.Thread(target=collector, daemon=True) for _ in range(3)]
+    threads += [threading.Thread(target=writer, daemon=True) for _ in range(3)]
     for t in threads:
         t.start()
     time.sleep(1.0)
@@ -300,8 +300,8 @@ def main() -> int:
                 errs2.append(f"switcher: {e}")
             time.sleep(0.01)
 
-    ths = [threading.Thread(target=reader) for _ in range(2)]
-    ths.append(threading.Thread(target=switcher))
+    ths = [threading.Thread(target=reader, daemon=True) for _ in range(2)]
+    ths.append(threading.Thread(target=switcher, daemon=True))
     for t in ths:
         t.start()
     time.sleep(1.2)
@@ -338,6 +338,37 @@ def main() -> int:
     finished = done.wait(timeout=5)   # 5 秒还没完就是死锁
     check("嵌套生命周期调用不死锁（RLock 可重入）", finished,
           "超时=死锁" if not finished else str(err3))
+    # 【2026-10-22 review 修正】工作线程必须设 daemon=True。
+    # 否则真死锁时（非可重入锁 → 永久阻塞），
+    # 进程会**永久挂住**而不是报 FAIL —— CI 上就是无限等待。
+    # daemon=True 保证即使死锁，进程也能退出，断言照常报 FAIL。
+    check("死锁时工作线程是 daemon（不会让进程永久挂住）",
+          t3.daemon, "线程不是 daemon，死锁会把进程挂死")
+    # 【2026-10-22 review 修正】上面这条断言**自证** ——
+    # make_client 里是 `c._lock = threading.RLock()`，
+    # 也就是**测试自己**造了 RLock，
+    # 所以哪怕生产代码的 __init__ 回退成普通 Lock，这条照样通过。
+    # 必须直接查**生产类**的 __init__ 用的是什么锁。
+    import inspect as _inspect
+    init_src = _inspect.getsource(mc.ModbusDeviceClient.__init__)
+    check("生产代码的 __init__ 用的是 RLock（可重入）",
+          "RLock()" in init_src,
+          "生产 __init__ 里没找到 RLock")
+    # 更严的判据：确认是**可重入**的 RLock，而不是碰巧含 "RLock" 字样。
+    # threading.RLock 是工厂函数，返回 _thread.RLock 实例；
+    # 普通 Lock 则是 _thread.lock。两者类型名不同。
+    check("生产代码确实把 self._lock 设成了 threading.RLock()",
+          "self._lock = threading.RLock()" in init_src,
+          init_src[:200].replace("\n", " "))
+    # 顺带验证 RLock 确实可重入（同一线程可再次 acquire）——
+    # 这是「嵌套调用不死锁」的前提。
+    probe = threading.RLock()
+    probe.acquire()
+    reentrant = probe.acquire(blocking=False)
+    if reentrant:
+        probe.release()
+    probe.release()
+    check("RLock 确实可重入（同一线程能再次 acquire）", reentrant)
     check("嵌套调用无异常", not err3, str(err3))
 
     # 【2026-10-22 加固】原来只测「不死锁」，没测「锁真的互斥」。
@@ -365,8 +396,8 @@ def main() -> int:
                 pass
             time.sleep(0.005)
 
-    tp = [threading.Thread(target=probe) for _ in range(2)]
-    ts3b = threading.Thread(target=switcher3b)
+    tp = [threading.Thread(target=probe, daemon=True) for _ in range(2)]
+    ts3b = threading.Thread(target=switcher3b, daemon=True)
     for t in tp + [ts3b]:
         t.start()
     ts3b.join(timeout=10)
@@ -412,6 +443,46 @@ def main() -> int:
           "ThreadPoolExecutor" in csrc and "_send_one" in csrc)
     check("coordinated_send 的 marks 带 send_at_ms（指标口径字段）",
           "send_at_ms" in csrc)
+
+    # ----------------------------------------------------------------
+    # 【2026-10-22 review 修正】下面三条守护「锁内解析」的三件事：
+    #   ① t0 必须在锁内采样（等锁时间不该算进 I/O 耗时）
+    #   ② device_id 必须在锁内取（切档瞬间不能用旧站号）
+    #   ③ 档案派生的方法必须整体持锁（地址表与客户端同源）
+    # 这些是「位置关系」，用源码检查最直接。
+    timed_src = inspect.getsource(mc.ModbusDeviceClient._timed)
+    lock_at = timed_src.find("with self._lock:")
+    t0_at = timed_src.find("t0 = time.perf_counter()")
+    check("t0 在锁内采样（等锁时间不计入 I/O 耗时指标）",
+          lock_at >= 0 and t0_at > lock_at,
+          f"lock@{lock_at} t0@{t0_at}")
+    dev_at = timed_src.find('kwargs["device_id"] = self._slave_id')
+    check("device_id 在锁内解析（切档瞬间不会用旧站号）",
+          lock_at >= 0 and dev_at > lock_at,
+          f"lock@{lock_at} device_id@{dev_at}")
+
+    # 调用点不应该再自己写 device_id=self._slave_id ——
+    # 那样实参又回到锁外求值了。
+    all_src = inspect.getsource(mc.ModbusDeviceClient)
+    timed_body = all_src[all_src.find("def _timed"):]
+    timed_body = timed_body[:timed_body.find("\n    def ")]
+    outer = all_src.replace(timed_body, "")
+    stale_dev = re.findall(r"device_id=(?:self|cli)\._slave_id", outer)
+    check("调用点不再自己传 device_id（由 _timed 锁内填）",
+          not stale_dev, str(stale_dev[:2]))
+
+    # 档案派生的方法必须整体持锁 ——
+    # 否则「旧地址 + 新客户端」会静默读到错数据。
+    import functools as _ft
+    for _name in ("read_sensors", "read_joints", "read_motion",
+                  "read_material_arrived", "read_register_named",
+                  "read_coil_named", "write_coil_named",
+                  "write_register_named"):
+        _fn = getattr(mc.ModbusDeviceClient, _name, None)
+        check(f"{_name} 整体持锁（地址表与客户端同源）",
+              _fn is not None and hasattr(_fn, "__wrapped__"),
+              "没挂 @_profile_atomic")
+
     # 【2026-10-22】检查**其他测试文件**里的桩也同步了新契约。
     # 原来的检查只看 ModbusDeviceClient 类本身，
     # 所以 test_coordinated.py 的桩停留在旧写法
@@ -470,8 +541,8 @@ def main() -> int:
                 pass
             time.sleep(0.008)
 
-    t6 = [threading.Thread(target=reader6) for _ in range(2)]
-    t6.append(threading.Thread(target=switcher6))
+    t6 = [threading.Thread(target=reader6, daemon=True) for _ in range(2)]
+    t6.append(threading.Thread(target=switcher6, daemon=True))
     for t in t6:
         t.start()
     time.sleep(1.5)
