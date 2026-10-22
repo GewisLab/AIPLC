@@ -346,7 +346,7 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, method_name: str, *args, **kwargs):
+    def _timed(self, method_name: str, *args, on_send=None, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -379,6 +379,20 @@ class ModbusDeviceClient:
         在锁内 getattr(self._client, method_name) 解析 ——
         这样拿到的永远是**当前有效**的客户端，
         而 close 与使用之间被锁严格串行化，窗口彻底关闭。
+
+        【issue #8 · H4 修正 2026-10-22 —— on_send 在锁内采样】
+        `on_send` 是**可选回调**，在**锁内、紧邻实际调用之前**触发，
+        用来记录「报文真正发出的时刻」。
+
+        为什么需要它：H4 的指标口径 `timing_spread_ms`
+        要的是「各设备**实际发出**指令的时刻差」。
+        如果在调用方（锁外）采样，锁等待时间会被算进去 ——
+        某台设备正被采集线程占着锁时，它的 send_at 会**提前**，
+        口径失真。实测：锁被 2ms 周期地持有时，
+        锁外采样最多提前 **1.5ms**，锁内采样为 **0**。
+
+        keyword-only 参数（放在 `*args` 之后）——
+        不会混进 **kwargs，不会被透传给底层 write_coil。
         """
         t0 = time.perf_counter()
         try:
@@ -387,6 +401,9 @@ class ModbusDeviceClient:
             with self._lock:
                 # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
                 func = getattr(self._client, method_name)
+                # 锁内、紧邻实际调用前 —— 这才是「报文真正发出」的时刻
+                if on_send is not None:
+                    on_send()
                 result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000

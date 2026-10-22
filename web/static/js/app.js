@@ -611,7 +611,15 @@ function devMsg(text, ok, auto) {
      devMsgClear(true) 只清自动类，手动类留着。 */
   devMsg._autoFlag = (auto === true);
   if(ok){
-    devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+    devMsg._t = setTimeout(() => {
+      el.className = 'dev-msg';
+      /* 【review 修正 2026-10-22】成功提示 5 秒后自动隐藏时，
+         必须**同步隐藏「关闭提示」按钮** ——
+         否则提示条没了、按钮还杵在那儿，
+         变成一个点了没反应的死元素。
+         （失败提示不会走到这里：失败态不设自动隐藏定时器。） */
+      _syncDevMsgClose();
+    }, 5000);
   }
 }
 
