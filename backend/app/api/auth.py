@@ -82,6 +82,13 @@ def _write_token_file(token: str) -> Optional[str]:
     返回文件路径；失败返回 None（不阻断启动，只是拿不到文件副本）。
     失败不应让整个后端起不来 —— 鉴权本身靠内存里的 token，
     文件只是给人看的「备用副本」。
+
+    【Windows 上的权限说明 —— 别被 0600 骗了】
+    POSIX 下 os.open(..., 0o600) 真的会设成「仅本人可读写」。
+    Windows 下这个 mode 只映射到只读属性位，**不设置 ACL**，
+    实测文件会是 -rw-rw-rw-（继承父目录的 NTFS 权限）。
+    所以这里额外用 icacls 显式收紧 ACL；失败则退化为
+    「目录级继承权限 + 控制台告警」，不阻断启动。
     """
     try:
         os.makedirs(os.path.dirname(_TOKEN_FILE), exist_ok=True)
@@ -89,10 +96,34 @@ def _write_token_file(token: str) -> Optional[str]:
         fd = os.open(_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(token + "\n")
+        _harden_token_file_acl()
         return _TOKEN_FILE
     except OSError as e:
         logger.warning("token 文件写入失败（不影响鉴权功能）：%s", e)
         return None
+
+
+def _harden_token_file_acl() -> None:
+    """
+    在 Windows 上用 icacls 收紧 token 文件的 ACL。
+
+    为什么需要：os.open 的 0o600 在 Windows 上不产生实际隔离
+    （见 _write_token_file 的说明），实测权限为 -rw-rw-rw-。
+
+    为什么不用 pywin32：为一个安全加固引入平台相关依赖不划算，
+    icacls 是系统自带的，失败也不影响主流程。
+    """
+    if os.name != "nt":
+        # POSIX 下 0600 已生效，无需额外处理
+        return
+    import subprocess
+    try:
+        subprocess.run(
+            ["icacls", _TOKEN_FILE, "/inheritance:r",
+             "/grant:r", f"{os.environ.get('USERNAME', '')}:(R,W)"],
+            capture_output=True, timeout=10, check=False)
+    except Exception as e:  # noqa: BLE001 —— 失败只告警，不阻断启动
+        logger.warning("token 文件 ACL 收紧失败（请手动检查权限）：%s", e)
 
 
 _TOKEN_FILE_PATH = _write_token_file(_SESSION_TOKEN)

@@ -3021,7 +3021,14 @@ token 走查询参数（浏览器 WS API 不能自定义请求头，前端早已
 **3. token 强度与泄露面**
 
 - `token_urlsafe(12)` → `token_urlsafe(32)`（96 bit → 256 bit，43 字符）
-- **停止明文打印**，改为写入 `~/.aiplc/session_token`（0600 权限）
+- **停止明文打印**，改为写入 `~/.aiplc/session_token`
+
+**Windows 权限的坑（实测）**：`os.open(..., 0o600)` 在 POSIX 下真的
+「仅本人可读写」，但在 Windows 下**只映射到只读属性位、不设置 ACL**，
+实测权限是 `-rw-rw-rw-`。所以额外调用 `icacls /inheritance:r /grant:r`
+显式收紧，实测 `icacls` 输出只剩当前用户一条授权。
+（`stat.filemode()` 在 Windows 上不反映 ACL，看到 rw-rw-rw- 属正常，
+以 `icacls` 输出为准。）
 
 **4. 首页 token 注入按来源区分（issue 未提，但更致命）**
 
