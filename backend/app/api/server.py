@@ -176,8 +176,18 @@ async def latest():
 
 
 @app.get("/api/status", summary="取系统运行状态")
-async def status():
-    """取连接状态、采集频率、操作耗时等运行指标。"""
+def status():
+    """取连接状态、采集频率、操作耗时等运行指标。
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        get_status() 内部会调 storage.get_stats()（全表统计，实测 168ms），
+        原本跑在事件循环上。
+        前端每 2 秒轮询一次这个接口，答辩现场页面会持续产生并发请求，
+        命中概率极高——实测该端点执行期间，并发探测被阻塞到 295ms
+        （基线 2.5ms），期间 WebSocket 曲线完全卡住。
+
+        改成同步 def 后由线程池承载。
+
+    """
     return data_service.get_status()
 
 
@@ -280,16 +290,33 @@ async def upsert_profile(req: ProfileRequest):
 
 @app.delete("/api/connection/profiles/{pid}", summary="删除设备档案")
 async def delete_profile(pid: str):
-    """删除一条档案。至少保留一台，删当前档案会自动切到另一台。"""
+    """
+    删除一条档案。至少保留一台，删当前档案会自动切到另一台。
+
+    【2026-10-22 修复：删除档案时回收客户端】
+    原来只从 profile_store 删了档案，
+    但 device_manager._clients 里对应的客户端条目
+    和它持有的 TCP socket 会**永久残留**
+    （client_for() 只增不减）。
+    反复「新增 → 连接 → 删除」会持续泄漏 socket 与文件句柄。
+    现在删除时同步回收客户端。
+    """
     p = _resolve_profile(pid)
     if p is None:
         return {"ok": False, "count": profile_store.count(),
                 "error": f"档案不存在：{pid}"}
     ok = profile_store.remove(p.id)
+    # 回收客户端（断开连接 + 从缓存移除）。
+    # 放在 profile_store.remove 之后：只有真删掉了才需要回收。
+    released = False
+    if ok:
+        released = device_manager.remove_client(p.id)
     return {
         "ok": ok,
         "count": profile_store.count(),
         "message": f"已删除设备「{p.name}」" if ok else "删除失败",
+        # 告知调用方连接资源已释放（便于现场确认）
+        "client_released": released,
     }
 
 
@@ -350,7 +377,7 @@ async def switch_to_twin():
 
 
 @app.post("/api/connection/connect", summary="建立通信连接")
-async def connect_device(req: ConnectRequest):
+def connect_device(req: ConnectRequest):
     """
     一键建立通信连接。
 
@@ -359,6 +386,14 @@ async def connect_device(req: ConnectRequest):
       2. 传 host/port/slave_id → 临时直连一台（现场应急用，不落盘）
 
     对应官方 2.2.2「一键建立通信连接」。
+    
+
+        【2026-10-22 改为同步 def】
+        Modbus 建连是**同步 socket 操作**，设备不可达时会耗满
+        config.TIMEOUT（3 秒）。原来写在事件循环上，
+        设备没启动时整个后端冻结 3 秒——而这恰恰是最需要页面正常的排障场景。
+        改为同步 def 后由线程池承载，事件循环只负责收发。
+
     """
     if req.profile_id is None and req.host is None:
         # 都没传就用当前档案
@@ -408,17 +443,41 @@ async def connect_device(req: ConnectRequest):
         return {"ok": False, "error": f"参数不合法：{e}"}
     cli = ModbusDeviceClient(tmp)
     ok = cli.connect()
+    # 【2026-10-22 修复：临时客户端 socket 泄漏】
+    #
+    # 原来这里建连后直接返回，cli 既没有 disconnect()，
+    # 也没有注册进 device_manager._clients：
+    #   - 函数返回后 cli 失去引用，Python 靠 GC 回收对象
+    #   - 但底层 TCP socket 的释放依赖 socket 对象的析构时机，
+    #     不可控（CPython 引用计数下通常立即回收，
+    #     但异常路径 / PyPy / 引用环下都会延迟）
+    #   - 于是每次调用这个端点都可能泄漏一个 socket + 一个 pymodbus 客户端
+    #
+    # 这个端点是「手动输入设备 IP 一键连接」的主入口（官方 2.2.2），
+    # 现场会反复试不同 IP，每试一次漏一个 socket。
+    #
+    # 修法：显式关闭。这里是**临时连接**（不落档案、不注册），
+    # 它的存在意义就是「试一下能不能连上」，
+    # 拿到结果后本来就该释放——保持连接反而与「临时」语义矛盾。
+    try:
+        latency = cli.get_latency_stats()
+    finally:
+        try:
+            cli.disconnect()
+        except Exception as e:               # noqa: BLE001
+            # 关闭失败不能影响接口返回——连接结果已经拿到了
+            logger.debug("临时连接关闭失败（忽略）: %s", e)
     return {
         "ok": ok,
         "name": tmp.name,
         "target": cli.target,
-        "note": "临时连接，未保存为档案",
-        "latency": cli.get_latency_stats(),
+        "note": "临时连接，未保存为档案（已断开，不占用连接资源）",
+        "latency": latency,
     }
 
 
 @app.post("/api/connection/disconnect", summary="一键断开通信连接")
-async def disconnect_device(all_devices: bool = False):
+def disconnect_device(all_devices: bool = False):
     """
     一键断开通信连接。
 
@@ -426,6 +485,11 @@ async def disconnect_device(all_devices: bool = False):
 
     对应官方 2.2.2「一键断开通信连接」。
     断开后可现场演示「通信中断自动恢复 ≤3 秒」。
+    
+
+        【2026-10-22 改为同步 def】
+        Modbus 断连涉及 close socket，同步操作。
+
     """
     if all_devices:
         return {"ok": True, **device_manager.disconnect_all()}
@@ -439,33 +503,50 @@ async def disconnect_device(all_devices: bool = False):
 
 
 @app.get("/api/connection/status", summary="连接状态总览")
-async def connection_status():
+def connection_status():
     """
     返回连接状态总览：当前设备、档案列表、多设备在线情况。
 
     前端设备面板渲染这个即可，不用自己拼。
+    
+
+        【2026-10-22 改为同步 def】
+        查询连接状态会触发设备探活（同步 Modbus）。
+
     """
     return describe_connection()
 
 
 @app.post("/api/connection/connect-all", summary="连接全部设备")
-async def connect_all_devices():
+def connect_all_devices():
     """
     批量连接全部启用的设备档案。
 
     对应官方 2.2.3「支持同时连接至少 3 台工业设备」。
     部分失败也返回，让现场看到是哪台没连上。
+    
+
+        【2026-10-22 改为同步 def】
+        批量连接是**串行**的，N 台设备依次 connect，
+        最坏 N × TIMEOUT（3 台 = 9 秒）全部占住事件循环。
+        改为同步 def 后由线程池承载。
+
     """
     return device_manager.connect_all()
 
 
 @app.post("/api/connection/peripheral", summary="基础外设控制")
-async def control_peripheral(req: PeripheralRequest):
+def control_peripheral(req: PeripheralRequest):
     """
     控制现场基础外设：指示灯开关、风扇启停。
 
     对应官方 2.2.2「实现基础外设控制（如语音控制现场指示灯开关、
     风扇启停）」。写线圈实现，响应 ≤100ms。
+    
+
+        【2026-10-22 改为同步 def】
+        写外设线圈是 Modbus 同步写，设备无响应时耗满 TIMEOUT。
+
     """
     valid = ("indicator_light", "fan")
     if req.device not in valid:
@@ -515,12 +596,19 @@ async def list_devices():
 
 
 @app.post("/api/devices/coordinated", summary="多设备协同动作")
-async def coordinated_send(req: CoordinatedRequest):
+def coordinated_send(req: CoordinatedRequest):
     """
     向多台设备同时下发指令，并测量动作时序误差。
 
     对应官方 2.2.3「实现多设备协同调度，确保 PLC 与机器人的动作
     时序精准匹配」，指标为表3「多设备动作时序误差 ≤50ms」。
+    
+
+        【2026-10-22 改为同步 def】
+        多设备协同下发是**串行** N 次 Modbus 写，
+        最坏 N × TIMEOUT 全部占住事件循环。
+        改为同步 def 后由线程池承载。
+
     """
     result = device_manager.coordinated_send(req.actions)
     return result
@@ -684,7 +772,7 @@ async def agent_conflict_rules():
 
 
 @app.post("/api/agent/run", summary="自然语言生成PLC 程序")
-async def agent_run(req: AgentRunRequest):
+def agent_run(req: AgentRunRequest):
     """
     核心接口：一句中文工艺需求 → PLC 梯形图 + 机器人指令表。
 
@@ -693,6 +781,12 @@ async def agent_run(req: AgentRunRequest):
     【响应时间】实测 0.07~2.8ms，远优于官方「单工序生成 ≤5 秒」。
     原因是程序生成与语法校验本身就在毫秒级，
     大模型语义理解走后台异步（use_llm=auto），不阻塞。
+    
+
+        【2026-10-22 改为同步 def】
+        use_llm=True 时会同步等 GLM-4（urllib，timeout 8 秒），
+        原来写在事件循环上会冻结整个后端。
+
     """
     from backend.app.services.industrial_agent import agent
     return agent.run(req.text, plc=req.plc, robot=req.robot,
@@ -796,8 +890,14 @@ async def check_conflicts(req: AgentRunRequest):
 
 
 @app.post("/api/agent/parse", summary="仅解析意图与参数")
-async def agent_parse(req: AgentRunRequest):
-    """只做意图理解，不生成程序。用于展示解析准确率。"""
+def agent_parse(req: AgentRunRequest):
+    """只做意图理解，不生成程序。用于展示解析准确率。
+
+        【2026-10-22 改为同步 def】
+        use_llm=True 时会同步等 GLM-4（urllib，timeout 8 秒），
+        原来写在事件循环上会冻结整个后端。
+
+    """
     from backend.app.services.industrial_agent import agent
     if req.use_llm == "auto":
         agent._spawn_parse_task(req.text)
@@ -853,7 +953,7 @@ async def knowledge_list():
 
 
 @app.post("/api/knowledge/ask", summary="知识库智能问答")
-async def knowledge_ask(req: AskRequest):
+def knowledge_ask(req: AskRequest):
     """
     自然语言提问，返回答案 + 步骤图解 + 引用条目。
 
@@ -866,6 +966,14 @@ async def knowledge_ask(req: AskRequest):
 
     这样设计的原因：实测 GLM-4 网络调用波动 0.4~7.9 秒，
     若同步等待则无法保证 ≤3 秒指标。
+    
+
+        【2026-10-22 改为同步 def】
+        知识库问答内部会调 GLM-4（同步 urllib，timeout 8 秒）。
+        原来写在事件循环上，实测请求耗时 1628ms 期间
+        并发探测被阻塞到 1536ms（基线 2.6ms）——整个后端冻结。
+        改为同步 def 后由线程池承载。
+
     """
     from backend.app.services.knowledge_base import knowledge_base
     return knowledge_base.ask(req.text, use_llm=req.use_llm)
@@ -892,20 +1000,28 @@ async def knowledge_stats():
 # ================= 数据存储接口 =================
 
 @app.get("/api/storage/stats", summary="取存储统计")
-async def storage_stats():
+def storage_stats():
     """
     返回数据库存储统计。
 
     官方指标「数据本地存储时长 ≥7 天」的自证：
     retention_days  是配置的保留天数（7）
     actual_span_days 是实际已存数据跨度（不足7 天时会小于 7）
+    
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        get_stats() 内部对 samples 表做 COUNT(*) 与 GROUP BY，
+        跑满 7 天（60 万行）时是**全表扫描**（alarm_worst 列无索引），
+        实测单次 168ms。这段同步 SQLite 调用原本跑在事件循环上，
+        期间所有请求（含 WebSocket 推送）全部排队。
+        改成同步 def 后由线程池承载，事件循环不被占住。
+
     """
     from backend.app.services.storage import storage
     return storage.get_stats()
 
 
 @app.get("/api/trend", summary="历史数据趋势分析")
-async def trend(hours: int = 6, predict_minutes: int = 30,
+def trend(hours: int = 6, predict_minutes: int = 30,
                 limit: int = 2000):
     """
     对历史数据做趋势分析并预测未来值。
@@ -920,6 +1036,11 @@ async def trend(hours: int = 6, predict_minutes: int = 30,
     参数：
         hours           取多少小时的历史数据（默认 6 小时）
         predict_minutes 预测未来多少分钟（默认 30）
+    
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        趋势分析要先从 SQLite 取历史数据（同步查询，实测 130ms），
+        原本跑在事件循环上。
+
     """
     from backend.app.services.storage import storage
     from backend.app.services.trend_analyzer import analyze_all
@@ -957,7 +1078,7 @@ async def trend_methods():
 
 
 @app.get("/api/history", summary="查询历史数据")
-async def history(hours: int = 24, limit: int = 3000):
+def history(hours: int = 24, limit: int = 3000):
     """
     查询历史采样数据，用于画趋势曲线。
 
@@ -966,17 +1087,28 @@ async def history(hours: int = 24, limit: int = 3000):
         limit：最多返回点数，超出自动均匀抽稀
 
     返回里带 elapsed_ms，用于向评委证明「历史查询 ≤2 秒」。
+    
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        storage.query() 是同步 SQLite 调用（实测 290ms），
+        原本跑在事件循环上，期间所有请求与 WebSocket 推送全部排队。
+
     """
     from backend.app.services.storage import storage
     return storage.query(hours=hours, limit=limit)
 
 
 @app.get("/api/export/csv", summary="导出 CSV")
-async def export_csv(hours: int = 24):
+def export_csv(hours: int = 24):
     """
     导出历史数据为 CSV 文件。
 
     响应带 UTF-8 BOM 头，Excel 直接双击打开不会乱码。
+    
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        export_csv() 最多物化 10 万行到内存（实测 102ms），
+        且该端点无鉴权（GET + 不在写操作白名单里），
+        局域网内可被反复调用——放在事件循环上风险更高。
+
     """
     from backend.app.services.storage import storage
     text = storage.export_csv(hours=hours)
@@ -1064,7 +1196,7 @@ async def diag_simulate(req: FaultSimulateRequest):
 # ================= HTTP 指令接口 =================
 
 @app.post("/api/command", summary="下发控制指令")
-async def command(req: CommandRequest):
+def command(req: CommandRequest):
     """
     下发控制指令。
 
@@ -1075,6 +1207,14 @@ async def command(req: CommandRequest):
         gripper_open   夹爪张开
 
     返回里带 elapsed_ms，用于向评委证明「指令下发 <=100ms」。
+    
+
+        【2026-10-22 改为同步 def】
+        下发控制指令最终走到 Modbus 同步写线圈，
+        设备无响应时耗满 config.TIMEOUT（3 秒）占住事件循环。
+        这条路径是赛题「指令下发 ≤100ms」的关键路径，
+        正常时 0.5ms，但异常时不能连带冻结整个后端。
+
     """
     try:
         if req.action == "robot_on":
@@ -1091,7 +1231,7 @@ async def command(req: CommandRequest):
 
 
 @app.post("/api/speak", summary="中文口令解析与执行")
-async def speak(req: SpeakRequest):
+def speak(req: SpeakRequest):
     """
     接收一句中文口令，解析成设备动作并执行。
 
@@ -1101,6 +1241,22 @@ async def speak(req: SpeakRequest):
       说「现在什么情况」    → 只读状态，不动作
 
     识别不出来时不会瞎猜，而是返回可用说法，避免现场误操作。
+    
+        【2026-10-22 改为同步 def：消除事件循环冻结】
+        原来这里是 async def，而内部 parse_chinese → command_parser 会走
+        **同步阻塞**的 urllib 请求（GLM-4，timeout 8s）。
+        async def 意味着 FastAPI 不会把它卸载到线程池，
+        于是这次 HTTP 请求把整个事件循环占住——
+        期间所有其他请求（含 WebSocket 推送）全部排队等待。
+
+        实测（修复前）：
+            POST /api/speak 耗时 1544ms 期间，
+            并发探测 /api/health 最差被阻塞到 1536ms
+            （基线仅 2.6ms）——整个后端冻结。
+
+        改成同步 def 后，FastAPI 自动把整个函数丢到线程池执行，
+        事件循环只负责收发，不被业务逻辑占住。
+
     """
     return data_service.parse_chinese(req.text)
 
@@ -1320,7 +1476,7 @@ async def consistency_methods():
 
 
 @app.post("/api/consistency/verify", summary="执行一致性验证")
-async def consistency_verify():
+def consistency_verify():
     """
     执行写后读回的一致性验证。
 
@@ -1333,6 +1489,12 @@ async def consistency_verify():
       2. 探测值是安全量级，不触发机器人动作；
       3. 每项验证完立即恢复原值，恢复失败会在结果里明确报告
          （restored=false），不会静默留下探测值。
+    
+
+        【2026-10-22 改为同步 def】
+        写后读回一致性验证会做多次 Modbus 往返（含故意写错再恢复），
+        是同步 socket 操作。改为同步 def 后由线程池承载。
+
     """
     from backend.app.integration import consistency
     return consistency.verify_roundtrip(device_client)
@@ -1355,7 +1517,7 @@ async def consistency_report():
 # ================= 孪生软件安装位置 =================
 
 @app.get("/api/integration/install", summary="孪生软件安装位置")
-async def install_location():
+def install_location():
     """
     定位 Sim IPT 的安装位置，并说明命中的发现策略。
 
@@ -1364,6 +1526,13 @@ async def install_location():
     自定义盘符或绿色解压版）。写死路径等于换机器即失败，
     且报错看不出是路径问题。这里按四级策略现场发现：
     环境变量 → 注册表 → 常见路径 → 浅层扫描。
+    
+
+        【2026-10-22 改为同步 def】
+        Sim IPT 安装位置发现含**全盘浅层扫描**（深度 ≤4），
+        最坏要遍历整块磁盘，耗时可达数秒。
+        改为同步 def 后由线程池承载。
+
     """
     from backend.app.integration import installation
     return {

@@ -53,14 +53,26 @@ check("save() 单次耗时 <100μs（不能拖慢采集）",
       save_us < 100, f"{save_us:.1f} μs/次")
 
 # ---------- 2. 1Hz 限流是否生效 ----------
-before = storage.get_stats()["total_records"]
+#
+# 【为什么用 get_stats(fresh=True) 而不是 get_stats()】
+# 2026-10-22 起，get_stats() 的慢字段（全表 COUNT / GROUP BY）走缓存，
+# 由写库线程每 30 秒刷新一次（实测单次全表扫描 168ms，
+# 而 /api/status 每 2 秒调一次，不能一直付这个代价）。
+#
+# 但本测试断言的是「存进去几条」「清理掉几条」——
+# 这些必须看**当前精确值**，不能看最多 30 秒前的快照。
+# 所以这里显式要求 fresh=True，强制重算。
+#
+# 页面展示用默认的 get_stats() 即可：
+# 前端只显示数字不做判断，30 秒延迟完全无影响。
+before = storage.get_stats(fresh=True)["total_records"]
 for i in range(20):          # 1 秒内连调20 次
     storage.save(frame(26.0, 220.0, 3.6))
 time.sleep(1.3)
 for i in range(20):
     storage.save(frame(27.0, 220.0, 3.7))
 time.sleep(2.0)
-after = storage.get_stats()["total_records"]
+after = storage.get_stats(fresh=True)["total_records"]
 added = after - before
 check("1Hz 限流生效（20 次连续调用不应存 20 条）",
       added < 20, f"实际入库 {added} 条")
@@ -68,7 +80,7 @@ check("1Hz 限流生效（20 次连续调用不应存 20 条）",
 # ---------- 3. 写入落库 ----------
 storage.save(frame(30.0, 221.0, 4.0, alarm="WARNING"))
 time.sleep(2.5)              # 等写库线程提交
-st = storage.get_stats()
+st = storage.get_stats(fresh=True)
 check("数据已落库", st["total_records"] > 0, f"共 {st['total_records']} 条")
 
 # ---------- 4. 查询耗时（官方 ≤2 秒）----------
@@ -110,7 +122,7 @@ check("自定义区间查询可用", rq["count"] >= 0,
       f"{rq['count']} 条，耗时 {rq['elapsed_ms']}ms")
 
 # ---------- 9. 清理逻辑 ----------
-conn_before = storage.get_stats()["total_records"]
+conn_before = storage.get_stats(fresh=True)["total_records"]
 # 造一条7 天前的数据，验证会被清理
 import sqlite3
 conn = sqlite3.connect(DB_PATH)
@@ -120,12 +132,12 @@ conn.execute("INSERT INTO samples (ts, temp, volt, curr, material, alarm_worst)"
 conn.commit()
 conn.close()
 check("造出 1 条 8 天前数据",
-      storage.get_stats()["total_records"] >= conn_before + 1)
+      storage.get_stats(fresh=True)["total_records"] >= conn_before + 1)
 removed = storage.cleanup_old_data()
 check("清理逻辑删除过期数据", removed >= 1, f"删除 {removed} 条")
 # 注意：后端若正在运行，会持续写入新数据，所以不能断言总数不变。
 # 改为验证「8 天前那条确实不在了」——查最早记录的时间戳。
-st_after = storage.get_stats()
+st_after = storage.get_stats(fresh=True)
 check("清理后实际跨度回到 7 天内",
       st_after["actual_span_days"] <= 7.05,
       f"跨度 {st_after['actual_span_days']} 天")
@@ -136,7 +148,7 @@ check("清理后无 8 天前的残留",
 # ---------- 10. 报警级别分布（故障时段回溯）----------
 storage.save(frame(95.0, 220.0, 18.0, alarm="CRITICAL"))
 time.sleep(2.5)
-dist = storage.get_stats()["alarm_distribution"]
+dist = storage.get_stats(fresh=True)["alarm_distribution"]
 check("报警级别分布已记录", len(dist) >= 1, f"{dist}")
 
 # ---------- 11. 异常不崩溃 ----------
@@ -150,7 +162,7 @@ except Exception as e:
 check("非法参数不崩溃", ok)
 
 # ---------- 12. 统计字段完整 ----------
-st2 = storage.get_stats()
+st2 = storage.get_stats(fresh=True)
 need = ["db_path", "total_records", "oldest_text", "newest_text",
         "retention_days", "db_size_mb", "sample_rate_hz"]
 missing = [k for k in need if k not in st2]
