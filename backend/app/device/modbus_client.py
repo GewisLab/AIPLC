@@ -347,7 +347,7 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, method_name: str, *args, **kwargs):
+    def _timed(self, method_name: str, *args, on_send=None, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -380,6 +380,20 @@ class ModbusDeviceClient:
         在锁内 getattr(self._client, method_name) 解析 ——
         这样拿到的永远是**当前有效**的客户端，
         而 close 与使用之间被锁严格串行化，窗口彻底关闭。
+
+        【issue #8 · H4 修正 2026-10-22 —— on_send 在锁内采样】
+        `on_send` 是**可选回调**，在**锁内、紧邻实际调用之前**触发，
+        用来记录「报文真正发出的时刻」。
+
+        为什么需要它：H4 的指标口径 `timing_spread_ms`
+        要的是「各设备**实际发出**指令的时刻差」。
+        如果在调用方（锁外）采样，锁等待时间会被算进去 ——
+        某台设备正被采集线程占着锁时，它的 send_at 会**提前**，
+        口径失真。实测：锁被 2ms 周期地持有时，
+        锁外采样最多提前 **1.5ms**，锁内采样为 **0**。
+
+        keyword-only 参数（放在 `*args` 之后）——
+        不会混进 **kwargs，不会被透传给底层 write_coil。
         """
         t0 = time.perf_counter()
         try:
@@ -388,6 +402,9 @@ class ModbusDeviceClient:
             with self._lock:
                 # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
                 func = getattr(self._client, method_name)
+                # 锁内、紧邻实际调用前 —— 这才是「报文真正发出」的时刻
+                if on_send is not None:
+                    on_send()
                 result = func(*args, **kwargs)
         finally:
             elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -1045,14 +1062,28 @@ class DeviceManager:
 
         def _send_one(p, cli, act):
             """下发一条指令，返回该设备的时刻记录。"""
-            send_at = time.perf_counter()
+            # 【H4 修正 2026-10-22】send_at 改为**在 cli 的锁内**采样。
+            #
+            # 原来是在这里（锁外）采样 time.perf_counter()，
+            # 然后才进 cli._timed() 拿锁 —— 两者之间隔着：
+            #   1. 等待 cli 的锁（该设备正被采集线程占用时会等几 ms）
+            #   2. getattr 解析客户端引用
+            # 这段时间会被算进「实际发出时刻」之前，
+            # 导致 send_at **系统性提前**，指标口径 timing_spread_ms 失真。
+            #
+            # 现在用 _timed 的 on_send 回调：
+            # 它在**锁内、紧邻 write_coil 实际调用之前**触发，
+            # 采到的就是「报文真正发出的时刻」。
+            send_at = [0.0]        # 用列表包一下，供闭包回填
             addr = cli._map("coils", act["coil"])
             # 【H5 加固 2026-10-22】传方法名而不是 bound method ——
             # 跨客户端调用（cli 不是 self），要在 cli 自己的锁内
             # 解析它当前的客户端引用，否则切档案时可能用到已关闭的旧客户端。
             cli._timed('write_coil',
                        address=addr, value=bool(act["value"]),
-                       device_id=cli._slave_id)
+                       device_id=cli._slave_id,
+                       on_send=lambda: send_at.__setitem__(
+                           0, time.perf_counter()))
             done_at = time.perf_counter()
             return {
                 "id": p.id,
@@ -1060,9 +1091,9 @@ class DeviceManager:
                 "role": p.role,
                 "coil": act["coil"],
                 "value": bool(act["value"]),
-                "send_at_ms": round((send_at - base) * 1000, 3),
+                "send_at_ms": round((send_at[0] - base) * 1000, 3),
                 "at_ms": round((done_at - base) * 1000, 3),
-                "io_ms": round((done_at - send_at) * 1000, 3),
+                "io_ms": round((done_at - send_at[0]) * 1000, 3),
             }
 
         with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:

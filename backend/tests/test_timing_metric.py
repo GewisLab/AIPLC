@@ -75,10 +75,19 @@ class SlowClient:
         这里两种都支持，桩才不会被实现细节绑死：
         - 传字符串 → getattr(self._client, name)(**kw)
         - 传 callable → 直接调用
+
+        【2026-10-22 H4 修正】还要支持 on_send 回调 ——
+        真实实现的 on_send 在**锁内、紧邻实际调用之前**触发，
+        桩也要照做，否则测不出「send_at 是不是在锁内采的」。
         """
+        on_send = kw.pop('on_send', None)
         if isinstance(fn, str):
+            if on_send is not None:
+                on_send()
             getattr(self._client, fn)(**kw)
         else:
+            if on_send is not None:
+                on_send()
             fn(**kw)
 
     def write_coil(self, **kw):
@@ -205,6 +214,57 @@ def main() -> int:
           "设备侧时间戳" in gs.get("metric_limit_note", ""),
           gs.get("metric_limit_note", ""))
     check("统计数值仍正常", gs["timing_max_ms"] == 0.3)
+
+    # --------------------------------------------------------
+    print("\n--- 场景 6：send_at 必须在锁内采样（H4 修正）---")
+    # 【2026-10-22】review 指出：send_at 仍在锁外 / 进入 _timed 之前采样，
+    # 与「实际发出时刻」口径不符。
+    #
+    # 原来的写法：
+    #     send_at = time.perf_counter()      # ← 锁外
+    #     cli._timed('write_coil', ...)      # ← 这里才拿锁
+    #
+    # 两者之间隔着「等 cli 的锁」+「getattr 解析引用」，
+    # 这段时间被算进「实际发出时刻」**之前**，
+    # 导致 send_at 系统性提前，timing_spread_ms 失真。
+    #
+    # 现在用 _timed 的 on_send 回调：它在**锁内、紧邻实际调用前**触发。
+    # 本场景用「on_send 之前故意阻塞 30ms」来区分两种实现：
+    #   锁内采样 → send_at_ms 会**包含**这 30ms（因为采样点在阻塞之后）
+    #   锁外采样 → send_at_ms 不含这 30ms
+    class DelayedClient(SlowClient):
+        """在 on_send 之后、真正写入之前阻塞一段时间。"""
+
+        def __init__(self, profile, io_ms=0.0, delay_ms=30.0):
+            super().__init__(profile, io_ms)
+            self.delay_ms = delay_ms
+
+        def _timed(self, fn, **kw):
+            on_send = kw.pop('on_send', None)
+            # 阻塞放在**采样之前** —— 模拟「等锁 / 准备时间」：
+            #   锁内采样（on_send）→ send_at 在阻塞之后 → send_at_ms ≈ 30
+            #   锁外采样（调用方在进 _timed 前就采）→ send_at 在阻塞之前 → ≈ 0
+            time.sleep(self.delay_ms / 1000.0)
+            if on_send is not None:
+                on_send()
+            if isinstance(fn, str):
+                getattr(self._client, fn)(**kw)
+            else:
+                fn(**kw)
+
+    profiles6 = {"a": FakeProfile("a", "设备A")}
+    clients6 = {"a": DelayedClient(profiles6["a"], io_ms=0, delay_ms=30)}
+    acts6 = [{"profile_id": "a", "coil": "robot_running", "value": True}]
+    r6 = run_coordinated(acts6, profiles6, clients6)
+    devs6 = r6.get("devices") or []
+    if devs6:
+        d6 = devs6[0]
+        check("send_at 在 on_send 回调里采样（锁内、紧邻实际调用）",
+              d6.get("send_at_ms", 0) >= 25.0,
+              f"send_at_ms={d6.get('send_at_ms')}（锁外采样会 <30）")
+    else:
+        check("send_at 在 on_send 回调里采样（锁内、紧邻实际调用）", False,
+              "没拿到设备记录")
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)

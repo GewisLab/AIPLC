@@ -454,6 +454,26 @@ global.fetch = async (url, opts) => {
       console.log('❌ devMsgClear 未定义');
     }
 
+    /* ---- ⑤ 自动隐藏时必须同步隐藏「关闭提示」按钮 ----
+       【review 修正 2026-10-22】成功提示 5 秒后自动隐藏，
+       但原来只改了提示条的 className，**没同步隐藏按钮** ——
+       提示条没了、按钮还杵在那儿，变成点了没反应的死元素。
+
+       这里不等 5 秒（太慢），直接手动触发 devMsg._t 里存的定时器：
+       Node 的 setTimeout 返回 Timeout 对象，调用 ._onTimeout() 可立即执行回调。 */
+    const closeBtn = store['devMsgClose'];
+    devMsg('模拟成功提示', true);       // 成功态 → 会设 5s 自动隐藏定时器
+    const btnVisibleBefore = (closeBtn.style.display || '') !== 'none';
+    if(devMsg._t && typeof devMsg._t._onTimeout === 'function'){
+      devMsg._t._onTimeout();            // 立即执行「5 秒后」的回调
+    }else if(typeof devMsg._t === 'function'){
+      devMsg._t();                       // 兜底：桩把 setTimeout 换成了直接记录函数
+    }
+    const btnVisibleAfter = (closeBtn.style.display || '') !== 'none';
+    console.log(btnVisibleBefore && !btnVisibleAfter
+      ? '✅ 成功提示自动隐藏时，「关闭提示」按钮同步隐藏'
+      : '❌ 按钮显隐未跟随提示条: 前=' + btnVisibleBefore + ' 后=' + btnVisibleAfter);
+
     // 引用检查：防止它再次变成死代码
     const appJs = fs.readFileSync(APP, 'utf8');
     const indexHtml = fs.readFileSync(
