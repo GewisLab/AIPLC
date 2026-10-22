@@ -143,9 +143,20 @@ class DataService:
             cls._instance._started = False
         return cls._instance
 
-    # 单次广播允许的在途发送任务上限。
-    # 超过说明有慢客户端消费不过来，再多就是积压 —— 必须丢，
+    # **在途**发送任务上限（跨广播累计，不是单次广播内的计数）。
+    #
+    # 超过说明有慢客户端消费不过来，再多就是积压 —— 必须限流，
     # 否则内存无限增长，且新订阅者也会被拖慢。
+    #
+    # 【2026-10-22 修正】原来这个数叫 pending，但它是**每次广播从 0 重新计数**的
+    # 循环下标 —— 统计的是「本次广播里第几个订阅者」，
+    # 与本注释宣称的「在途未完成发送任务数」完全不是一回事：
+    #   - 订阅者 > 64 时，第 65 个及以后的会在**每次广播**里被无条件下线，
+    #     与它们是否健康、是否慢无关；
+    #   - 单个慢客户端堆积几百个 future，只要订阅者总数 ≤64 就永远不会触发限流。
+    # 现在改成实例级的 `_pending_sends`（投递 +1、任务完成 -1），
+    # 限流时**跳过本帧**而不是下线订阅者 ——
+    # 「系统忙」不该被当成「客户端坏了」。
     _MAX_PENDING_SENDS = 64
 
     # 单个订阅者的发送超时（秒）。
@@ -175,6 +186,13 @@ class DataService:
         self._stop_flag = threading.Event()
         self._lock = threading.Lock()
         self._thread_alive = False    # 采集线程是否在运行
+
+        # 在途（已投递但未完成）的发送任务数 —— 背压用。
+        # 【2026-10-22】原来是 _broadcast 里的局部变量 pending，
+        # 每次广播重置、从不递减，统计的不是在途任务数（详见 _MAX_PENDING_SENDS）。
+        # 投递时 +1，任务完成（成功/失败/取消）时 -1。
+        self._pending_sends = 0
+        self._pending_lock = threading.Lock()
 
         # 关节角采集状态（限频读取，见 _collect_loop 里的说明）
         self._last_joint_ts = 0.0
@@ -477,29 +495,51 @@ class DataService:
         # 修法：保存 Future，用 add_done_callback 在任务完成时检查异常，
         # 失败就把该订阅者移除。同时加发送超时与在途任务上限，
         # 避免慢客户端把内存吃光。
-        pending = 0
+        # 【issue #8 · H2 修正 2026-10-22 —— 在途任务计数改为实例级】
+        #
+        # 原来这里是 `pending = 0` + 循环内 `pending += 1`，
+        # 每次广播都从 0 重新计数 —— 它统计的是
+        # 「本次广播里第几个订阅者」，而不是注释宣称的「在途未完成发送任务数」：
+        #
+        #   - 订阅者 > 64 时，第 65 个及以后的会在**每次广播**里被无条件下线，
+        #     与它们是否健康、是否慢完全无关；
+        #   - 反过来，单个慢客户端堆积几百个未完成的 future，
+        #     只要订阅者总数 ≤64，这段背压逻辑就永远不会触发 ——
+        #     注释承诺的「避免慢客户端把内存吃光」并没有实现。
+        #
+        # 现在改成实例级的 `_pending_sends`：
+        #   投递 +1、任务完成（成功/失败/取消）-1，是**真实在途数**。
+        # 超过上限时**跳过本帧**，而不是下线订阅者 ——
+        # 「系统忙」不等于「客户端坏了」，不能因为忙就把人踢下线。
+        skipped = 0
         for ws in list(self._subscribers):
+            # ---- 背压：投递**之前**检查在途任务数 ----
+            # 必须在投递前判断：run_coroutine_threadsafe 一旦调用，
+            # 协程就已经进事件循环了，那时再「跳过」也停不下来。
+            with self._pending_lock:
+                if self._pending_sends >= self._MAX_PENDING_SENDS:
+                    skipped += 1
+                    break
+                self._pending_sends += 1
             try:
                 # 包一层 wait_for：慢客户端不会让这个协程永远挂着。
                 # 超时算失败，走下面的 _cleanup 把订阅者摘掉。
                 fut = asyncio.run_coroutine_threadsafe(
                     self._send_with_timeout(ws, frame), loop)
             except Exception as e:                   # noqa: BLE001
-                # 投递本身就失败（事件循环已关闭等）→ 直接移除
+                # 投递本身就失败（事件循环已关闭等）→ 归还计数 + 直接移除
+                with self._pending_lock:
+                    self._pending_sends -= 1
                 self._subscribers.discard(ws)
                 logger.debug("推送投递失败，移除该订阅者：%s", e)
                 continue
 
-            pending += 1
-            if pending > self._MAX_PENDING_SENDS:
-                # 慢客户端堆积过多：先摘掉这个订阅者，不让它拖垮整个广播
-                self._subscribers.discard(ws)
-                logger.warning("发送任务积压超过上限 %d，移除该订阅者",
-                               self._MAX_PENDING_SENDS)
-                continue
-
             def _cleanup(fut, subscriber=ws):
                 """发送任务完成后的清理：失败/取消都要摘掉订阅者。"""
+                # 无论成功失败，在途计数都要减 —— 否则会永久虚高，
+                # 触发不必要的限流。
+                with self._pending_lock:
+                    self._pending_sends -= 1
                 if fut.cancelled():
                     self._subscribers.discard(subscriber)
                     return
@@ -511,7 +551,20 @@ class DataService:
                     self._subscribers.discard(subscriber)
                     logger.debug("推送失败，移除该订阅者")
 
+            # 【附带修正】原来 `continue` 那一支（积压超限）里，
+            # fut 已经投递出去、却没有注册 _cleanup ——
+            # 异常永远不会被检索（Future 悬着，还会打
+            # "Future exception was never retrieved" 警告），
+            # 也不会被取消。
+            # 现在超限时**根本不投递**，不存在悬空的 future；
+            # 而投递成功的每一个 future 都注册了 _cleanup。
             fut.add_done_callback(_cleanup)
+
+        if skipped:
+            logger.warning(
+                "在途发送任务已达上限 %d，本次广播跳过 %d 个订阅者"
+                "（订阅者保留，下一帧重试）",
+                self._MAX_PENDING_SENDS, skipped)
 
     # ================= 对外查询接口 =================
 
