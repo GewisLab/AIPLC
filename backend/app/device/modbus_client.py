@@ -900,6 +900,10 @@ class DeviceManager:
     def __init__(self):
         self._clients: dict[str, ModbusDeviceClient] = {}
         self._lock = threading.Lock()
+        # 【issue #8 · L2 修复 2026-10-21】统计用**独立**的锁。
+        # 统计更新如果抢 _lock，会把「设备列表操作」和「计数」耦合在一起，
+        # 粒度不一致还容易把持锁时间拉长。
+        self._stats_lock = threading.Lock()
         self._stats = {
             "connect_ok": 0,
             "connect_fail": 0,
@@ -932,9 +936,11 @@ class DeviceManager:
             ok = cli.connect()
             ms = round((time.perf_counter() - t0) * 1000, 2)
             if ok:
-                self._stats["connect_ok"] += 1
+                with self._stats_lock:
+                    self._stats["connect_ok"] += 1
             else:
-                self._stats["connect_fail"] += 1
+                with self._stats_lock:
+                    self._stats["connect_fail"] += 1
             results.append({
                 "id": p.id,
                 "name": p.name,
@@ -1081,10 +1087,12 @@ class DeviceManager:
         else:
             spread = 0.0
 
-        self._stats["coordinated_total"] += 1
-        self._stats["timing_errors"].append(round(spread, 3))
-        if len(self._stats["timing_errors"]) > 100:
-            self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
+        # 【issue #8 · L2 修复 2026-10-21】统计更新持锁
+        with self._stats_lock:
+            self._stats["coordinated_total"] += 1
+            self._stats["timing_errors"].append(round(spread, 3))
+            if len(self._stats["timing_errors"]) > 100:
+                self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
 
         logger.info("多设备协同下发 %d 台，时序误差 %.3fms", len(marks), spread)
         return {
@@ -1100,11 +1108,17 @@ class DeviceManager:
 
     def get_stats(self) -> dict:
         """调度统计，供答辩取证。"""
-        errs = self._stats["timing_errors"]
+        # 【issue #8 · L2 修复 2026-10-21】读取也要持锁取快照 ——
+        # 否则可能读到「append 了但还没截断」的中间状态。
+        with self._stats_lock:
+            errs = list(self._stats["timing_errors"])
+            connect_ok = self._stats["connect_ok"]
+            connect_fail = self._stats["connect_fail"]
+            coordinated_total = self._stats["coordinated_total"]
         return {
-            "connect_ok": self._stats["connect_ok"],
-            "connect_fail": self._stats["connect_fail"],
-            "coordinated_total": self._stats["coordinated_total"],
+            "connect_ok": connect_ok,
+            "connect_fail": connect_fail,
+            "coordinated_total": coordinated_total,
             "timing_last_ms": errs[-1] if errs else None,
             "timing_max_ms": max(errs) if errs else None,
             "timing_avg_ms": round(sum(errs) / len(errs), 3) if errs else None,
