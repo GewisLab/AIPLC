@@ -375,7 +375,7 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, method_name: str, *args, on_send=None, **kwargs):
+    def _timed(self, method_name: str, *args, on_send=None, resolve=None, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -433,12 +433,52 @@ class ModbusDeviceClient:
            于是可能拿着**旧站号**去访问**新连接**。
            现在调用点传 device_id=None（或干脆不传），
            由 _timed 在锁内取当前的 self._slave_id。
+
+        【2026-10-22 review 加固 —— resolve：地址等实参也必须在锁内解析】
+        上面两个问题都源于同一件事：**实参在进函数之前就求值了**。
+        device_id 已经改成锁内自动填，但**地址**（address）此前仍是
+        调用方在外面算好的：
+
+            addr = cli._map("coils", act["coil"])   # ← 锁外读档案地址表
+            cli._timed('write_coil', address=addr, ...)
+
+        `_map()` 读的是 `self._profile.address_map` ——
+        切档案时档案与地址表会一起被换掉。于是存在这样的窗口：
+            线程A: 锁外算出 addr（**旧档案**的地址）
+            线程B: switch_profile() → 换档案 → 换连接
+            线程A: 拿锁 → 用**旧地址**写**新连接** → 写到了错误的线圈
+
+        锁挡不住这一下，因为被换掉的是地址表本身。
+        修法：新增 keyword-only 参数 `resolve` ——
+        它是一个**回调**，在**锁内**被调用，返回要合并进 kwargs 的字典。
+        调用方把「怎么算地址」交给 _timed，由它在锁内执行：
+
+            cli._timed('write_coil',
+                       resolve=lambda: {"address": cli._map("coils", act["coil"])},
+                       ...)
+
+        这样地址、站号、客户端引用三者**同源同刻**，
+        不会再出现「旧地址写新连接」。
         """
         t0 = None
         try:
             # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
             # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
             with self._lock:
+                # ⚠️ 顺序很重要：先 resolve（锁内解析地址等实参），
+                # **再**解析客户端引用。
+                # 因为 resolve 里可能会触发档案切换（换档案 → 换连接），
+                # 若先取了 func 再 resolve，拿到的就是**已被换掉的旧客户端**
+                # （socket 已关闭 → SocketClosedError）。
+                # 现在的顺序保证：地址、站号、客户端引用三者同源同刻。
+                #
+                # ⚠️ 地址等实参也要在锁内解析（见上面 resolve 的说明）：
+                # 调用方若在外面算好 address，切档案瞬间就会
+                # 「用旧档案的地址写新连接」。resolve 回调在锁内执行。
+                if resolve is not None:
+                    resolved = resolve()
+                    if resolved:
+                        kwargs.update(resolved)
                 # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
                 func = getattr(self._client, method_name)
                 # ⚠️ 站号也要在锁内取：调用方若写 device_id=self._slave_id，
@@ -1131,13 +1171,31 @@ class DeviceManager:
             # 它在**锁内、紧邻 write_coil 实际调用之前**触发，
             # 采到的就是「报文真正发出的时刻」。
             send_at = [0.0]        # 用列表包一下，供闭包回填
-            addr = cli._map("coils", act["coil"])
+            # 【2026-10-22 review 加固 —— 地址也必须在锁内解析】
+            # 原来这里写的是：
+            #     addr = cli._map("coils", act["coil"])      ← 锁外
+            #     cli._timed('write_coil', address=addr, ...)
+            # `_map()` 读的是 cli._profile.address_map，
+            # 而 switch_profile() 会在锁内把档案连同地址表一起换掉。
+            # 于是切档瞬间会出现：
+            #     线程A: 锁外算出 addr（旧档案的地址）
+            #     线程B: switch_profile() → 换档案 + 换连接
+            #     线程A: 进锁 → 用**旧地址**写**新连接** → 写错线圈
+            # 锁挡不住，因为被换掉的是地址表本身。
+            # 现在把「怎么算地址」交给 _timed，由它在**锁内**执行：
+            # 地址、站号、客户端引用三者同源同刻。
+            #
             # 【H5 加固 2026-10-22】传方法名而不是 bound method ——
             # 跨客户端调用（cli 不是 self），要在 cli 自己的锁内
             # 解析它当前的客户端引用，否则切档案时可能用到已关闭的旧客户端。
+            #
+            # device_id 同样**不显式传** —— 实参会锁外求值；
+            # 传 None 让 _timed 在锁内取 cli 当前的 _slave_id。
             cli._timed('write_coil',
-                       address=addr, value=bool(act["value"]),
-                       device_id=cli._slave_id,
+                       resolve=lambda: {
+                           "address": cli._map("coils", act["coil"])},
+                       value=bool(act["value"]),
+                       device_id=None,
                        on_send=lambda: send_at.__setitem__(
                            0, time.perf_counter()))
             done_at = time.perf_counter()

@@ -79,8 +79,17 @@ class SlowClient:
         【2026-10-22 H4 修正】还要支持 on_send 回调 ——
         真实实现的 on_send 在**锁内、紧邻实际调用之前**触发，
         桩也要照做，否则测不出「send_at 是不是在锁内采的」。
+
+        【2026-10-22 review 加固】还要支持 resolve 回调 ——
+        真实实现的 resolve 在**锁内**被调用，返回的 dict 合并进 kwargs
+        （用于把地址解析搬进锁内，避免「旧地址写新连接」）。
         """
         on_send = kw.pop('on_send', None)
+        resolve = kw.pop('resolve', None)
+        if resolve is not None:
+            extra = resolve()
+            if extra:
+                kw.update(extra)
         if isinstance(fn, str):
             if on_send is not None:
                 on_send()
@@ -241,10 +250,17 @@ def main() -> int:
 
         def _timed(self, fn, **kw):
             on_send = kw.pop('on_send', None)
+            resolve = kw.pop('resolve', None)
             # 阻塞放在**采样之前** —— 模拟「等锁 / 准备时间」：
             #   锁内采样（on_send）→ send_at 在阻塞之后 → send_at_ms ≈ 30
             #   锁外采样（调用方在进 _timed 前就采）→ send_at 在阻塞之前 → ≈ 0
             time.sleep(self.delay_ms / 1000.0)
+            # 【2026-10-22 review 加固】resolve 也要支持 ——
+            # 真实实现里它在锁内、on_send 之前被调用并合并进 kwargs。
+            if resolve is not None:
+                extra = resolve()
+                if extra:
+                    kw.update(extra)
             if on_send is not None:
                 on_send()
             if isinstance(fn, str):

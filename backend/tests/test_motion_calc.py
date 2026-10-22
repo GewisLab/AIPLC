@@ -268,11 +268,18 @@ def worker(idx: int) -> None:
         _errors.append(f"线程{idx}: {e}")
 
 
-threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+# 【2026-10-22 review 修正】daemon=True ——
+# 万一真死锁，进程能退出并报 FAIL，而不是永久挂住。
+threads = [threading.Thread(target=worker, args=(i,), daemon=True)
+           for i in range(4)]
 for t in threads:
     t.start()
 for t in threads:
-    t.join()
+    t.join(timeout=10)
+# join 超时不抛异常，线程还活着就是死锁 —— 必须查 is_alive。
+_alive = [t for t in threads if t.is_alive()]
+check("多线程全部正常退出（否则死锁会被统计成 PASS）",
+      not _alive, f"{len(_alive)} 个线程 join 超时后仍存活")
 check("多线程并发无异常", not _errors, f"错误={_errors}")
 
 # ============================================================
