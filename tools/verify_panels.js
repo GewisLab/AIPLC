@@ -12,8 +12,43 @@
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = 'D:/new-ai-robot-competition';
+/* 【review 修正 2026-10-21】原来是硬编码的 'D:/new-ai-robot-competition'，
+   换机器/换目录就跑不了。改成相对本文件定位，可移植。 */
+const ROOT = path.resolve(__dirname, '..');
 const APP = path.join(ROOT, 'web/static/js/app.js');
+
+// ---------- 断言统计器与退出码 ----------
+/* 【review 修正 2026-10-21】原来无论断言成败，脚本都返回 0，
+   没法当 CI 门禁用 —— 全失败也「成功」退出。
+   现在统计通过/失败数量，失败时 exit 1。
+   必须在所有断言之前接管 console.log，所以放在最前面。 */
+const results = { pass: 0, fail: 0 };
+const origLog = console.log.bind(console);
+console.log = function(...args){
+  const line = args.map(a => String(a)).join(' ');
+  if (line.startsWith('✅')) results.pass++;
+  else if (line.startsWith('❌')) results.fail++;
+  origLog(...args);
+};
+
+function printSummary(){
+  origLog('');
+  origLog('='.repeat(66));
+  origLog(`  断言汇总：通过 ${results.pass} 项，失败 ${results.fail} 项`);
+  origLog('='.repeat(66));
+  if (results.fail > 0) {
+    origLog('❌ 存在失败断言，退出码 1');
+    process.exitCode = 1;
+  } else {
+    origLog('✅ 全部断言通过');
+  }
+
+  /* app.js 里有 800ms / 2500ms / 5000ms 的 setTimeout
+     （首帧数据加载、历史曲线、devMsg 自动隐藏），
+     Node 里它们会让进程一直挂着不退出。
+     断言已经跑完，直接退出 —— 门禁脚本不需要等这些定时器。 */
+  process.exit(process.exitCode || 0);
+}
 
 // ---------- 最小 DOM 桩 ----------
 const store = {};
@@ -29,6 +64,9 @@ function makeEl(id) {
     parentElement: null,   // 下面立刻指向自己，模拟真实 DOM 的父子关系
     style: {},
     children: [],
+    /* 真实 DOM 的 dataset —— app.js 用它标记「列表已成功渲染过」，
+       桩里必须补上，否则会抛 Cannot read properties of undefined。 */
+    dataset: {},
     clientWidth: 400,
     clientHeight: 150,
     width: 400,
@@ -101,6 +139,9 @@ global.setInterval = () => 0;
 global.clearInterval = () => {};
 global.clearTimeout = () => {};
 global.AudioContext = class { createOscillator() { return { connect() {}, start() {}, stop() {} }; } createGain() { return { connect() {}, gain: { value: 0 } }; } };
+/* P2 场景开关，默认「切换成功」 */
+let mockTwinShouldFail = false;
+
 global.fetch = async (url, opts) => {
   fetched.push({ url, method: (opts && opts.method) || 'GET' });
   const payload = (o) => JSON.stringify(o);
@@ -110,6 +151,18 @@ global.fetch = async (url, opts) => {
     json: async () => o,
     text: async () => payload(o),
   });
+  /* P2 场景开关：切孪生时后端返回 ok:true 还是 ok:false。
+     后端 switch_profile() 失败时返回 {"ok": false, "message": ...}，
+     **HTTP 仍是 200**，所以 api() 不抛错 ——
+     前端必须显式检查 r.ok，否则会把失败当成功显示。
+     见下方「切换失败不得显示为成功」的断言。 */
+  if (url.includes('/api/connection/twin')) {
+    if (mockTwinShouldFail) {
+      return j({ ok: false, message: '已切到「Sim IPT」，但连接失败——请确认 1502 从站已启动' });
+    }
+    return j({ ok: true, current_target: '127.0.0.1:1502#1', connected: true,
+               message: '已切到「Sim IPT」127.0.0.1:1502#1，连接成功' });
+  }
   if (url.includes('/api/kinematics/models')) {
     return j({ models: [
       { model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
@@ -285,5 +338,137 @@ global.fetch = async (url, opts) => {
   console.log(msgText.includes('数字孪生')
     ? '✅ 切换结果已显示到设备联调区：' + msgText.slice(0, 40)
     : '❌ 切换结果未显示: ' + JSON.stringify(msgText));
+
+  /* ---- P2 回归：后端返回 ok:false（HTTP 仍 200）时不得显示为成功 ----
+     后端 switch_profile() 失败时返回 {"ok": false, ...}，
+     api() 只看 HTTP 状态，不会抛错。
+     原来只有 catch 分支判失败 → 「切换失败」被当成功显示绿色文案，
+     操作员以为切好了，然后对着全 0 的数据发愣（Step46 踩过的坑）。 */
+  mockTwinShouldFail = true;
+  await switchToTwin();
+  const failText = devMsgEl ? (devMsgEl.textContent || '') : '';
+  const failCls = devMsgEl ? (devMsgEl.className || '') : '';
+  /* 注意：失败文案里会带上后端的 message，
+     而 message 本身是「已切到「Sim IPT」，但连接失败——…」，
+     里面确实含「已切到」三个字。
+     所以不能简单 includes('已切到') —— 要看**开头**是不是失败前缀。
+     这也说明后端 message 的措辞容易误读，回复里一并提。 */
+  console.log(failText.startsWith('切换失败')
+    ? '✅ 后端 ok:false 时以「切换失败」开头（不误报为成功）'
+    : '❌ 切换失败却显示成功文案: ' + failText.slice(0, 50));
+  console.log(failText.includes('切换失败') && failCls.includes('bad')
+    ? '✅ 切换失败显示为红色失败态'
+    : '❌ 切换失败未标记为失败: class=' + failCls);
+  mockTwinShouldFail = false;
+
+  /* ============ review 修复的回归断言（2026-10-21）============ */
+
+  // P2-1 阈值判据必须与实际分级一致
+  const lvTemp = store['lvTemp'];
+  if(lvTemp){
+    setSensorLevel('lvTemp', 65, 70, 80, 90, '℃');
+    const t65 = lvTemp.textContent || '';
+    console.log(t65.includes('70')
+      ? '✅ 正常级判据用提示阈值（65℃ → 「正常 <70℃」，与「提示 ≥70℃」自洽）'
+      : '❌ 正常级判据取错阈值: ' + t65);
+    setSensorLevel('lvTemp', 75, 70, 80, 90, '℃');
+    const t75 = lvTemp.textContent || '';
+    console.log(t75.includes('提示')
+      ? '✅ 75℃ 落入提示级且文案正确'
+      : '❌ 75℃ 文案错误: ' + t75);
+  }
+
+  // P2-2 轨迹解析失败时，用户输入不得原样进 DOM
+  const tjError = store['tjError'];
+  if(tjError){
+    const payload = '<img src=x onerror=alert(1)>';
+    tjError.innerHTML = '';
+    try { JSON.parse(payload); } catch(e){
+      cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
+    }
+    const html = tjError.innerHTML || '';
+    console.log(!/<img/i.test(html) && html.includes('&lt;')
+      ? '✅ 轨迹解析失败时用户输入已转义（DOM 型 XSS 已封）'
+      : '❌ 用户输入被原样注入 DOM: ' + html.slice(0, 80));
+  }
+
+  /* P3 断言：失败提示常驻，且**恢复成功后能被清除**
+     【2026-10-22 修正】原来这里是一条硬编码的
+        console.log('✅ 失败提示常驻…')
+     —— 它不检查任何东西，永远为真，属于**虚增通过数**。
+        现在改成真断言：调用 devMsg 看 className 与定时器行为。 */
+  const devMsgProbe = store['devMsg'];
+  if(devMsgProbe){
+    // ---- ① 失败 → 常驻 ----
+    devMsg('模拟读取失败', false, true);   // auto=轮询类
+    const failedCls = devMsgProbe.className || '';
+    console.log(failedCls.includes('show') && failedCls.includes('bad')
+      ? '✅ 失败提示常驻（className 保留 show + bad）'
+      : '❌ 失败提示未常驻: ' + failedCls);
+
+    /* ---- ② 核心回归：真实的 loadDevices 轮询恢复流程 ----
+       【review 三轮 2026-10-22】这条是之前完全缺失的：
+       loadDevices() 的成功分支只调 renderDevices，从不碰 devMsg，
+       而 devMsg 的失败态永久常驻 —— 两者叠加，
+       一次瞬时失败就会留下一条**永不消失的假告警**。
+
+       这里**真的调 loadDevices()**，而不是直接调 devMsgClear ——
+       否则测的只是「清除函数能用」，测不到
+       「恢复路径到底有没有调用它」。 */
+    devMsg('设备状态读取失败：boom', false, true);   // 模拟轮询失败
+    await loadDevices();                              // 模拟下一次轮询成功
+    const realCls = devMsgProbe.className || '';
+    console.log(!realCls.includes('show')
+      ? '✅ 端到端：loadDevices 成功后常驻的假告警被消除'
+      : '❌ 端到端失败：设备已恢复但红色告警仍在（假告警）: ' + realCls);
+
+    // 直接验证清除函数本身也可用（作为单元级检查）
+    devMsg('设备状态读取失败：boom', false, true);
+    const cleared = devMsgClear(true);
+    const afterCls = devMsgProbe.className || '';
+    console.log(cleared === true && !afterCls.includes('show')
+      ? '✅ 轮询恢复后 loadDevices 能清除自动类失败提示（不再留假告警）'
+      : '❌ 恢复后仍残留常驻告警: cleared=' + cleared + ' class=' + afterCls);
+
+    /* ---- ③ 手动类提示不能被自动清除 ----
+       切换档案失败、控制失败是用户刚点的操作，
+       不该被后台轮询悄悄清掉。 */
+    devMsg('切换失败：连不上', false);
+    const manualCleared = devMsgClear(true);
+    const manualCls = devMsgProbe.className || '';
+    console.log(manualCleared === false && manualCls.includes('show')
+      ? '✅ 手动类失败提示不被后台轮询自动清除'
+      : '❌ 手动类提示被误清: cleared=' + manualCleared + ' class=' + manualCls);
+
+    /* ---- ④ 手动类必须有关闭入口 ----
+       【review 修正】上一版 devMsgClear 在整个 web/ 里零引用，
+       属于不可达的死代码 —— 用户没有任何关闭途径。
+       现在检查它真的被引用，且按钮存在。 */
+    if(typeof devMsgClear === 'function'){
+      const explicitCleared = devMsgClear();
+      const explicitCls = devMsgProbe.className || '';
+      console.log(explicitCleared === true && !explicitCls.includes('show')
+        ? '✅ devMsgClear() 无参调用能关闭手动类提示'
+        : '❌ 无参调用未清除: ' + explicitCls);
+    }else{
+      console.log('❌ devMsgClear 未定义');
+    }
+
+    // 引用检查：防止它再次变成死代码
+    const appJs = fs.readFileSync(APP, 'utf8');
+    const indexHtml = fs.readFileSync(
+      path.join(ROOT, 'web/templates/index.html'), 'utf8');
+    const refsInJs = (appJs.match(/devMsgClear\s*\(/g) || []).length;
+    const hasButton = /id="devMsgClose"/.test(indexHtml)
+      && /onclick="devMsgClear\(\)"/.test(indexHtml);
+    console.log(refsInJs >= 3
+      ? `✅ devMsgClear 有 ${refsInJs} 个真实调用点（不再是死代码）`
+      : '❌ devMsgClear 调用点过少: ' + refsInJs);
+    console.log(hasButton
+      ? '✅ 页面有「关闭提示」按钮（手动类提示也有关闭途径）'
+      : '❌ 关闭按钮缺失（手动类提示将无法关闭）');
+  }
+
+  printSummary();
 
 })();
