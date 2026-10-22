@@ -773,6 +773,122 @@ def main() -> int:
     check(f"确实扫到了测试桩（否则逐桩检查是空跑）",
           stub_total > 0, f"扫到 {stub_total} 个 _timed 桩")
 
+    # ========================================================
+    # 【2026-10-22 review 修正 —— 两条建议的静态守护】
+    #
+    # 建议①：test_coordinated.py 原本零个错误路径用例，
+    #   write_coil 永不抛异常 ⇒ 生产侧
+    #       marks.append(fut.result(timeout=30))
+    #       errors.append(f"{p.name}: {e}")
+    #   完全没有守护（注入验证：删掉 errors.append → 旧测试仍 100% 绿）。
+    #
+    # 建议②：_broadcast 的在途额度曾是**全局共享桶**，
+    #   少数慢客户端就能占满它，让健康订阅者一起被跳过
+    #   （跨订阅者队头阻塞，注入验证：健康端只收到 0/60 帧）。
+    #
+    # 下面用 AST 锁住这两处的关键结构，防止同类退化。
+    # ========================================================
+
+    # ---- 建议① 的守护：parallel_send 的异常汇总结构 ----
+    _ds_path = _os.path.join(_os.path.dirname(tests_dir), "app", "device",
+                             "modbus_client.py")
+    _mc_src = io.open(_ds_path, encoding="utf-8").read()
+    _mc_tree = _ast.parse(_mc_src)
+    _coord_fn = None
+    for _n in _ast.walk(_mc_tree):
+        if isinstance(_n, (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
+                and _n.name == "coordinated_send":
+            _coord_fn = _n
+            break
+    check("找到 coordinated_send 函数（否则下面的检查全是空跑）",
+          _coord_fn is not None)
+    if _coord_fn is not None:
+        _coord_body = _ast.get_source_segment(_mc_src, _coord_fn) or ""
+        check("coordinated_send 用 futures.result() 汇总 worker 的结果",
+              ".result(" in _coord_body)
+        check("coordinated_send 有 except 分支捕获 worker 异常",
+              "except Exception" in _coord_body)
+        # 反向对照：不能只 except 却不记录 —— 那就是「异常被静默吞掉」，
+        # 调用方会拿到 ok=True 却什么都不知道（建议①的核心失败模式）。
+        check("coordinated_send 的异常被记进 errors（不是静默吞掉）",
+              "errors.append" in _coord_body)
+        check("coordinated_send 的 ok 由 errors 决定",
+              '"ok": not errors' in _coord_body
+              or "'ok': not errors" in _coord_body)
+
+    # ---- 建议① 的守护：错误路径用例必须真的存在 ----
+    _tc_path = _os.path.join(tests_dir, "test_coordinated.py")
+    _tc_src = io.open(_tc_path, encoding="utf-8").read()
+    check("test_coordinated 存在会抛异常的客户端桩（否则错误路径是空跑）",
+          "class FailingClient" in _tc_src
+          and "raise self._exc" in _tc_src)
+    check("test_coordinated 有「一台成功 + 一台失败」的用例",
+          "fail_ids" in _tc_src and "fail_ids=(" in _tc_src)
+    check("test_coordinated 断言了失败时 ok=False",
+          'get("ok") is False' in _tc_src)
+    check("test_coordinated 断言了 errors 点名失败设备",
+          "errors 里点名了失败的设备" in _tc_src)
+    check("test_coordinated 有反向对照（全成功时 errors 为空）",
+          "反向对照：全成功时 errors 为空" in _tc_src)
+
+    # ---- 建议② 的守护：_broadcast 不得用共享桶做闸门 ----
+    _dsp = _os.path.join(_os.path.dirname(tests_dir), "app", "services",
+                         "data_service.py")
+    _dsrc = io.open(_dsp, encoding="utf-8").read()
+    _dtree = _ast.parse(_dsrc)
+    _bc_fn = None
+    for _n in _ast.walk(_dtree):
+        if isinstance(_n, (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
+                and _n.name == "_broadcast":
+            _bc_fn = _n
+            break
+    check("找到 _broadcast 函数（否则下面的检查全是空跑）", _bc_fn is not None)
+    if _bc_fn is not None:
+        _bc_body = _ast.get_source_segment(_dsrc, _bc_fn) or ""
+        # 判定共享桶闸门时必须**排除注释** ——
+        # `_broadcast` 里有一大段解释「为什么移除共享桶」的注释，
+        # 注释里自然会出现 `_pending_sends >= ...` 字样。
+        # 直接对源码做子串匹配会把这注释当成代码 ⇒ 永久假失败。
+        # 修法：把函数体逐行剥掉 # 注释与docstring 再判。
+        _code_only = "\n".join(
+            ln.split("#", 1)[0]
+            for ln in _bc_body.splitlines()
+        )
+        check("_broadcast 有按订阅者隔离的额度表_pending_by_sub",
+              "_pending_by_sub" in _code_only)
+        # 🔴 核心守护：闸门里**不得**再出现共享桶 _pending_sends。
+        # 只要它还在，队头阻塞就只是被推迟而非消除。
+        check("_broadcast 的限流闸门不再用全局共享桶（防队头阻塞回归）",
+              "_pending_sends >=" not in _code_only,
+              "共享桶闸门又回来了")
+        check("_broadcast 超限时用 continue 而非 break（不饿死尾部）",
+              "continue" in _code_only
+              and not any(
+                  isinstance(_n, (_ast.Break,)) for _n in _ast.walk(_bc_fn)))
+        check("_broadcast 投递前 +1、完成/失败后归还（计数不虚高）",
+              "_pending_by_sub[sub_id] = mine + 1" in _code_only
+              and "_pending_by_sub.pop(" in _code_only)
+
+    check("存在按订阅者隔离的额度上限常量 _MAX_PENDING_PER_SUB",
+          "_MAX_PENDING_PER_SUB" in _dsrc)
+    check("存在订阅者总数上限 _MAX_SUBSCRIBERS（内存护栏的真正落点）",
+          "_MAX_SUBSCRIBERS" in _dsrc)
+    check("subscribe 在超过 _MAX_SUBSCRIBERS 时拒绝新连接",
+          "_MAX_SUBSCRIBERS" in _dsrc.split("async def subscribe(")[1][:900]
+          if "async def subscribe(" in _dsrc else False)
+
+    # ---- 建议② 的守护：场景 8g/8h 必须在测试文件里存在 ----
+    _wl_path = _os.path.join(tests_dir, "test_ws_lifecycle.py")
+    _wl_src = io.open(_wl_path, encoding="utf-8").read()
+    check("test_ws_lifecycle 有队头阻塞场景（慢客户端不得连累健康客户端）",
+          "慢客户端不得连累健康客户端" in _wl_src)
+    check("test_ws_lifecycle 的队头阻塞场景用稳态多帧（不是一次性几帧）",
+          "frames8g = 60" in _wl_src)
+    check("test_ws_lifecycle 断言健康端收帧率 ≥95%",
+          "rate8g >= 0.95" in _wl_src)
+    check("test_ws_lifecycle 有订阅者上限护栏场景",
+          "订阅者满员时拒绝新订阅" in _wl_src)
+
     # --------------------------------------------------------
     print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
     print("  模拟 review 描述的窗口：")
