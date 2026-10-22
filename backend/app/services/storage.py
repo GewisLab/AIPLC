@@ -77,19 +77,14 @@ CLEANUP_INTERVAL = 3600   # 每小时清理一次过期数据
 # （顺带也限制了返回给前端/JSON 序列化的点数。）
 QUERY_LIMIT_MIN = 1
 QUERY_LIMIT_MAX = 50000
-
-
 def _normalize_limit(limit: Any) -> int:
     """
     把外部传入的 limit 夹到 [QUERY_LIMIT_MIN, QUERY_LIMIT_MAX]。
-
     limit 是直接来自 HTTP 查询参数的外部输入
     （`/api/history?limit=`、`/api/trend?limit=`），
     FastAPI 只保证它是 int，不保证它是正数，所以这里必须自己夹。
-
     非数字（None / "abc"）退化为 MIN，而不是抛异常 ——
     监控页面在答辩现场不能因为一个手滑的 URL 参数整页白屏。
-
     ⚠️ OverflowError 必须一并捕获：float('inf') / float('-inf') 能通过
     int() 但会抛 OverflowError（float('nan') 则抛 ValueError）。
     夹取的目的是「无论如何都给个合法数字」，任何异常都不该漏出去。
@@ -99,6 +94,21 @@ def _normalize_limit(limit: Any) -> int:
     except (TypeError, ValueError, OverflowError):
         return QUERY_LIMIT_MIN
     return max(QUERY_LIMIT_MIN, min(n, QUERY_LIMIT_MAX))
+
+# 存储统计的缓存刷新间隔（秒）。
+# 【为什么是 30 秒】
+# 统计里的 COUNT(*) / GROUP BY alarm_worst 是**全表扫描**
+# （alarm_worst 列无索引），跑满 7 天 ≈ 60 万行时单次 168ms。
+# 放在请求路径上每次 /api/status 都要付这个代价。
+#
+# 30 秒是权衡结果：
+#   - 统计值本身就是「大概有多少条」这个量级的信息，页面上一直在动，
+#     没人盯着「总条数」看它每一秒变一次
+#   - 写库线程每秒工作一轮，30 秒刷一次几乎零成本
+#   - 答辩现场如果要现查，用 /api/storage/stats 拿到的是最多 30 秒前的快照，
+#     而答辩关心的是「存了 7 天没有」这个结论，不是精确到条的实时数
+# 需要精确值时调 refresh_stats() 强制重算。
+STATS_CACHE_INTERVAL = 30.0
 
 # CSV 导出的最大行数，防止一次导出几百万行把内存打爆
 CSV_MAX_ROWS = 100000
@@ -175,6 +185,28 @@ class StorageService:
         self._write_failed = 0   # 重试用尽后仍写失败的条数（应为 0）
         self._last_save_ts = 0.0
         self._last_save_ms = 0.0
+
+        # ---------- 统计缓存（2026-10-22 新增）----------
+        # 【为什么需要缓存】
+        # get_stats() 里的 COUNT(*) 与 GROUP BY alarm_worst 是**全表扫描**：
+        #   - alarm_worst 列上没有索引（只有 idx_ts）
+        #   - 跑满 7 天 = 1Hz × 604800 秒 ≈ 60 万行
+        #   - 实测单次 168ms，而 /api/status 每 2 秒调一次
+        # 那不是「慢一点」，而是持续在事件循环上制造阻塞窗口。
+        #
+        # 【缓存什么、实时什么】
+        # 缓存：需要全表扫描才能得到的统计量
+        #       （total_records / oldest_ts / newest_ts / alarm_distribution）
+        # 实时：内存里的计数器
+        #       （written / dropped / write_failed / last_write_ms）
+        # 后者本来就只是读几个整数，没有成本，不该被缓存拖累精度。
+        #
+        # 【谁来刷新】
+        # 写库线程。它本来就在每秒工作一轮，顺手刷新一次几乎零成本；
+        # 放在请求路径上刷新等于把慢查询又搬回请求线程，没意义。
+        self._stats_cache: dict = {}
+        self._stats_cache_ts = 0.0
+        self._stats_cache_lock = threading.Lock()
 
         self._ensure_db()
         self._initialized = True
@@ -272,8 +304,9 @@ class StorageService:
         logger.info("写库线程已停止，共写入 %d 条", self._saved)
 
     def _writer_loop(self) -> None:
-        """写库线程主循环：攒批 → 提交 → 定期清理。"""
+        """写库线程主循环：攒批 → 提交 → 刷新统计缓存 → 定期清理。"""
         last_cleanup = time.time()
+        last_stats = 0.0
         while self._alive:
             time.sleep(1.0)
 
@@ -288,8 +321,28 @@ class StorageService:
                 self._last_save_ms = (time.perf_counter() - t0) * 1000
                 self._last_save_ts = time.time()
 
-            # ---- 每小时清理一次过期数据 ----
+            # ---- 周期性刷新统计缓存（2026-10-22 新增）----
+            #
+            # 【为什么放这里】
+            # 统计里的 COUNT(*) / GROUP BY 是全表扫描（60 万行 → 168ms），
+            # 放在请求路径上等于每次 /api/status 都制造一个阻塞窗口。
+            # 写库线程本来就在每秒工作一轮，顺手刷新一次几乎零成本。
+            #
+            # 【为什么不是每秒都刷】
+            # 全表扫描是重操作，每秒做一次在 60 万行时也占 CPU。
+            # 统计值本来就是「大概有多少条」这个量级的信息，
+            # 30 秒刷新一次完全够用——页面上的数字本来就在动，
+            # 谁会盯着「总条数」看它每一秒变一次。
             now = time.time()
+            if now - last_stats >= STATS_CACHE_INTERVAL:
+                last_stats = now
+                try:
+                    self._refresh_stats_cache()
+                except Exception as e:   # noqa: BLE001
+                    # 统计刷新失败不应影响写库主循环
+                    logger.warning("刷新存储统计缓存失败: %s", e)
+
+            # ---- 每小时清理一次过期数据 ----
             if now - last_cleanup >= CLEANUP_INTERVAL:
                 last_cleanup = now
                 try:
@@ -556,11 +609,71 @@ class StorageService:
         finally:
             conn.close()
 
-    def get_stats(self) -> dict:
+    def get_stats(self, fresh: bool = False) -> dict:
         """
         返回存储统计，用于页面展示与答辩取证。
 
         关键字段：retention_days 直接对应官方「存储时长 ≥7 天」指标。
+
+        【2026-10-22 优化：全表统计改为缓存】
+        原来每次调用都做 COUNT(*) + GROUP BY alarm_worst，
+        而 alarm_worst 列无索引 → 60 万行时是全表扫描（实测 168ms）。
+        /api/status 每 2 秒调一次，等于持续在事件循环上制造阻塞窗口。
+
+        现在：
+          - 慢字段（需全表扫描）从缓存读，由写库线程定期刷新
+          - 快字段（内存计数器）实时读，不缓存
+
+        参数 fresh：
+            False（默认）—— 返回缓存值，最新可能来自 STATS_CACHE_INTERVAL
+                          秒前。页面展示用这个，够用且不产生全表扫描。
+            True —— 强制重算并返回**当前精确值**。
+                     测试、需要精确数值的场景（如答辩现场现查）用这个。
+
+        注意：写库线程启动后会自动刷新缓存，
+        所以正常运行时缓存不会是「永远不更新」的。
+        """
+        if fresh:
+            cached = self._refresh_stats_cache()
+        else:
+            cached = self._get_cached_stats()
+            if not cached:
+                # 缓存还没被写库线程填过（启动初期），同步算一次
+                cached = self._refresh_stats_cache()
+        return {**cached, **self._get_live_stats()}
+
+    def _get_cached_stats(self) -> dict:
+        """读缓存（线程安全）。"""
+        with self._stats_cache_lock:
+            return dict(self._stats_cache)
+
+    def _get_live_stats(self) -> dict:
+        """
+        实时字段：全部是内存计数器，读它们没有任何成本，
+        所以不该被缓存拖累精度。
+
+        【为什么要分开】
+        缓存是为了避开**全表扫描**这个重操作；
+        如果把 written / write_failed 也缓存，
+        答辩时想看「这一刻写失败了几条」会拿到过期数据——
+        那是用性能优化换来了指标失真，得不偿失。
+        """
+        return {
+            "written": self._saved,
+            "dropped": self._dropped,
+            # 重试后仍失败的条数。答辩时这个值应为 0，
+            # 用来证明「7 天存储」期间没有静默丢样本。
+            "write_failed": self._write_failed,
+            "write_retry": WRITE_RETRY,
+            "last_write_ms": round(self._last_save_ms, 2),
+        }
+
+    def _refresh_stats_cache(self) -> dict:
+        """
+        重新计算慢统计字段并写入缓存。
+
+        只由写库线程周期性调用（以及缓存为空时的首次兜底）。
+        这里**必须**做全表扫描，是这个方法存在的唯一理由。
         """
         conn = self._connect()
         try:
@@ -594,7 +707,7 @@ class StorageService:
         except sqlite3.Error:
             pass
 
-        return {
+        cached = {
             "db_path": DB_PATH,
             "db_size_mb": round(size / 1024 / 1024, 2),
             "total_records": total,
@@ -612,15 +725,25 @@ class StorageService:
             "retention_ok": RETENTION_DAYS >= 7,
             "sample_interval": SAMPLE_INTERVAL,
             "sample_rate_hz": 1 / SAMPLE_INTERVAL,
-            "written": self._saved,
-            "dropped": self._dropped,
-            # 重试后仍失败的条数。答辩时这个值应为 0，
-            # 用来证明「7 天存储」期间没有静默丢样本。
-            "write_failed": self._write_failed,
-            "write_retry": WRITE_RETRY,
-            "last_write_ms": round(self._last_save_ms, 2),
             "alarm_distribution": alarm_dist,
+            # 缓存新鲜度，供答辩时判断这个数字是什么时候算的
+            "stats_cached_at": time.time(),
         }
+        with self._stats_cache_lock:
+            self._stats_cache = cached
+            self._stats_cache_ts = time.time()
+        return dict(cached)
+
+    def refresh_stats(self) -> dict:
+        """
+        强制重算统计缓存并返回。
+
+        什么时候需要它：
+          - 答辩现场要出示**当前精确**的存储条数（而不是最多 30 秒前的快照）
+          - 测试里需要确定性的统计值
+        平时不需要主动调用——写库线程会按 STATS_CACHE_INTERVAL 自动刷新。
+        """
+        return self._refresh_stats_cache()
 
     def vacuum(self) -> None:
         """回收数据库空间（删除大量数据后调用）。"""
