@@ -1239,6 +1239,33 @@ class DeviceManager:
                 self._clients[profile.id] = cli
             return cli
 
+    def remove_client(self, profile_id: str) -> bool:
+        """
+        回收某台设备的客户端：断开连接并从缓存中移除。
+
+        【为什么需要】
+        client_for() 只增不减——档案被删除后，
+        它在 _clients 里的条目和其持有的 TCP socket 会**永久残留**。
+        反复「新增档案 → 连接 → 删除档案」会持续泄漏 socket 与句柄。
+
+        这个方法由档案删除流程调用，保证「删档案 = 释放资源」。
+
+        返回：是否确实移除了一个客户端。
+        """
+        with self._lock:
+            cli = self._clients.pop(profile_id, None)
+        if cli is None:
+            return False
+        # 断开放在锁外：disconnect() 会 close socket，
+        # 属于可能耗时的操作，不该占着 DeviceManager 的锁
+        # （那个锁还保护着 client_for 的建连流程）。
+        try:
+            cli.disconnect()
+        except Exception as e:               # noqa: BLE001
+            # 关闭失败不影响「档案已删除」这个事实
+            logger.warning("回收设备客户端 %s 时断开失败: %s", profile_id, e)
+        return True
+
     def connect_all(self) -> dict:
         """
         连接全部启用的设备档案。
