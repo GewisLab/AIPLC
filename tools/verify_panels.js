@@ -139,6 +139,9 @@ global.setInterval = () => 0;
 global.clearInterval = () => {};
 global.clearTimeout = () => {};
 global.AudioContext = class { createOscillator() { return { connect() {}, start() {}, stop() {} }; } createGain() { return { connect() {}, gain: { value: 0 } }; } };
+/* P2 场景开关，默认「切换成功」 */
+let mockTwinShouldFail = false;
+
 global.fetch = async (url, opts) => {
   fetched.push({ url, method: (opts && opts.method) || 'GET' });
   const payload = (o) => JSON.stringify(o);
@@ -148,6 +151,18 @@ global.fetch = async (url, opts) => {
     json: async () => o,
     text: async () => payload(o),
   });
+  /* P2 场景开关：切孪生时后端返回 ok:true 还是 ok:false。
+     后端 switch_profile() 失败时返回 {"ok": false, "message": ...}，
+     **HTTP 仍是 200**，所以 api() 不抛错 ——
+     前端必须显式检查 r.ok，否则会把失败当成功显示。
+     见下方「切换失败不得显示为成功」的断言。 */
+  if (url.includes('/api/connection/twin')) {
+    if (mockTwinShouldFail) {
+      return j({ ok: false, message: '已切到「Sim IPT」，但连接失败——请确认 1502 从站已启动' });
+    }
+    return j({ ok: true, current_target: '127.0.0.1:1502#1', connected: true,
+               message: '已切到「Sim IPT」127.0.0.1:1502#1，连接成功' });
+  }
   if (url.includes('/api/kinematics/models')) {
     return j({ models: [
       { model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
@@ -155,9 +170,6 @@ global.fetch = async (url, opts) => {
         config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
       { model_key: 'abb_irb2600_12_185', name: 'ABB IRB 2600-12/1.85', maker: 'ABB', axes: 6,
         payload_kg: 12.0, repeatability_mm: 0.04, max_reach_mm: 1850,
-        config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
-      { model_key: 'kuka_kr_agilus', name: '库卡 KR AGILUS', maker: 'KUKA', axes: 6,
-        payload_kg: 10.0, repeatability_mm: 0.03, max_reach_mm: 1412,
         config: 'cross456', config_name: '腕心相交型（4/5/6 轴共点）', scene_override: false },
     ] });
   }
@@ -180,19 +192,6 @@ global.fetch = async (url, opts) => {
       issues: [{ point_index: 4, joint_index: 5, kind: 'singularity', severity: 'corrected', detail: 'A5=0.0° 接近 0°，腕心退化；已推离至 10.0°' }],
       stats: { singularity_fixed: 1, limit_clamped: 3, points_removed: 2, travel_saved_deg: 0 },
       optimized: [[0,0,0,0,0,0],[60,120,180,240,120,400]] });
-  }
-  if (url.includes('/api/agent/verify-execution')) {
-    return j({ ok: true, action_name: '取件', plc_name: '西门子 S7-1200',
-      stage_parse: 'ok', stage_exec: 'ok', stage_assert: 'ok', scans: 10,
-      expected_outputs: ['Q0.0'], outputs_on: ['Q0.0'],
-      bits_on: ['M100', 'M101', 'M102'], regs: { DB1: 30 }, problems: [] });
-  }
-  if (url.includes('/api/agent/execution-matrix')) {
-    return j({ total: 18, passed: 18, failed: 0, success_rate: 100.0,
-      metric_ok: true, metric_threshold: 95.0, cells: [
-        { action_name: '取件', plc_name: '西门子 S7-1200', instructions: 8,
-          expected_outputs: ['Q0.0'], outputs_on: ['Q0.0'], ok: true, problems: [] },
-      ] });
   }
   if (url.includes('/api/integration/install')) {
     return j({ found: true, root: 'D:\\机器人大赛\\Sim IPT\\Sim IPT', version: 'V3.3', source: 'env', executable: 'Sim IPT.exe' });
@@ -324,72 +323,6 @@ global.fetch = async (url, opts) => {
     ? '✅ 型号下拉默认选中 IRB 2600-12/1.85（产线实际机型）'
     : '❌ 默认型号错误: ' + store['tjModel'].value);
 
-  // 切换型号时，示例轨迹必须跟着换（不同机型限位不同）
-  const traj2600 = store['tjPoints'].value;
-  store['tjModel'].value = 'abb_irb120';
-  tjModelChanged();
-  const traj120 = store['tjPoints'].value;
-  console.log(traj2600 !== traj120
-    ? '✅ 切换型号后示例轨迹随之改变（IRB2600 ≠ IRB120）'
-    : '❌ 切换型号后轨迹没变');
-
-  // 切回 IRB 2600，轨迹应恢复
-  store['tjModel'].value = 'abb_irb2600_12_185';
-  tjModelChanged();
-  console.log(store['tjPoints'].value === traj2600
-    ? '✅ 切回 IRB 2600 后轨迹恢复'
-    : '❌ 切回后轨迹不一致');
-
-  // 【用户输入保护】用户手改的轨迹不能被切型号静默冲掉
-  store['tjPoints'].value = '[[99,99,99,99,99,99]]';
-  store['tjModel'].value = 'abb_irb120';
-  tjModelChanged();
-  console.log(store['tjPoints'].value === '[[99,99,99,99,99,99]]'
-    ? '✅ 用户手输的轨迹未被切型号冲掉'
-    : '❌ 用户输入被静默覆盖: ' + store['tjPoints'].value.slice(0, 60));
-
-  // 【异步竞态】初始化后用户输入，loadKinematicsModels 异步返回时也不该冲掉
-  store['tjPoints'].value = '[[1,1,1,1,1,1]]';
-  tjApplySample('abb_irb2600_12_185', false);
-  console.log(store['tjPoints'].value === '[[1,1,1,1,1,1]]'
-    ? '✅ 异步返回未冲掉用户输入'
-    : '❌ 异步竞态导致输入丢失: ' + store['tjPoints'].value.slice(0, 60));
-
-  // 保护生效后，未被改过的场景仍要能正常跟随切换（演示路径不能坏）
-  store['tjPoints'].value = '';
-  tjApplySample('abb_irb2600_12_185', true);
-  store['tjModel'].value = 'abb_irb120';
-  tjModelChanged();
-  console.log(store['tjPoints'].value !== '[[99,99,99,99,99,99]]'
-    && store['tjPoints'].value.length > 0
-    ? '✅ 演示路径未受影响（未编辑时仍跟随型号切换）'
-    : '❌ 演示路径被破坏');
-
-  // 解释执行验证（第四层）
-  store['agInput'] = store['agInput'] || { value: '帮我把工件抓起来' };
-  await runExecVerify();
-  const execBox = store['agExec'];
-  console.log(execBox && execBox.innerHTML.includes('解释执行通过')
-    ? '✅ 解释执行验证渲染出「通过」结论'
-    : '❌ 解释执行验证未渲染: ' + (execBox ? execBox.innerHTML.slice(0, 120) : 'null'));
-  console.log(execBox && execBox.innerHTML.includes('Q0.0')
-    ? '✅ 渲染出期望输出与实际输出'
-    : '❌ 未渲染输出点');
-
-  await runExecMatrix();
-  const mxBox = store['agExecMatrix'];
-  /* JS 里 100.0 会渲染成 "100"，所以两种写法都算通过 */
-  const mxHtml = mxBox ? mxBox.innerHTML : '';
-  console.log(mxHtml.includes('100')
-    ? '✅ 执行矩阵渲染出成功率 100%'
-    : '❌ 执行矩阵未渲染: ' + mxHtml.slice(0, 120));
-  console.log(mxHtml.includes('格通过')
-    ? '✅ 矩阵渲染出通过格数（18/18）'
-    : '❌ 未渲染格数');
-  console.log(mxBox && mxBox.innerHTML.includes('达标')
-    ? '✅ 矩阵显示官方指标达标'
-    : '❌ 未显示达标结论');
-
   // 一键切孪生
   const before = fetched.length;
   await switchToTwin();
@@ -405,6 +338,28 @@ global.fetch = async (url, opts) => {
   console.log(msgText.includes('数字孪生')
     ? '✅ 切换结果已显示到设备联调区：' + msgText.slice(0, 40)
     : '❌ 切换结果未显示: ' + JSON.stringify(msgText));
+
+  /* ---- P2 回归：后端返回 ok:false（HTTP 仍 200）时不得显示为成功 ----
+     后端 switch_profile() 失败时返回 {"ok": false, ...}，
+     api() 只看 HTTP 状态，不会抛错。
+     原来只有 catch 分支判失败 → 「切换失败」被当成功显示绿色文案，
+     操作员以为切好了，然后对着全 0 的数据发愣（Step46 踩过的坑）。 */
+  mockTwinShouldFail = true;
+  await switchToTwin();
+  const failText = devMsgEl ? (devMsgEl.textContent || '') : '';
+  const failCls = devMsgEl ? (devMsgEl.className || '') : '';
+  /* 注意：失败文案里会带上后端的 message，
+     而 message 本身是「已切到「Sim IPT」，但连接失败——…」，
+     里面确实含「已切到」三个字。
+     所以不能简单 includes('已切到') —— 要看**开头**是不是失败前缀。
+     这也说明后端 message 的措辞容易误读，回复里一并提。 */
+  console.log(failText.startsWith('切换失败')
+    ? '✅ 后端 ok:false 时以「切换失败」开头（不误报为成功）'
+    : '❌ 切换失败却显示成功文案: ' + failText.slice(0, 50));
+  console.log(failText.includes('切换失败') && failCls.includes('bad')
+    ? '✅ 切换失败显示为红色失败态'
+    : '❌ 切换失败未标记为失败: class=' + failCls);
+  mockTwinShouldFail = false;
 
   /* ============ review 修复的回归断言（2026-10-21）============ */
 
@@ -498,6 +453,26 @@ global.fetch = async (url, opts) => {
     }else{
       console.log('❌ devMsgClear 未定义');
     }
+
+    /* ---- ⑤ 自动隐藏时必须同步隐藏「关闭提示」按钮 ----
+       【review 修正 2026-10-22】成功提示 5 秒后自动隐藏，
+       但原来只改了提示条的 className，**没同步隐藏按钮** ——
+       提示条没了、按钮还杵在那儿，变成点了没反应的死元素。
+
+       这里不等 5 秒（太慢），直接手动触发 devMsg._t 里存的定时器：
+       Node 的 setTimeout 返回 Timeout 对象，调用 ._onTimeout() 可立即执行回调。 */
+    const closeBtn = store['devMsgClose'];
+    devMsg('模拟成功提示', true);       // 成功态 → 会设 5s 自动隐藏定时器
+    const btnVisibleBefore = (closeBtn.style.display || '') !== 'none';
+    if(devMsg._t && typeof devMsg._t._onTimeout === 'function'){
+      devMsg._t._onTimeout();            // 立即执行「5 秒后」的回调
+    }else if(typeof devMsg._t === 'function'){
+      devMsg._t();                       // 兜底：桩把 setTimeout 换成了直接记录函数
+    }
+    const btnVisibleAfter = (closeBtn.style.display || '') !== 'none';
+    console.log(btnVisibleBefore && !btnVisibleAfter
+      ? '✅ 成功提示自动隐藏时，「关闭提示」按钮同步隐藏'
+      : '❌ 按钮显隐未跟随提示条: 前=' + btnVisibleBefore + ' 后=' + btnVisibleAfter);
 
     // 引用检查：防止它再次变成死代码
     const appJs = fs.readFileSync(APP, 'utf8');

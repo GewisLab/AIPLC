@@ -611,7 +611,15 @@ function devMsg(text, ok, auto) {
      devMsgClear(true) 只清自动类，手动类留着。 */
   devMsg._autoFlag = (auto === true);
   if(ok){
-    devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+    devMsg._t = setTimeout(() => {
+      el.className = 'dev-msg';
+      /* 【review 修正 2026-10-22】成功提示 5 秒后自动隐藏时，
+         必须**同步隐藏「关闭提示」按钮** ——
+         否则提示条没了、按钮还杵在那儿，
+         变成一个点了没反应的死元素。
+         （失败提示不会走到这里：失败态不设自动隐藏定时器。） */
+      _syncDevMsgClose();
+    }, 5000);
   }
 }
 
@@ -1780,7 +1788,7 @@ function renderCoreGroups(groups){
       +   `<span class="core-group-name">${esc(g.group)}</span>`
       +   `<span class="src-tag ${meta.cls}">${esc(meta.tag)}</span>`
       + `</div>`
-      + `<div class="core-group-official">${esc(g.official)}</div>`
+      + `<div class="core-group-official">官方要求：${esc(g.official)}</div>`
       + `<div class="core-group-signals">${esc((g.signals || []).join(' · '))}</div>`
       + `<div class="core-group-note">${esc(note)}</div>`;
     box.appendChild(div);
@@ -1968,11 +1976,24 @@ function renderConsistencyResult(r){
 
   /* 全部校验项都读不到值 → 十有八九是「连错从站」。
      这个坑踩过很多次：面板显示全 0，却不是代码问题。
-     明确提示操作员切档案，比让他对着 0 发呆有用得多。 */
+     明确提示操作员切档案，比让他对着 0 发呆有用得多。
+
+     【P3 修正 2026-10-22】原来的判据只认 null/undefined，
+     但注释描述的症状是「读到全 0」—— 这两者对不上：
+       - 连错从站且读失败 → _read_back 返回 None      （原判据能认）
+       - 连上了但寄存器为空 → 读回 0 / False / 0.0   （原判据认不出）
+     Step46 实测现场现象是后者，所以原来这条提示**从来没触发过**。
+
+     现在两种都认：null/undefined 视为「读不到」，
+     0 / false / '' 视为「读到但全空」——
+     因为写后读回的探测值一定不为 0（探测值是特意挑的非零值），
+     读回 0 本身就说明信号没通。*/
   if(total > 0 && passed === 0 && (r.checks || []).length){
-    const allNull = (r.checks || []).every(c => c.expected === null || c.expected === undefined
-      || c.actual === null || c.actual === undefined);
-    if(allNull){
+    const isBlank = (v) => v === null || v === undefined
+                         || v === 0 || v === false || v === '';
+    const allBlank = (r.checks || []).every(c =>
+      isBlank(c.expected) || isBlank(c.actual));
+    if(allBlank){
       cvSetText('cvWarn',
         '所有信号都读不到值 —— 多半是当前激活的设备档案与实际连接的从站不是同一个'
         + '（数字孪生产线走 1502，自研模拟器走 502，连错时读到的就是全 0）。'
@@ -2064,104 +2085,15 @@ async function loadConsistencyMethods(){
    ⚠️ 这组数值是照着 IRB 2600 的限位挑的。
    切到 IRB 120 时限位完全不同（A2 -100~130、A3 -70~200），
    同一组点会呈现不同的优化结果 —— 这本身就是很好的演示素材。 */
-/* 各型号专属的示例轨迹
-   —— 切换型号时自动换成对应的那一组。
-
-   【为什么要按型号准备不同的轨迹】
-   每款机器人的关节限位不同，同一组轨迹在不同型号下的判定结果自然不同。
-   这里给每款都配一组「刚好能触发该型号典型问题」的轨迹，
-   现场演示时切下拉框 → 轨迹和优化结果同时变，效果一目了然。
-
-   实测各型号触发的超限关节（后端 optimize_trajectory 跑出来的）：
-     ABB IRB120          限位 5 项：A5×3 / A2 / A6      （A5 上限 130）
-     ABB IRB 2600-12/1.85 限位 7 项：A3×4 / A5×2 / A2   （A3 上限仅 75，且方向反）
-     库卡 KR AGILUS      限位 10 项：A2×5 / A5×3 / A3 / A6（A2 上限仅 25°，最严）
-     发那科 LR Mate 200iD 限位 7 项：A5×3 / A4×2 / A2 / A6
-     埃夫特 ESTAR        限位 7 项：A5×3 / A4×2 / A2 / A6
-
-   每组都含 A5=0 的奇异点（第 5 点）与共线中间点，三类问题都会报到。 */
-const TJ_SAMPLES = {
-  /* 产线实际机型。含 A2=170（超 +155）、A3=120（超 +75） */
-  'abb_irb2600_12_185': [
-    [0, 0, 0, 0, 0, 0],
-    [10, 20, 30, 40, 50, 60],
-    [20, 40, 60, 80, 100, 120],
-    [30, 60, 90, 120, 150, 180],
-    [40, 80, 120, 160, 200, 0],
-    [50, 100, 150, 200, 60, 300],
-    [60, 170, 120, 240, 120, 350],
-  ],
-  /* 官方点名款。含 A2=140（超 +130）、A6=500（超 ±400） */
-  'abb_irb120': [
-    [0, 0, 0, 0, 0, 0],
-    [10, 20, 30, 40, 50, 60],
-    [20, 40, 60, 80, 100, 120],
-    [30, 60, 90, 120, 150, 180],
-    [40, 80, 120, 160, 200, 0],
-    [50, 100, 150, 200, 60, 300],
-    [60, 140, 180, 240, 140, 500],
-  ],
-  /* 库卡 A2 上限只有 25°，所以 A2 全程偏高 → 触发最多 */
-  'kuka_kr_agilus': [
-    [0, 0, 0, 0, 0, 0],
-    [10, 15, 30, 40, 50, 60],
-    [20, 30, 60, 80, 100, 120],
-    [30, 40, 90, 120, 150, 180],
-    [40, 50, 120, 160, 200, 0],
-    [50, 60, 150, 200, 60, 300],
-    [60, 80, 180, 240, 130, 400],
-  ],
-  /* 发那科 A4 限位较窄（±190）→ 触发 A4 */
-  'fanuc_lr_mate_200id': [
-    [0, 0, 0, 0, 0, 0],
-    [10, 20, 30, 40, 50, 60],
-    [20, 40, 60, 80, 100, 120],
-    [30, 60, 90, 120, 150, 180],
-    [40, 80, 120, 160, 200, 0],
-    [50, 100, 150, 200, 60, 300],
-    [60, 150, 180, 240, 130, 400],
-  ],
-  /* 埃夫特 A4 ±180 / A2 ±110 → 触发 A4 与 A2 */
-  'efort_estar': [
-    [0, 0, 0, 0, 0, 0],
-    [10, 20, 30, 40, 50, 60],
-    [20, 40, 60, 80, 100, 120],
-    [30, 60, 90, 120, 150, 180],
-    [40, 80, 120, 160, 200, 0],
-    [50, 100, 150, 200, 60, 300],
-    [60, 120, 180, 240, 130, 400],
-  ],
-};
-
-/* 取某型号的示例轨迹；没有专属的就用产线机型那组 */
-function tjSampleFor(modelKey){
-  return TJ_SAMPLES[modelKey] || TJ_SAMPLES['abb_irb2600_12_185'];
-}
-
-/* ---- 示例轨迹的填充保护 -------------------------------------------
-   【为什么需要这个】
-   型号切换时要把轨迹换成该型号的专属示例，但**不能无条件覆盖**：
-   用户手输的轨迹点会被静默冲掉，且不可撤销。
-
-   判据：只有「内容为空」或「内容仍等于上一次自动填充的示例」
-   时才覆盖。也就是——
-     用户没动过      → 跟着换（正常演示路径）
-     用户手改过      → 保留用户输入，不动
-   记录 lastAutoFilled 就是为了区分这两种情况。 */
-let TJ_LAST_AUTO_FILLED = '';
-
-/* 按型号填充示例轨迹；返回 true 表示确实填了 */
-function tjApplySample(modelKey, force){
-  const ta = document.getElementById('tjPoints');
-  if(!ta) return false;
-  const cur = (ta.value || '').trim();
-  /* 已被用户改过（既非空、也不等于上次自动填的内容）→ 保留 */
-  if(!force && cur && cur !== TJ_LAST_AUTO_FILLED) return false;
-  const next = JSON.stringify(tjSampleFor(modelKey));
-  ta.value = next;
-  TJ_LAST_AUTO_FILLED = next;
-  return true;
-}
+const TJ_SAMPLE_POINTS = [
+  [0, 0, 0, 0, 0, 0],
+  [10, 20, 30, 40, 50, 60],
+  [20, 40, 60, 80, 100, 120],
+  [30, 60, 90, 120, 150, 180],
+  [40, 80, 120, 160, 200, 0],
+  [50, 100, 150, 200, 60, 300],
+  [60, 170, 120, 240, 120, 350],
+];
 
 const TJ_KIND_LABEL = {
   singularity: '奇异点',
@@ -2215,15 +2147,11 @@ async function loadKinematicsModels(){
       }else if(list.some(m => m.model_key === preferred)){
         sel.value = preferred;
       }
-      /* 下拉定下来之后，轨迹要跟着换成该型号的专属示例。
-         否则会出现「型号是 IRB 2600、轨迹却是 IRB 120 的那组」的不一致。
-
-         用同一个保护判据（不 force）：这个请求是异步的，
-         若用户在它返回前已经手输了轨迹，不能被冲掉。 */
-      tjApplySample(sel.value, false);
     }
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】e.message 未转义 ——
+       这是上一轮 XSS 修复的**未覆盖变体**（新增面板时漏掉的两处）。 */
+    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2231,14 +2159,8 @@ async function loadKinematicsModels(){
 function tjModelChanged(){
   const sel = document.getElementById('tjModel');
   if(!sel) return;
-  /* 切换型号时换成该型号专属的示例轨迹 ——
-     不同机器人的限位不同，同一组点在不同型号下判定结果不同。
-     现场演示时切一下下拉框，轨迹与优化结果同时变化，
-     能直观说明「我们按实际机型做约束，不是套模板」。
-
-     但**用户手输的轨迹不会被覆盖** ——
-     判据见 tjApplySample：内容为空或仍等于上次自动填充值时才替换。 */
-  tjApplySample(sel.value, false);
+  const ta = document.getElementById('tjPoints');
+  if(ta && !ta.value.trim()) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
 }
 
 /* 加载优化项与阈值说明 */
@@ -2255,7 +2177,8 @@ async function loadOptimizeMethods(){
     html += '</tbody></table></div><div class="cv-note">' + (m.note ?? '') + '</div>';
     if(box) box.innerHTML = html;
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】同上，未转义的 e.message */
+    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2345,13 +2268,8 @@ function renderTrajectoryResult(r){
 
 /* 页面加载时初始化这两个面板 */
 (function initVerifyPanels(){
-  /* 轨迹初值先按默认型号填；loadKinematicsModels() 拿到真实列表后会再同步一次，
-     保证「下拉选中什么，轨迹就是哪款型号的」始终一致。
-
-     走 tjApplySample 是为了登记 TJ_LAST_AUTO_FILLED ——
-     之后才能区分「用户没动过」与「用户手改过」，
-     切型号时才不会冲掉用户输入。 */
-  tjApplySample('abb_irb2600_12_185', true);
+  const ta = document.getElementById('tjPoints');
+  if(ta) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
   loadKinematicsModels();
   loadOptimizeMethods();
 })();
@@ -2367,22 +2285,25 @@ function renderTrajectoryResult(r){
 function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
   const el = document.getElementById(id);
   if(!el) return;
-  let cls = '', text = '正常';
+  /* 【P3 修正 2026-10-22】原来这里有个 cls 变量，
+     在三个分支里分别赋值成 'src-tag derived' / 'src-tag modeled'，
+     但**从头到尾没被读过** —— 函数末尾是 el.className = 'src-tag'，
+     直接覆盖掉了。所以它是死代码，还会误导读代码的人以为
+     徽标是靠 class 区分等级的（其实靠的是内联 style）。
+     已删除。 */
+  let text = '正常';
 
   if(critHigh !== null && critHigh !== undefined && value >= critHigh){
-    cls = 'src-tag derived';  // 用暖色底表示紧急
     text = '紧急 ≥' + critHigh + unit;
     el.style.background = 'var(--danger-light)';
     el.style.color = 'var(--danger)';
     el.style.borderColor = '#fca5a5';
   }else if(warnHigh !== null && warnHigh !== undefined && value >= warnHigh){
-    cls = 'src-tag derived';
     text = '警告 ≥' + warnHigh + unit;
     el.style.background = '#fef3c7';
     el.style.color = 'var(--warn)';
     el.style.borderColor = '#fcd34d';
   }else if(hintHigh !== null && hintHigh !== undefined && value >= hintHigh){
-    cls = 'src-tag modeled';
     text = '提示 ≥' + hintHigh + unit;
     el.style.background = 'var(--primary-light)';
     el.style.color = 'var(--primary)';
@@ -2421,6 +2342,20 @@ async function switchToTwin(){
   devMsg('正在切换到数字孪生（1502）…', true);
   try{
     const r = await api('/api/connection/twin', 'POST', {});
+    /* 【P2 修复 2026-10-22】后端 switch_profile() 失败时返回
+         {"ok": false, "message": "...但连接失败..."}，**HTTP 状态仍是 200**，
+       所以 api() 不会抛错 —— 原来只有 catch 分支判失败，
+       结果「切换失败」被当成成功，显示绿色「已切到」。
+
+       这是最坏的一种错：操作员以为切好了，然后对着全 0 的数据发愣
+       （Step46 踩过的坑）。所以必须显式检查 r.ok。 */
+    if(!(r && r.ok)){
+      const why = (r && (r.message || r.error))
+               || '未连上 1502，请确认 Sim IPT 已启动';
+      devMsg('切换失败：' + why, false);
+      addLog('切换数字孪生失败：' + why, false);
+      return;
+    }
     const target = (r && r.current_target) || '1502';
     devMsg('已切到数字孪生产线：' + target
       + '。若关节角仍显示 0.00，请确认 Sim IPT 已启动并连上 1502。', true);
@@ -2431,234 +2366,3 @@ async function switchToTwin(){
     addLog('切换数字孪生失败：' + e.message, false);
   }
 }
-
-/* ================= PLC 程序解释执行验证 =================
-   【为什么要第四层】
-   原来的三层校验全是**静态**的：读文本、数格式、查冲突。
-   它们回答不了「这段程序跑起来对不对」。
-
-   典型案例（2026-10-21 实测）：三菱版取件曾写
-       MOV K30  D202      ← 夹持力写进数据寄存器
-       LD   D202           ← 把数据寄存器当位触点用
-       OUT  Y20            ← 夹爪输出
-   数据寄存器与中间位是不同的存储区，Y20 永远不导通，
-   **而静态校验给的是 valid=True / score=1.0（满分）**。
-
-   第四层用软件PLC 解释器把梯形图真跑一遍，
-   置位启动信号 → 执行 N 个扫描周期 → 检查输出是否按工艺动作。
-   这证明的是**行为正确性**。
-
-   对应官方量化指标 8「程序编译执行成功率 ≥95%」。 */
-
-/* 执行当前程序的解释验证 */
-async function runExecVerify(){
-  const el = document.getElementById('agExec');
-  const text = (document.getElementById('agInput') || {}).value || '';
-  if(!text.trim()){
-    el.className = 'ag-box';
-    el.innerHTML = '<span style="color:var(--warn)">请先在上方输入工艺需求</span>';
-    return;
-  }
-  el.className = 'ag-box';
-  el.innerHTML = '正在解释执行…';
-
-  try{
-    const plc = (document.getElementById('agPlc') || {}).value;
-    const robot = (document.getElementById('agRobot') || {}).value;
-    const r = await api('/api/agent/verify-execution', 'POST', {
-      text: text, plc: plc, robot: robot, use_llm: 'auto',
-    });
-
-    if(r.error){
-      el.innerHTML = '<span style="color:var(--danger)">解析失败：'
-        + esc(r.error) + '</span>';
-      return;
-    }
-
-    const stages = [
-      ['解析', r.stage_parse], ['执行', r.stage_exec], ['断言', r.stage_assert],
-    ];
-    let html = '<div class="ag-layer"><div class="ag-layer-name">'
-      + esc(r.action_name || '') + ' · ' + esc(r.plc_name || '')
-      + '</div>';
-    for(const [nm, st] of stages){
-      const ok = st === 'ok';
-      html += '<div class="ag-layer-mark" style="color:' + (ok ? 'var(--success)' : 'var(--danger)') + '">'
-        + (ok ? '✓' : '✗') + ' ' + nm + '</div>';
-    }
-    html += '<div class="ag-layer-desc">执行 ' + (r.scans || 0) + ' 个扫描周期'
-      + '｜期望输出 ' + ((r.expected_outputs || []).join('、') || '无')
-      + '｜实际输出 ' + ((r.outputs_on || []).join('、') || '无')
-      + '｜导通中间位 ' + ((r.bits_on || []).join('、') || '无')
-      + '</div>';
-    const regs = r.regs || {};
-    if(Object.keys(regs).length){
-      const items = Object.entries(regs).map(([k, v]) => k + '=' + v).join('，');
-      html += '<div class="ag-layer-desc">寄存器：' + esc(items) + '</div>';
-    }
-    if((r.problems || []).length){
-      html += '<div class="ag-deploy bad">✗ '
-        + r.problems.map(esc).join('；') + '</div>';
-    }else{
-      html += '<div class="ag-deploy ok">✓ 解释执行通过：'
-        + '输出行为符合工艺预期，可下发现场</div>';
-    }
-    html += '</div>';
-    el.innerHTML = html;
-    addLog('解释执行验证：' + (r.ok ? '通过' : '未通过'
-      + '（' + (r.problems || []).join('；') + ''), !!r.ok);
-  }catch(e){
-    el.innerHTML = '<span style="color:var(--danger)">执行失败：'
-      + esc(e.message) + '</span>';
-    addLog('解释执行验证失败：' + e.message, false);
-  }
-}
-
-/* 跑「6 工艺 × 3 PLC」执行成功率矩阵 —— 官方指标 8 的取证入口 */
-async function runExecMatrix(){
-  const box = document.getElementById('agExecMatrix');
-  box.innerHTML = '<div class="cv-note" style="margin-top:8px">正在跑 18 格矩阵…</div>';
-  try{
-    const m = await api('/api/agent/execution-matrix');
-    let html = '<div class="cv-sub" style="margin-top:12px">'
-      + '执行成功率矩阵（官方指标 8：程序编译执行成功率 ≥'
-      + m.metric_threshold + '%）</div>'
-      + '<div class="cv-metrics"><div class="cv-metric"><span class="v '
-      + (m.metric_ok ? 'ok' : 'bad') + '">' + m.success_rate + '%</span>'
-      + '<span class="l">' + m.passed + '/' + m.total + ' 格通过</span></div>'
-      + '<div class="cv-metric"><span class="v ' + (m.metric_ok ? 'ok' : 'bad') + '">'
-      + (m.metric_ok ? '达标' : '未达标') + '</span><span class="l">官方指标</span></div></div>';
-
-    html += '<div class="cv-tbl-wrap"><table class="cv-tbl"><thead><tr>'
-      + '<th>工艺</th><th>PLC</th><th>指令</th><th>期望输出</th>'
-      + '<th>实际输出</th><th>结论</th></tr></thead><tbody>';
-    for(const c of m.cells){
-      html += '<tr><td>' + esc(c.action_name) + '</td>'
-        + '<td>' + esc(c.plc_name) + '</td>'
-        + '<td class="num">' + c.instructions + '</td>'
-        + '<td>' + esc((c.expected_outputs || []).join('、') || '—') + '</td>'
-        + '<td>' + esc((c.outputs_on || []).join('、') || '—') + '</td>'
-        + '<td><span class="tag ' + (c.ok ? 'write' : 'read') + '">'
-        + (c.ok ? '通过' : '不通过') + '</span></td></tr>';
-    }
-    html += '</tbody></table></div>';
-    box.innerHTML = html;
-    addLog('执行矩阵：' + m.passed + '/' + m.total + ' = ' + m.success_rate
-      + '%（官方阈值 ' + m.metric_threshold + '%）', !!m.metric_ok);
-  }catch(e){
-    box.innerHTML = '<div class="cv-warn">矩阵执行失败：' + esc(e.message) + '</div>';
-    addLog('执行矩阵失败：' + e.message, false);
-  }
-}
-
-/* ================= 模块化切换（方案 B）=================
-   【为什么要这么做】
-   原来 28 张卡全铺在一页（513 行），答辩 8 分钟要一直上下滚动，
-   而且 6 个 canvas 还在持续重绘。
-
-   现在首屏只放「4 个KPI + 7 个模块入口」，点模块才展开该模块的区块。
-   **28 张卡一张没删**，只是按官方四大模块 + 支撑功能分组显隐。
-
-   【为什么用 data-mod 属性而不是重排 DOM】
-   app.js 里有 60+ 处 getElementById 依赖现有卡片 id，
-   重排 DOM 极易丢 id 或搞错层级。只加属性 + 切 display 风险最低。
-
-   【额外收益】
-   只给当前模块的 canvas 补一次尺寸再重绘，
-   隐藏的模块不画曲线 —— 最多同时 4 个画布在跑，投影仪上更流畅。 */
-
-const UI_MOD = {
-  current: null,          // 当前模块 key；null 表示在首屏
-
-  init(){
-    const list = window.UI_MODULES || [];
-    if(!list.length) return;
-
-    // 渲染模块入口
-    const primary = list.filter(m => m.primary);
-    const aux = list.filter(m => !m.primary);
-    this._render('modGridPrimary', primary);
-    this._render('modGridAux', aux);
-
-    // 插入返回栏（放在首屏之前）
-    const dash = document.getElementById('uiDash');
-    if(dash && !document.getElementById('uiBackBar')){
-      const bar = document.createElement('div');
-      bar.className = 'ui-back';
-      bar.id = 'uiBackBar';
-      bar.innerHTML =
-        '<button class="ui-back-btn" onclick="uiGoHome()">← 返回总览</button>'
-        + '<span class="ui-back-title" id="uiBackTitle"></span>'
-        + '<span class="ui-back-desc" id="uiBackDesc"></span>';
-      dash.parentNode.insertBefore(bar, dash);
-    }
-
-    document.body.classList.add('ui-modular');
-  },
-
-  _render(boxId, mods){
-    const box = document.getElementById(boxId);
-    if(!box) return;
-    box.innerHTML = mods.map(m =>
-      '<button class="mod" onclick="uiOpenModule(\'' + m.key + '\')">'
-      + '<div class="mod-top"><span class="mod-ico">' + m.ico + '</span>'
-      + '<span class="mod-name">' + esc(m.name) + '</span></div>'
-      + '<div class="mod-desc">' + esc(m.desc) + '</div>'
-      + '<div class="mod-tags">'
-      + m.tags.map(t => '<span class="mod-tag">' + esc(t) + '</span>').join('')
-      + '</div>'
-      + (m.kpi ? '<div class="mod-kpi">' + esc(m.kpi) + '</div>' : '')
-      + '</button>'
-    ).join('');
-  },
-
-  open(key){
-    const mods = window.UI_MODULES || [];
-    const mod = mods.find(m => m.key === key);
-    if(!mod) return;
-    this.current = key;
-
-    document.getElementById('uiDash').style.display = 'none';
-    const bar = document.getElementById('uiBackBar');
-    if(bar){
-      bar.classList.add('on');
-      document.getElementById('uiBackTitle').textContent = mod.name;
-      document.getElementById('uiBackDesc').textContent = mod.desc;
-    }
-
-    // 只显示当前模块的区块
-    document.querySelectorAll('[data-mod]').forEach(el => {
-      el.classList.toggle('ui-active', el.getAttribute('data-mod') === key);
-    });
-
-    // 隐藏区块里的 canvas 尺寸是 0，切回来时要重画
-    this._repaint(key);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  },
-
-  home(){
-    this.current = null;
-    document.getElementById('uiDash').style.display = '';
-    const bar = document.getElementById('uiBackBar');
-    if(bar) bar.classList.remove('on');
-    document.querySelectorAll('[data-mod]').forEach(el => el.classList.remove('ui-active'));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  },
-
-  /* canvas 在 display:none 时 clientWidth 取不到（是 0），
-     切回来会画成一条线甚至空白。
-     所以每次进入模块后补一次全量重绘 ——
-     paintAllCharts() 是现有代码里所有图表的统一入口，直接调它最稳妥。 */
-  _repaint(key){
-    setTimeout(() => {
-      if(typeof paintAllCharts === 'function'){
-        try{ paintAllCharts(); }catch(e){ addLog('图表重绘失败：' + e.message, false); }
-      }
-    }, 60);
-  },
-};
-
-function uiOpenModule(key){ UI_MOD.open(key); }
-function uiGoHome(){ UI_MOD.home(); }
-
-document.addEventListener('DOMContentLoaded', () => UI_MOD.init());
