@@ -111,8 +111,40 @@ class FakeClient:
         self.received.append((coil_by_addr.get(address, f"addr{address}"), bool(value)))
 
 
-def build_manager(actions, profiles):
-    """构造一个只保留 coordinated_send 所需部分的 DeviceManager。"""
+class FailingClient(FakeClient):
+    """【2026-10-22 review 修正 —— 错误路径】写入时抛异常的客户端。
+
+    【为什么要专门造一个】
+    原来所有用例的FakeClient.write_coil 都**永不抛异常**，
+    于是整个文件只覆盖「每台设备都写成功」这一条happy path。
+    生产侧 coordinated_send 里的
+        marks.append(fut.result(timeout=30))
+        errors.append(f"{p.name}: {e}")
+    完全没有守护 —— 这两行被删掉、被改穿，测试依然全绿。
+
+    真实场景里写线圈是会失败的：ModbusException（从站无响应/地址越界）、
+    断线、超时都可能。所以错误路径必须有用例。
+    """
+
+    def __init__(self, profile, exc=None):
+        super().__init__(profile)
+        self._exc = exc or mc.ModbusError(
+            f"模拟写入失败：{profile.id} 从站无响应")
+
+    def write_coil(self, address=None, value=None, device_id=None):
+        # 抛之前先记账：如果连「准备写」都没发生，
+        # 用例就能区分「抛异常」和「压根没被调度」这两种失败。
+        super().write_coil(address=address, value=value, device_id=device_id)
+        raise self._exc
+
+
+def build_manager(actions, profiles, fail_ids=()):
+    """构造一个只保留 coordinated_send 所需部分的 DeviceManager。
+
+    【2026-10-22 review 修正 —— 错误路径】
+    fail_ids 里的 profile_id 会拿到 FailingClient（写入抛异常），
+    其余拿普通 FakeClient，用来构造「一台成功 + 一台抛异常」的场景。
+    """
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)   # 绕过 __init__ 的真实连接
     mgr._lock = __import__("threading").Lock()
     # 【2026-10-22 review 修正 —— 不再手动补 _stats_lock / _stats】
@@ -134,16 +166,28 @@ def build_manager(actions, profiles):
 
     def client_for(p):
         if p.id not in mgr._clients:
-            mgr._clients[p.id] = FakeClient(p)
+            if p.id in fail_ids:
+                mgr._clients[p.id] = FailingClient(p)
+            else:
+                mgr._clients[p.id] = FakeClient(p)
         return mgr._clients[p.id]
     mgr.client_for = client_for
     return mgr, orig_get, orig_cf
 
 
-def run_coordinated(actions, profiles):
-    mgr, orig_get, orig_cf = build_manager(actions, profiles)
+def run_coordinated(actions, profiles, fail_ids=()):
+    mgr, orig_get, orig_cf = build_manager(actions, profiles, fail_ids)
     try:
         return mgr.coordinated_send(actions)
+    except Exception as e:
+        # 【2026-10-22 review 修正 —— 错误路径】
+        # 生产代码**不应该**把异常放出来：调用方是 HTTP 端点，
+        # 一旦异常穿出去就是 500，而不是结构化的
+        # {"ok": False, "errors": [...]}。
+        # 这里把它转成同形状的返回值，便于统一断言，
+        # 同时记录 _raised 以便用例区分「返回 ok=False」与「直接崩」。
+        return {"ok": False, "devices": [], "errors": [f"RAISED: {e!r}"],
+                "_raised": True}
     finally:
         mc.profile_store.get = orig_get
 
@@ -248,6 +292,78 @@ def main() -> int:
     check("单设备返回 ok", r1.get("ok") is True)
     check("单设备时序误差为 0", r1.get("timing_spread_ms") == 0.0,
           str(r1.get("timing_spread_ms")))
+
+    # --------------------------------------------------------
+    # 【2026-10-22 review 修正 —— 错误路径守护】
+    # 原来这个文件里所有用例的 write_coil 都**永不抛异常**，
+    # 只覆盖了「每台设备都写成功」这一条 happy path。
+    # 生产代码里这两行没有任何守护：
+    #     marks.append(fut.result(timeout=30))
+    #     errors.append(f"{p.name}: {e}")
+    # 删掉 / 改穿，本文件依然全绿。
+    print("\n--- 场景 5：一台成功 + 一台抛异常 ---")
+
+    # ---- 5a：ok 必须为False ----
+    r5 = run_coordinated(actions, profiles, fail_ids=("robot",))
+    check("有设备写入失败时 ok=False",
+          r5.get("ok") is False, str(r5.get("errors")))
+    check("异常没有穿出 coordinated_send（未抛到调用方）",
+          not r5.get("_raised"), str(r5.get("errors")))
+
+    # ---- 5b：errors 里必须点名失败设备 ----
+    errs5 = r5.get("errors") or []
+    check("errors 里点名了失败的设备（robot）",
+          any("robot" in str(e) for e in errs5), str(errs5))
+    check("errors 里带上了异常信息（不是空壳）",
+          any("模拟写入失败" in str(e) or "无响应" in str(e) for e in errs5),
+          str(errs5))
+    check("errors 里没有把成功设备也报成失败",
+          not any("PLC" in str(e) for e in errs5), str(errs5))
+
+    # ---- 5c：部分失败不能污染成功的那台 ----
+    # 这是最关键的一条：并行下发的一台炸了，
+    # 另一台**必须仍然收到自己的 coil**（不能被连累）。
+    mgr5, orig_get5, _ = build_manager(actions, profiles, fail_ids=("robot",))
+    try:
+        mgr5.coordinated_send(actions)
+    finally:
+        mc.profile_store.get = orig_get5
+    plc_recv5 = mgr5._clients["plc"].received
+    robot_recv5 = mgr5._clients["robot"].received
+    check("成功的那台仍收到 1 条指令",
+          len(plc_recv5) == 1, str(plc_recv5))
+    check("成功的那台收到的是自己的 robot_running",
+          plc_recv5 and plc_recv5[0][0] == "robot_running",
+          str(plc_recv5))
+    check("失败的那台也走到了写入（抛异常而非被跳过）",
+          len(robot_recv5) == 1, str(robot_recv5))
+
+    # ---- 5d：marks 只记成功的设备 ----
+    marks5 = r5.get("devices") or []
+    mark_ids5 = sorted(m["id"] for m in marks5)
+    check("marks 只包含成功的设备（不含 robot）",
+          "robot" not in mark_ids5, str(mark_ids5))
+    check("marks 包含成功的设备（plc）",
+          "plc" in mark_ids5, str(mark_ids5))
+
+    # ---- 5e：两台都失败 → ok=False，errors 有两条 ----
+    r5e = run_coordinated(actions, profiles, fail_ids=("plc", "robot"))
+    errs5e = r5e.get("errors") or []
+    check("两台都失败时 ok=False", r5e.get("ok") is False, str(errs5e))
+    check("两台都失败时 errors 有 2 条",
+          len(errs5e) == 2, f"{len(errs5e)} 条：{errs5e}")
+    check("两台都失败时 marks 为空",
+          len(r5e.get("devices") or []) == 0,
+          str(r5e.get("devices")))
+
+    # ---- 5f：反向对照 —— 全成功时 errors 必须为空 ----
+    # 防止「把 errors 判据写得过宽」导致假绿：
+    # 比如把 ok 恒写成 False、或者 errors 恒非空也算通过。
+    r5f = run_coordinated(actions, profiles)
+    check("反向对照：全成功时 ok=True",
+          r5f.get("ok") is True, str(r5f.get("errors")))
+    check("反向对照：全成功时 errors 为空",
+          not (r5f.get("errors")), str(r5f.get("errors")))
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)

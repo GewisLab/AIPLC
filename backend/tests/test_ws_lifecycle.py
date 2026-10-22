@@ -95,6 +95,9 @@ def make_service():
     # 【2026-10-22】H2 修正引入的实例级在途任务计数
     svc._pending_sends = 0
     svc._pending_lock = threading.Lock()
+    # 【2026-10-22 review 修正】在途额度改为**按订阅者隔离**，
+    # 少了这个字典 _broadcast 会直接 AttributeError。
+    svc._pending_by_sub = {}
     # 【2026-10-22 review 修正】广播轮转游标 ——
     # 不初始化的话 _broadcast 里 getattr 取默认值 0，
     # 场景 8e 的「游标在推进」断言就会误判。
@@ -419,8 +422,18 @@ def main() -> int:
     alive8 = sum(1 for w in subs8 if w in svc8._subscribers)
     check(f"订阅者超过上限时，不无条件下线健康订阅者（{alive8}/{n_subs} 仍在）",
           alive8 == n_subs, f"只剩 {alive8} 个")
-    check("在途任务数不超过上限",
-          svc8._pending_sends <= limit, str(svc8._pending_sends))
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    # 原来这里断言的是「总在途 ≤ _MAX_PENDING_SENDS」，
+    # 也就是**共享桶**语义。共享桶已移除（它就是队头阻塞的根因），
+    # 内存护栏改由「订阅者总数 × per_sub」承担。
+    worst8 = max(svc8._pending_by_sub.values(), default=0)
+    check(f"每个订阅者的在途数不超过自己的额度（最坏 {worst8} ≤ "
+          f"{svc8._MAX_PENDING_PER_SUB}）",
+          worst8 <= svc8._MAX_PENDING_PER_SUB, str(worst8))
+    check(f"总在途数有界（{svc8._pending_sends} ≤ {n_subs} × "
+          f"{svc8._MAX_PENDING_PER_SUB}）",
+          svc8._pending_sends <= n_subs * svc8._MAX_PENDING_PER_SUB,
+          str(svc8._pending_sends))
 
     # ---- 8b：任务完成后在途计数要降下来 ----
     # 用一个**很快就完成**的订阅者来验证递减：
@@ -439,9 +452,12 @@ def main() -> int:
 
     # ---- 8c：单个慢客户端堆积时，背压要真的触发 ----
     # 订阅者只有 1 个（远小于上限），但它的发送一直堵着 →
-    # 反复广播后，在途数应该累积到上限并开始限流。
+    # 反复广播后，它自己的在途数应该累积到额度并开始限流。
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    # 原来这里调的是共享桶 _MAX_PENDING_SENDS，断言也全是桶语义。
+    # 桶已移除，改为该订阅者自己的额度 _MAX_PENDING_PER_SUB。
     svc8c = make_service()
-    svc8c._MAX_PENDING_SENDS = 3        # 把上限调小，便于观察
+    svc8c._MAX_PENDING_PER_SUB = 3      # 把该订阅者自己的额度调小，便于观察
     class VerySlowWS(AliveWS):
         async def send_json(self, data):
             self.sent += 1
@@ -453,14 +469,14 @@ def main() -> int:
         run_broadcast(svc8c, {"connected": True, "n": i})
         time.sleep(0.02)
     time.sleep(0.2)
-    check(f"单个慢客户端堆积时背压会触发（在途 {svc8c._pending_sends}）",
-          svc8c._pending_sends >= svc8c._MAX_PENDING_SENDS,
-          f"在途 {svc8c._pending_sends}，上限 {svc8c._MAX_PENDING_SENDS}")
+    check(f"单个慢客户端堆积时背压会触发（在途 {slow8.sent}）",
+          slow8.sent >= svc8c._MAX_PENDING_PER_SUB,
+          f"在途 {slow8.sent}，额度 {svc8c._MAX_PENDING_PER_SUB}")
     check("背压不误伤订阅者（慢客户端仍保留）",
           slow8 in svc8c._subscribers)
     check("背压生效后不再无限增长（在途数有上限）",
-          svc8c._pending_sends <= svc8c._MAX_PENDING_SENDS,
-          str(svc8c._pending_sends))
+          slow8.sent <= svc8c._MAX_PENDING_PER_SUB,
+          str(slow8.sent))
     time.sleep(0.2)
 
     # ---- 8d：背压跳过时，skipped 计数必须反映**真实**跳过数 ----
@@ -479,8 +495,13 @@ def main() -> int:
     subs8d = [StuckWS() for _ in range(n8d)]
     for w in subs8d:
         svc8d._subscribers.add(w)
-    # 人为把在途数顶到上限 → 本帧一个都发不出去
-    svc8d._pending_sends = svc8d._MAX_PENDING_SENDS
+    # 人为把每个订阅者自己的在途额度顶满 → 本帧一个都发不出去
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    # 原来这里顶的是共享桶 self._pending_sends。共享桶已移除，
+    # 现在只有按订阅者隔离的额度能触发限流。
+    for w in subs8d:
+        svc8d._pending_by_sub[id(w)] = svc8d._MAX_PENDING_PER_SUB
+        svc8d._pending_sends += svc8d._MAX_PENDING_PER_SUB
     svc8d._rr_cursor = 0
     # 直接调 _broadcast 拿返回值不方便（它不返回 skipped），
     # 所以用日志捕获：把 logger.warning 挂个钩子。
@@ -511,13 +532,18 @@ def main() -> int:
     # 前 64 个畅通无阻，第 65 个之后**永远收不到帧**。
     #
     # 关键设计：订阅者要**慢但会完成**（sleep 后正常返回）。
-    #   - 慢：在途数不会立刻归零，每帧只发得下一部分 → 制造「发不完」；
-    #   - 会完成：不然在途数永久顶死，所有人永远发不到，测不出轮转。
+    #   - 慢：在途额度不会立刻归零，每帧只发得下一部分 → 制造「发不完」；
+    #   - 会完成：不然额度永久顶死，所有人永远发不到，测不出轮转。
     # 真实场景里慢客户端会被 _SEND_TIMEOUT_S 超时摘掉，
     # 所以「永远堵死」不是生产行为，用它测轮转会误判。
+    #
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    # 原来用共享桶 _MAX_PENDING_SENDS=3 制造「每帧最多发 3 个」。
+    # 共享桶已移除，改用 per_sub=1 —— 同样能让额度「发不完」，
+    # 但不再牵连其他订阅者。
     svc8e = make_service()
     svc8e._loop = runner.loop
-    svc8e._MAX_PENDING_SENDS = 3        # 每帧最多发 3 个
+    svc8e._MAX_PENDING_PER_SUB = 1      # 每个订阅者同时只允许 1 帧在途
     n8e = 6
 
     class SlowFinishingWS(AliveWS):
@@ -546,11 +572,11 @@ def main() -> int:
           max(w.sent for w in subs8e) - min(w.sent for w in subs8e) <= 1,
           str([w.sent for w in subs8e]))
 
-    # ---- 8f：轮转不能牺牲「在途数有上限」这个硬约束 ----
-    # 轮转只是换了个发帧顺序，不能导致在途任务数失控。
+    # ---- 8f：轮转不能牺牲「在途额度有上限」这个硬约束 ----
+    # 轮转只是换了个发帧顺序，不能导致任何订阅者的在途数失控。
     svc8f = make_service()
     svc8f._loop = runner.loop
-    svc8f._MAX_PENDING_SENDS = 3
+    svc8f._MAX_PENDING_PER_SUB = 1
     subs8f = [StuckWS() for _ in range(10)]
     for w in subs8f:
         svc8f._subscribers.add(w)
@@ -558,13 +584,106 @@ def main() -> int:
         run_broadcast(svc8f, {"connected": True, "n": i})
         time.sleep(0.05)
     time.sleep(0.2)
-    check(f"轮转后在途数仍受上限约束（{svc8f._pending_sends} ≤ {svc8f._MAX_PENDING_SENDS}）",
-          svc8f._pending_sends <= svc8f._MAX_PENDING_SENDS,
-          str(svc8f._pending_sends))
+    worst8f = max(svc8f._pending_by_sub.values(), default=0)
+    check(f"轮转后每个订阅者的在途数仍受额度约束（最坏 {worst8f} ≤ "
+          f"{svc8f._MAX_PENDING_PER_SUB}）",
+          worst8f <= svc8f._MAX_PENDING_PER_SUB,
+          str(worst8f))
     check("轮转不误伤订阅者（全部保留）",
           all(w in svc8f._subscribers for w in subs8f),
-          f"剩余 {len(svc8f._subscribers)}/{n8d}")
+          f"剩余 {len(svc8f._subscribers)}/{len(subs8f)}")
     time.sleep(0.2)
+
+    # ---- 8g：慢客户端不得连累健康客户端（队头阻塞守护）----
+    # 【2026-10-22 review 修正 —— 跨订阅者队头阻塞】
+    #
+    # 原实现用的是**全局共享桶** self._pending_sends：
+    #   投递前 +1，_send_with_timeout 结束（成功/异常/5s 超时）才 -1。
+    # _collect_loop 是 10Hz ⇒ 一个卡住的客户端在 5 秒超时前
+    # 可以独自累计约 50 个在途名额。
+    # 于是「2 个慢客户端」就能把 64 个名额占满约 5 秒，
+    # 期间**包括完全健康、毫秒级返回的前端在内**的所有订阅者
+    # 都被 `continue` 跳过 —— 前端整页实时数据冻结数秒。
+    #
+    # 故障注入实测（60 帧 ≈ 6 秒稳态）：
+    #   健康客户端只收到 12/60 帧，丢失 80%。
+    #
+    # 现在额度按订阅者隔离（_MAX_PENDING_PER_SUB），
+    # 单个订阅者超限只跳过它自己；
+    # 并且**不再有共享桶闸门**（否则只是把队头阻塞推迟，不是消除）。
+    #
+    # 【重要】这里必须用**稳态持续广播**而不是一次性几帧：
+    # 轮转机制会让健康订阅者偶尔排到前面，帧数少时可能侥幸全收到，
+    # 造成假绿（第一轮注入就是这么漏掉的）。
+    svc8g = make_service()
+    svc8g._loop = runner.loop
+    svc8g._MAX_PENDING_PER_SUB = 2      # 每个订阅者自己的额度
+    n_slow = 2
+    slow8g = [StuckWS() for _ in range(n_slow)]
+    fast8g = AliveWS()
+    for w in slow8g:
+        svc8g._subscribers.add(w)
+    svc8g._subscribers.add(fast8g)
+
+    frames8g = 60                      # 6 秒 @10Hz，贴近真实稳态
+    for i in range(frames8g):
+        run_broadcast(svc8g, {"connected": True, "n": i})
+        time.sleep(0.02)
+    time.sleep(0.3)
+
+    rate8g = fast8g.sent / frames8g
+    check(f"慢客户端不得连累健康客户端（健康端收到 {fast8g.sent}/{frames8g} 帧，"
+          f"{rate8g:.0%}）",
+          rate8g >= 0.95,
+          f"健康客户端只收到 {fast8g.sent}/{frames8g} 帧，丢失 "
+          f"{frames8g - fast8g.sent} 帧 —— 跨订阅者队头阻塞")
+    check("慢客户端各自被自己的额度拦住（未挤占他人）",
+          all(w.sent <= svc8g._MAX_PENDING_PER_SUB + 1 for w in slow8g),
+          str([w.sent for w in slow8g]))
+    check("健康客户端没有被误下线",
+          fast8g in svc8g._subscribers)
+    check("健康客户端在途额度已归零（未虚高）",
+          svc8g._pending_by_sub.get(id(fast8g), 0) == 0,
+          str(svc8g._pending_by_sub))
+    check("_pending_by_sub 无泄漏（健康订阅者条目已清理）",
+          id(fast8g) not in svc8g._pending_by_sub,
+          str(list(svc8g._pending_by_sub.keys())))
+    time.sleep(0.2)
+
+    # ---- 8h：订阅者上限是内存护栏的真正落点 ----
+    # 广播闸门不再有共享桶，总在途的上界只能靠
+    # 「订阅者数 × per_sub」来保证 ⇒ 必须真的拒绝超额订阅，
+    # 否则护栏就空转了。
+    svc8h = make_service()
+    svc8h._loop = runner.loop
+    svc8h._MAX_SUBSCRIBERS = 4
+    for i in range(svc8h._MAX_SUBSCRIBERS):
+        svc8h._subscribers.add(AliveWS())
+    rejected = False
+    try:
+        runner.run(svc8h.subscribe(AliveWS()))
+    except RuntimeError as e:
+        rejected = "上限" in str(e)
+    check("订阅者满员时拒绝新订阅（内存护栏）",
+          rejected and len(svc8h._subscribers) == svc8h._MAX_SUBSCRIBERS,
+          f"订阅数 {len(svc8h._subscribers)}，上限 {svc8h._MAX_SUBSCRIBERS}")
+
+    # 满员拒绝不能误伤已有订阅者
+    check("拒绝对已有订阅者无影响",
+          len(svc8h._subscribers) == svc8h._MAX_SUBSCRIBERS,
+          str(len(svc8h._subscribers)))
+
+    # 下线一个之后应能重新订阅（护栏不是永久封死）
+    victim = next(iter(svc8h._subscribers))
+    svc8h.unsubscribe(victim)
+    ok_again = False
+    try:
+        runner.run(svc8h.subscribe(AliveWS()))
+        ok_again = len(svc8h._subscribers) == svc8h._MAX_SUBSCRIBERS
+    except RuntimeError:
+        ok_again = False
+    check("下线一个后可重新订阅（护栏可回收）", ok_again,
+          str(len(svc8h._subscribers)))
 
     # --------------------------------------------------------
     runner.close()
