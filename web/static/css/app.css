@@ -367,6 +367,13 @@
   .dev-msg.show{display:block}
   .dev-msg.ok{background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
   .dev-msg.bad{background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+  /* 【review 修正 2026-10-22】失败常驻提示的关闭按钮 */
+  .dev-msg-close{
+    margin-top:5px;padding:3px 8px;font-size:11px;cursor:pointer;
+    background:transparent;border:1px solid var(--border);
+    border-radius:5px;color:var(--muted);
+  }
+  .dev-msg-close:hover{background:var(--bg-soft);color:var(--text)}
   @media(max-width:640px){.dev-grid{grid-template-columns:1fr}}
 
   /* 三层校验与冲突展示 */

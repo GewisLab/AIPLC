@@ -273,11 +273,13 @@
     </div>
     <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
       <div class="tj-field" style="width:210px">
-        <label>机器人型号</label>
+        <!-- 【P3 修正 2026-10-22】label 加 for，与控件关联。
+             否则点击标签不会聚焦控件，读屏软件也读不出关联关系。 -->
+        <label for="tjModel">机器人型号</label>
         <select id="tjModel" onchange="tjModelChanged()"></select>
       </div>
       <div class="tj-field" style="flex:1;min-width:280px">
-        <label>关节轨迹点（JSON，每点 [a1..a6]）</label>
+        <label for="tjPoints">关节轨迹点（JSON，每点 [a1..a6]）</label>
         <textarea id="tjPoints" rows="4" spellcheck="false"></textarea>
       </div>
       <button class="btn" id="tjRunBtn" onclick="runTrajectoryOptimize()">执行优化</button>
