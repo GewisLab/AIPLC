@@ -70,8 +70,20 @@ class AliveWS:
 
 
 def make_service():
-    """造一个只含 _broadcast / subscribe 所需状态的 service 实例。"""
-    svc = ds.DataService.__new__(ds.DataService)
+    """造一个只含 _broadcast / subscribe 所需状态的 service 实例。
+
+    【2026-10-22】用 object.__new__ 绕过 DataService 的**单例** __new__ ——
+    DataService.__new__ 返回的是全局 cls._instance，
+    所以 `ds.DataService.__new__(ds.DataService)` 每次拿到的都是**同一个对象**，
+    场景之间会互相污染：
+      - 场景 6 把 `_broadcast` 换成 lambda（记下广播帧），
+        之后所有 make_service() 拿到的都是那个 lambda ——
+        场景 8 的真实 _broadcast 根本没被调用，测不到背压；
+      - 场景 8 清空订阅者集合会清掉前面场景的。
+
+    单元测试本来就该用**互相独立**的实例，所以直接绕开单例。
+    """
+    svc = object.__new__(ds.DataService)
     svc._subscribers = set()
     svc._loop = None
     svc._lock = threading.Lock()
@@ -80,6 +92,9 @@ def make_service():
     svc._sample_hz = 0.0
     svc._errors = 0
     svc._last_error = ""
+    # 【2026-10-22】H2 修正引入的实例级在途任务计数
+    svc._pending_sends = 0
+    svc._pending_lock = threading.Lock()
     return svc
 
 
@@ -356,6 +371,93 @@ def main() -> int:
           _b7 and broadcasted7[-1].get("sensors", {}).get("nested")
           is not shared_sensors["nested"],
           "" if _b7 else "没收到广播帧")
+
+    # --------------------------------------------------------
+    print("\n--- 场景 8：H2 背压按真实在途任务数（H2 修正）---")
+    # 【2026-10-22】review 指出：原实现的 `pending` 是
+    # **每次广播从 0 重新计数**的循环下标，
+    # 统计的是「本次广播里第几个订阅者」，
+    # 而不是注释宣称的「在途未完成发送任务数」：
+    #
+    #   - 订阅者 > 64 时，第 65 个及以后**每次广播**都被无条件下线，
+    #     与它们是否健康无关；
+    #   - 单个慢客户端堆积几百个 future，只要订阅者总数 ≤64 就永不触发限流。
+    #
+    # 现在改成实例级 `_pending_sends`（投递 +1、任务完成 -1），
+    # 超限时**跳过本帧**而不是下线订阅者。
+
+    # ---- 8a：订阅者超过上限时，不应无条件下线健康的订阅者 ----
+    svc8 = make_service()
+    limit = ds.DataService._MAX_PENDING_SENDS
+    n_subs = limit + 10          # 故意超过上限
+    subs8 = [AliveWS() for _ in range(n_subs)]
+    for w in subs8:
+        svc8._subscribers.add(w)
+    # 用现成的 runner.loop —— 它是真正在跑的 loop。
+    # 【踩坑】自己 asyncio.new_event_loop() 另建一个不行：
+    # LoopRunner._run 里有 asyncio.set_event_loop(self.loop)，
+    # 另建的 loop 在当前线程上下文里是「外来」的，
+    # 投递出去的协程跑不起来 → 在途数恒为 0，测不到背压。
+    loop8 = runner.loop
+    svc8._loop = loop8
+    # 让每个订阅者的 send_json 都不返回 → 任务全部堵着
+    class StuckWS(AliveWS):
+        async def send_json(self, data):
+            self.sent += 1
+            await asyncio.sleep(30)      # 永远不完成
+    subs8 = [StuckWS() for _ in range(n_subs)]
+    svc8._subscribers.clear()
+    for w in subs8:
+        svc8._subscribers.add(w)
+
+    run_broadcast(svc8, {"connected": True, "n": 1})
+    time.sleep(0.3)
+    alive8 = sum(1 for w in subs8 if w in svc8._subscribers)
+    check(f"订阅者超过上限时，不无条件下线健康订阅者（{alive8}/{n_subs} 仍在）",
+          alive8 == n_subs, f"只剩 {alive8} 个")
+    check("在途任务数不超过上限",
+          svc8._pending_sends <= limit, str(svc8._pending_sends))
+
+    # ---- 8b：任务完成后在途计数要降下来 ----
+    # 用一个**很快就完成**的订阅者来验证递减：
+    # 投递 3 个立即返回的发送，等它们跑完后在途数应回到 0。
+    svc8b = make_service()
+    svc8b._loop = runner.loop
+    quick = [AliveWS() for _ in range(3)]
+    for w in quick:
+        svc8b._subscribers.add(w)
+    run_broadcast(svc8b, {"connected": True, "n": 2})
+    time.sleep(0.5)
+    check("发送任务完成后在途计数归零（不会永久虚高）",
+          svc8b._pending_sends == 0, str(svc8b._pending_sends))
+    check("快速订阅者都收到了帧",
+          all(w.sent == 1 for w in quick), str([w.sent for w in quick]))
+
+    # ---- 8c：单个慢客户端堆积时，背压要真的触发 ----
+    # 订阅者只有 1 个（远小于上限），但它的发送一直堵着 →
+    # 反复广播后，在途数应该累积到上限并开始限流。
+    svc8c = make_service()
+    svc8c._MAX_PENDING_SENDS = 3        # 把上限调小，便于观察
+    class VerySlowWS(AliveWS):
+        async def send_json(self, data):
+            self.sent += 1
+            await asyncio.sleep(30)
+    slow8 = VerySlowWS()
+    svc8c._subscribers.add(slow8)
+    svc8c._loop = runner.loop     # 同上：必须用真正在跑的 loop
+    for i in range(10):
+        run_broadcast(svc8c, {"connected": True, "n": i})
+        time.sleep(0.02)
+    time.sleep(0.2)
+    check(f"单个慢客户端堆积时背压会触发（在途 {svc8c._pending_sends}）",
+          svc8c._pending_sends >= svc8c._MAX_PENDING_SENDS,
+          f"在途 {svc8c._pending_sends}，上限 {svc8c._MAX_PENDING_SENDS}")
+    check("背压不误伤订阅者（慢客户端仍保留）",
+          slow8 in svc8c._subscribers)
+    check("背压生效后不再无限增长（在途数有上限）",
+          svc8c._pending_sends <= svc8c._MAX_PENDING_SENDS,
+          str(svc8c._pending_sends))
+    time.sleep(0.2)
 
     # --------------------------------------------------------
     runner.close()
