@@ -578,6 +578,69 @@ global.fetch = async (url, opts) => {
       : '❌ 关闭按钮缺失（手动类提示将无法关闭）');
   }
 
+    /* ===== 模块化 UI 的「结构 / 样式 / 逻辑」三件套守护 =====
+       【为什么加这个断言】
+       2026-10-22 事故：index.html 里有 #uiDash / .kpi-row / data-mod 这些
+       结构，UI_MODULES 数据也在，但对应的 CSS 和 JS **从未进过master**。
+       后果是首屏 KPI 以裸文本形式平铺，28 张卡片全部堆着，
+       而 verify_panels.js 当时 37 项全绿 —— 没有任何一条断言能发现。
+
+       「结构在、样式/逻辑缺」这种半成品状态，必须有断言守住。 */
+    {
+      /* appCss / appJs / indexHtml 上面是在if 块里声明的，
+         出了那个块就不可见 —— 这里自己读一遍，避免依赖块级作用域。 */
+      const modCss = fs.readFileSync(
+        path.join(ROOT, 'web/static/css/app.css'), 'utf8');
+      const modJs = fs.readFileSync(APP, 'utf8');
+      const tpl = fs.readFileSync(
+        path.join(ROOT, 'web/templates/index.html'), 'utf8');
+
+      /* 1) 样式层：模块化 UI 的类必须都有 CSS 规则。
+            缺任何一条，浏览器就把它当裸文本 —— 就是事故当天的样子。 */
+      const needCss = ['.kpi-row', '.kpi{', '.mod-grid', '.mod{',
+                       '.section-title', '.ui-back', 'body.ui-modular'];
+      const lackCss = needCss.filter(sel => !modCss.includes(sel));
+      console.log(lackCss.length === 0
+        ? `✅ 模块化 UI 的 CSS 齐全（${needCss.length} 条关键规则）`
+        : '❌ 模块化 UI 缺 CSS: ' + lackCss.join(', '));
+
+      /* 2) 逻辑层：必须真有 JS 在挂 ui-modular 类并渲染模块卡。
+            只看 index.html 有没有 data-mod 是不够的 ——
+            没有人给 body 加类，显隐规则等于没写。 */
+      const needJs = ['setupModularUI', 'modGridPrimary', 'ui-modular',
+                      'data-mod-key', 'uiBackBtn'];
+      const lackJs = needJs.filter(k => !modJs.includes(k));
+      console.log(lackJs.length === 0
+        ? `✅ 模块化 UI 的 JS 齐全（${needJs.length} 个关键标记）`
+        : '❌ 模块化 UI 缺 JS: ' + lackJs.join(', '));
+
+      /* 3) 契约层：HTML 侧的容器与数据源要对得上 JS。
+            modGridPrimary/Aux 缺失 => JS 渲染不到模块卡；
+            UI_MODULES 为空 => 渲染出空网格。 */
+      const hasGrids = /id="modGridPrimary"/.test(tpl) && /id="modGridAux"/.test(tpl);
+      const hasBack = /id="uiBack"/.test(tpl);
+      const hasMods = /window\.UI_MODULES\s*=\s*\[/.test(tpl);
+      console.log(hasGrids && hasBack && hasMods
+        ? '✅ 模块化 UI 的 HTML 契约齐全（两个网格 + 返回栏 + UI_MODULES）'
+        : `❌ 模块化 UI 的 HTML 契约缺失: 网格=${hasGrids} 返回栏=${hasBack} 数据=${hasMods}`);
+
+      /* 4) 反向对照：data-mod 必须真的有值。
+            如果 index.html 里的 data-mod 全被清空，
+            点任何模块都会「一个区块都不亮」—— 但上面几条断言照样全绿。 */
+      const modCount = (tpl.match(/data-mod="/g) || []).length;
+      console.log(modCount > 0
+        ? `✅ 顶层区块确实带 data-mod（${modCount} 处）`
+        : '❌ 没有任何 data-mod，点模块将无区块可展开');
+
+      /* 5) KPI 的 id 要在 HTML 里 —— JS 靠 id 写回真实数值，
+            没有 id 就是「KPI 永远是 HTML 里的静态假数」。 */
+      const kpiIds = ['kpiHz', 'kpiDev', 'kpiDays', 'kpiAlarm'];
+      const lackKpi = kpiIds.filter(k => !tpl.includes(k));
+      console.log(lackKpi.length === 0
+        ? '✅ 四个 KPI 都有 id（可被 JS 刷成真实数值）'
+        : '❌ KPI 缺 id，页面会一直显示静态假数: ' + lackKpi.join(', '));
+    }
+
   printSummary();
 
 })();

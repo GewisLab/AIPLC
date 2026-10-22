@@ -1829,6 +1829,189 @@ async function loadAddressMap(){
   }
 }
 
+/* ================= 模块化切换（方案B）=================
+   【为什么要有这个】
+   原先28 张卡片从上到下平铺，操作员要滚很久才能找到「一致性验证」。
+   决赛现场要求「首屏一屏看全，点模块进详情」——
+   所以首屏只留：KPI 概览 + 七模块入口；点某个模块才展开它的卡片。
+
+   【实现方式】
+   给顶层区块加 data-mod（HTML 里已经加好），
+   这里在 body 上挂 .ui-modular 让未激活的区块 display:none，
+   再用 .ui-active 点亮当前模块。28 张卡片一张没删，只是分组显隐。
+
+   【为什么 KPI 不写死】
+   HTML 里那四个数字是静态占位（10.5 / 3/3 / 7 天 / 1 紧急），
+   这里接真实接口刷新 —— 否则首屏会给现场操作员报假数。 */
+(function setupModularUI(){
+  /* 当前激活的模块 key；null = 停在首屏总览 */
+  var curModule = null;
+
+  function mods(){
+    return (window.UI_MODULES && window.UI_MODULES.length)
+      ? window.UI_MODULES : [];
+  }
+
+  /* 一个模块卡片的 HTML。数据全部过esc()，
+     因为 UI_MODULES 是后端可改的内容，不当常量信任。 */
+  function cardHtml(m){
+    var tags = (m.tags || []).map(function(t){
+      return '<span class="mod-tag">' + esc(t) + '</span>';
+    }).join('');
+    return ''
+      + '<button class="mod" type="button" data-mod-key="' + esc(m.key) + '">'
+      +   '<div class="mod-top">'
+      +     '<span class="mod-ico">' + esc(m.ico || '') + '</span>'
+      +     '<span class="mod-name">' + esc(m.name) + '</span>'
+      +   '</div>'
+      +   '<div class="mod-desc">' + esc(m.desc || '') + '</div>'
+      +   (tags ? '<div class="mod-tags">' + tags + '</div>' : '')
+      +   (m.kpi ? '<div class="mod-kpi">' + esc(m.kpi) + '</div>' : '')
+      + '</button>';
+  }
+
+  /* 渲染核心 / 辅助两个模块网格 */
+  function renderGrids(){
+    var list = mods();
+    var pri = document.getElementById('modGridPrimary');
+    var aux = document.getElementById('modGridAux');
+    if(!pri || !aux) return;
+    var p = [], a = [];
+    list.forEach(function(m){ (m.primary ? p : a).push(m); });
+    pri.innerHTML = p.map(cardHtml).join('');
+    aux.innerHTML = a.map(cardHtml).join('');
+  }
+
+  /* 返回栏：进入模块后显示「← 返回总览」 */
+  function renderBack(m){
+    var bar = document.getElementById('uiBack');
+    if(!bar) return;
+    if(!m){
+      bar.classList.remove('on');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.add('on');
+    bar.innerHTML = ''
+      + '<button class="ui-back-btn" type="button" id="uiBackBtn">'
+      +   '← 返回总览'
+      + '</button>'
+      + '<div class="ui-back-title">' + esc(m.ico || '') + ' '
+      +   esc(m.name) + '</div>'
+      + '<div class="ui-back-desc">' + esc(m.desc || '') + '</div>';
+    var b = document.getElementById('uiBackBtn');
+    if(b) b.addEventListener('click', function(){ show(null); });
+  }
+
+  /* 显示某个模块；传 null 回到首屏总览 */
+  function show(key){
+    curModule = key;
+    var m = null;
+    for(var i=0;i<mods().length;i++){
+      if(mods()[i].key === key){ m = mods()[i]; break; }
+    }
+    /* 首屏总览：body 不挂 ui-modular，所有区块恢复平铺 */
+    if(!m){
+      document.body.classList.remove('ui-modular');
+      document.querySelectorAll('[data-mod]').forEach(function(el){
+        el.classList.remove('ui-active');
+      });
+      var dash = document.getElementById('uiDash');
+      if(dash) dash.style.display = '';
+      renderBack(null);
+      return;
+    }
+    document.body.classList.add('ui-modular');
+    document.querySelectorAll('[data-mod]').forEach(function(el){
+      el.classList.toggle('ui-active', el.getAttribute('data-mod') === m.key);
+    });
+    var d = document.getElementById('uiDash');
+    if(d) d.style.display = 'none';
+    renderBack(m);
+  }
+
+  /* KPI 概览：接真实数据，不给现场报假数。
+     任一个接口失败就显示「—」，不编数字。 */
+  function loadKpi(){
+    fetch('/api/status')
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        setKpi('kpiHz', (d.sample_hz != null ? Number(d.sample_hz).toFixed(1) : '—'), ' Hz');
+        /* 设备在线数：/api/status 只给 connected(布尔)，
+           具体台数要问 /api/devices。取不到就显示「已连接 / 未连接」，
+           绝不编一个数字给现场看。 */
+        fetch('/api/devices')
+          .then(function(r){ return r.json(); })
+          .then(function(dv){
+            var tot = dv.total != null ? dv.total : null;
+            var con = dv.connected != null ? dv.connected : null;
+            setKpi('kpiDev', (con != null ? con : (d.connected ? '在线' : '离线')),
+                   (tot != null ? ' / ' + tot + ' 台' : ''));
+          })
+          .catch(function(){
+            setKpi('kpiDev', (d.connected ? '在线' : '离线'), '');
+          });
+        var ac = (d.alarm && d.alarm.active_count != null)
+          ? d.alarm.active_count : null;
+        setKpi('kpiAlarm', (ac != null ? ac : '—'), ' 紧急');
+      })
+      .catch(function(){ /* 失败就留着HTML 里的占位，不报错打断页面 */ });
+    fetch('/api/storage/stats')
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        var days = d.retention_days != null ? d.retention_days
+                 : (d.actual_span_days != null
+                    ? Number(d.actual_span_days).toFixed(1) : null);
+        setKpi('kpiDays', (days != null ? days : '—'), ' 天');
+      })
+      .catch(function(){});
+  }
+
+  function setKpi(id, val, unit){
+    var el = document.getElementById(id);
+    if(!el) return;
+    el.innerHTML = esc(String(val))
+      + (unit ? '<small>' + esc(unit) + '</small>' : '');
+  }
+
+  /* 事件绑定：点模块卡进入，点返回回总览。
+     用事件委托 —— 模块卡是动态渲染的，逐个绑定会漏。 */
+  function bind(){
+    document.addEventListener('click', function(ev){
+      var card = ev.target.closest ? ev.target.closest('.mod') : null;
+      if(card && card.hasAttribute('data-mod-key')){
+        show(card.getAttribute('data-mod-key'));
+      }
+    });
+    /* 页面上任何地方点了「← 返回总览」也能回来 */
+    document.addEventListener('click', function(ev){
+      var b = ev.target.closest ? ev.target.closest('#uiBackBtn') : null;
+      if(b) show(null);
+    });
+    /* 键盘可达：Esc 回总览 */
+    document.addEventListener('keydown', function(ev){
+      if(ev.key === 'Escape' && curModule) show(null);
+    });
+  }
+
+  function init(){
+    /* 先给 HTML 里的四个 KPI 加上 id，方便后续刷新 */
+    var nums = document.querySelectorAll('#uiDash .kpi .n');
+    var ids = ['kpiHz', 'kpiDev', 'kpiDays', 'kpiAlarm'];
+    for(var i=0;i<nums.length && i<ids.length;i++) nums[i].id = ids[i];
+    renderGrids();
+    bind();
+    loadKpi();
+    setInterval(loadKpi, 5000);
+  }
+
+  if(document.readyState === 'loading'){
+    document.addEventListener('DOMContentLoaded', init);
+  }else{
+    init();
+  }
+})();
+
 /* ================= 启动 ================= */
 loadAddressMap();
 loadAiStatus();

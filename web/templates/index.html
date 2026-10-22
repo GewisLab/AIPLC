@@ -18,22 +18,25 @@
     <div class="metric">采集频率 <b id="hz">0.0</b> Hz<span id="hzOk"></span></div>
   </div>
 </header>
+<!-- 【2026-10-22】模块化切换的返回栏：进入某个模块后由 app.js 填充 -->
+<div class="ui-back" id="uiBack"></div>
+
 <div id="uiDash">
   <div class="kpi-row">
     <div class="kpi">
-      <div class="n ok">10.5<small> Hz</small></div>
+      <div class="n ok" id="kpiHz">10.5<small> Hz</small></div>
       <div class="l">采集频率</div>
     </div>
     <div class="kpi">
-      <div class="n pri">3<small> / 3 台</small></div>
+      <div class="n pri" id="kpiDev">3<small> / 3 台</small></div>
       <div class="l">设备在线</div>
     </div>
     <div class="kpi">
-      <div class="n ok">7<small> 天</small></div>
+      <div class="n ok" id="kpiDays">7<small> 天</small></div>
       <div class="l">数据本地存储</div>
     </div>
     <div class="kpi">
-      <div class="n bad">1<small> 紧急</small></div>
+      <div class="n bad" id="kpiAlarm">1<small> 紧急</small></div>
       <div class="l">活动报警</div>
     </div>
   </div>
