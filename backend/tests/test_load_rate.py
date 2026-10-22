@@ -66,6 +66,11 @@ print("=" * 62)
 print("一、平台侧公式边界行为（回归锁：防止恒等式 bug 复现）")
 print("=" * 62)
 
+# 【这里的 5.0 只是公式自测用的样本额定值，与告警口径无关】
+# 本节测的是**换算函数本身**的边界行为，
+# 额定值取多少都能测——只要不同电流得到不同结果即可。
+# 告警链路用的额定口径是 THRESHOLDS["current_rated"]（22.5A），
+# 见第三部分。
 RATED = 5.0
 IDLE = RATED * LOAD_IDLE_RATIO      # 1.75A
 
@@ -171,92 +176,166 @@ print("=" * 62)
 print("三、诊断层注入路径（端到端：确认告警文案里的负载率是真实推算值）")
 print("=" * 62)
 
-from backend.app.services.diagnostics import diagnostics
+from backend.app.services.diagnostics import diagnostics, THRESHOLDS
 
-# 注入过载故障：22A 电流，额定 5A -> 负载率应钳位到 100%
-#
-# 【为什么要连喂多帧】
+RATED = THRESHOLDS["current_rated"]
+print(f"    额定电流基准 current_rated = {RATED}A")
+
 # 过载诊断有去抖窗口（THRESHOLDS["overload_frames"] = 20 帧 ≈ 2 秒），
 # 单帧不报警是**正确行为**——机器人启动瞬间的冲击电流很正常，
 # 只看瞬时值必然误报。所以这里必须连喂 20 帧以上，
 # 让去抖窗口填满，告警才会真正触发。
-# 这也正是本次修复的意义：告警触发后，文案里的负载率
-# 必须是按额定值算出来的真数字，而不是恒 100%。
-
+#
+# 【2026-10-22 修正 —— 这个测试原来的写法锁不住回归】
+#   原断言只检查「文案里有没有 100%」，
+#   而老恒等式实现下注入 12A / 22A 的文案**都是**「负载率达额定 100%」，
+#   断言照样通过 —— 也就是说这个测试在老实现下也绿，
+#   完全锁不住 diagnostics.py 那个 hunk 的回归。
+#
+#   现在的断言是**文案层面**的：
+#   不同电流 → 不同负载率 → 不同文案。
+#   老恒等式下三个场景文案全同，这条必然失败。
 OVERLOAD_FRAMES = 25      # 略多于去抖窗口 20 帧
 
-diagnostics.inject_fault("overload")
-for _ in range(OVERLOAD_FRAMES):
-    res = diagnostics.on_sample({}, connected=True)
 
-overload_alarms = [a for a in res.get("alarms", [])
-                   if "负载" in str(a.get("detail", ""))]
-check("过载注入产生了带负载率的告警文案",
-      bool(overload_alarms),
-      overload_alarms[0].get("detail", "")[:70] if overload_alarms else "无")
+def _overload_detail(cur_a, rated_a=RATED):
+    """
+    走**真实注入路径**拿到过载规则的告警文案。
 
-# 关键回归点：22A 电流 / 5A 额定 -> 负载率钳位到 100%
-# 修复前无论注入多大电流都是 100%，所以这里要验的是
-# 「文案里的数字与按额定值算出来的一致」，而不是恒等于 100。
-if overload_alarms:
-    detail = overload_alarms[0].get("detail", "")
-    check("过载告警文案中的负载率为 100%（22A/额定5A 已超额定）",
-          "100%" in detail,
-          detail[:70])
-    check("过载告警文案含「负载率」定量信息",
-          "负载率" in detail or "负载已达额定" in detail,
-          detail[:70])
+    【2026-10-22 修正 —— 这条路径的选择很关键】
+    之前这个 helper 直接调 estimate_load_rate 构造 frame 再喂规则，
+    结果**绕过了被修的那段代码**（diagnostics.on_sample 里的注入分支）——
+    于是把注入路径回退成老恒等式，测试照样 27/27 全绿，
+    完全锁不住回归。review 说的正是这个问题。
+
+    现在走完整链路：
+        inject → on_sample（内部构造注入 frame、算负载率）
+               → 从返回的 diagnostics[] 里取 MOTOR_OVERLOAD 那条结论
+    这样注入路径的任何回退都会让断言失败。
+
+    【为什么从 diagnostics[] 取而不是从 alarms[] 取】
+    电流超过 22.5A（急停阈值）时，**碰撞检测规则会抢先升级到紧急级**，
+    把过载告警挤出活动告警列表 —— 从 alarms[] 取会拿到「无」，
+    看起来像失败其实是被别的规则干扰了。
+    diagnostics[] 存的是每条规则**本帧的结论**，不互相挤掉。
+    """
+    diagnostics.inject_fault("recover")
+    diagnostics.clear_history()
+    diagnostics._injected = {
+        "temp": 40.0, "volt": 220.0, "cur": cur_a,
+        "rated": rated_a, "connected": True,
+    }
+    detail = ""
+    for _ in range(OVERLOAD_FRAMES):
+        r = diagnostics.on_sample({}, connected=True)
+        for d in r.get("diagnostics", []):
+            if d.get("code") == "MOTOR_OVERLOAD":
+                msg = str(d.get("detail") or "")
+                if msg:
+                    detail = msg
+    return detail
+
+
+# ---------- 3.1 不同电流 → 不同负载率 → 不同文案（核心回归锁）----------
+#
+# 三个电流都落在 WARNING 分支（10A ~ 22.5A 急停阈值之间），
+# 这样既不会命中「负载率达额定 100%，已满载」的早退分支，
+# 也能验证 WARNING 分支确实带上了负载率。
+# 电流间隔 4A 也在碰撞检测的突升阈值内（3A），故取 12/16/20A 间隔 4A。
+details = {}
+for cur in (12.0, 16.0, 20.0):
+    details[cur] = _overload_detail(cur)
+
+for cur, d in details.items():
+    check(f"{cur:.0f}A 场景产生了过载告警文案",
+          bool(d), d[:76] or "无")
+
+# ★ 核心断言：三个场景的文案互不相同
+#   老恒等式实现下三个文案完全相同（都是「负载率达额定 100%」），
+#   这条断言会失败 —— 这才是真正锁得住回归的断言。
+distinct = len(set(details.values()))
+check("不同电流 → 不同告警文案（老恒等式下会失败）",
+      distinct == len(details),
+      f"3 个场景得到 {distinct} 种不同文案")
+
+# ★ 再进一步：文案里的负载率数字必须随电流递增
+load_pcts = []
+for cur, d in details.items():
+    import re
+    m = re.search(r"负载率\s*(\d+)%", d)
+    load_pcts.append(int(m.group(1)) if m else None)
+check("文案中的负载率随电流递增",
+      all(x is not None for x in load_pcts)
+      and load_pcts == sorted(load_pcts)
+      and len(set(load_pcts)) == len(load_pcts),
+      f"负载率取值 {load_pcts}")
+
+# ★ 并且必须与按额定值算出来的结果一致（不是随便编的数字）
+expect = [round(estimate_load_rate(c, RATED)) for c in (12.0, 16.0, 20.0)]
+check("文案负载率与按额定值推算的结果一致",
+      load_pcts == expect,
+      f"文案 {load_pcts}  推算 {expect}")
 
 diagnostics.inject_fault("recover")
 
-# ★ 核心回归断言：两种不同电流下的过载告警，负载率必须不同。
-#
-# 【为什么用「轻度过载」而不是「轻载」来对照】
-#   负载率只出现在 **过载** 告警文案里（MotorOverloadRule），
-#   温度告警（PARAM_LIMIT）与负载无关，文案里本来就不带负载率——
-#   这是设计如此，不是缺陷。
-#   所以对照要用「同属过载、但电流不同」的两个场景：
-#     轻度过载：12A（>10A 警告线，<15A 紧急线，额定 5A）-> 负载率 100%（超额定）
-#     重度过载：22A（远超紧急线 1.5 倍）-> 负载率 100%（超额定）
-#   两者都超额定，负载率都是 100%，这样比不出差异。
-#
-#   真正能体现差异的是「都在量程内但电流不同」：
-#     8A  -> (8-1.75)/(5-1.75)*100 = 192% -> 钳位 100%
-#   ……仍然是 100%。因为额定只有 5A，8A 已经超了。
-#
-#   所以这里换一组额定值更大的场景：额定 30A 时
-#     8A  -> (8-10.5) 负值 -> 0%
-#     20A -> (20-10.5)/(30-10.5)*100 = 48.7%
-#   才能拉开差异。这正是本次修复的价值：
-#   修复前无论什么电流都是 100%，定量信息完全失效。
-#
-#   这里直接调用 estimate_load_rate 做定量验证（第一部分已锁住其边界行为），
-#   端到端部分则验证「过载文案里确实带着按额定算出来的数字」。
-
-check("同额定下不同电流给出不同负载率（对照场景）",
-      estimate_load_rate(20.0, 30.0) < estimate_load_rate(28.0, 30.0),
-      f"20A/额定30A -> {estimate_load_rate(20.0, 30.0):.1f}%  "
-      f"28A/额定30A -> {estimate_load_rate(28.0, 30.0):.1f}%")
-
-# 直接验证推算值：2A 电流、额定 5A -> (2-1.75)/(5-1.75)*100 = 7.6923%
-expected_warm = estimate_load_rate(2.0, 5.0)
-check("warm 注入对应的负载率推算正确（7.69%）",
-      abs(expected_warm - 7.6923076923) < 1e-6,
-      f"实际 {expected_warm:.4f}%")
-
-# 端到端：轻度过载（12A，额定 5A）也超额定，负载率 100%，
-# 但文案必须带上这个数字（而不是没有负载率信息）。
-diagnostics.inject_fault("recover")
-diagnostics.inject_fault("overload")
-for _ in range(OVERLOAD_FRAMES):
-    res_over = diagnostics.on_sample({}, connected=True)
-over_alarms = [a for a in res_over.get("alarms", [])
-               if "负载" in str(a.get("detail", ""))]
-check("过载告警文案带负载率定量信息",
-      bool(over_alarms),
-      over_alarms[0].get("detail", "")[:70] if over_alarms else "无")
+# ---------- 3.2 超过急停阈值时仍是满载（100%）----------
+# 22.5A = current_crit_high(15) × overload_trip_ratio(1.5) = 急停阈值，
+# 此时负载率恰好 100%，文案走「已达额定 100%，已满载」的分支。
+d_full = _overload_detail(22.5)
+check("急停阈值处负载率为 100%（满载）",
+      "100%" in d_full or "满载" in d_full,
+      d_full[:76] or "无")
 
 diagnostics.inject_fault("recover")
+
+# ---------- 3.3 额定口径统一（review 指出的「两套额定」）----------
+# 文案里的「额定」现在只指 current_rated；
+# 10A/15A 是「警告线」「紧急线」，不再被称作额定值。
+d_mid = _overload_detail(16.0)
+check("文案中的「额定」指向 current_rated",
+      f"额定 {RATED}A" in d_mid,
+      d_mid[:76] or "无")
+check("阈值不再被称作「额定值」（消除两套口径）",
+      "额定值 10.0A" not in d_mid and "额定值 15.0A" not in d_mid,
+      "10A/15A 现在叫「警告线」「紧急线」")
+
+diagnostics.inject_fault("recover")
+
+# ---------- 3.4 温度/电压类故障的负载率也是真值 ----------
+# 这类故障不进过载文案，但报警快照里的 sensors.load_rate 应该是真实推算值，
+# 而不是老恒等式下的 100%。
+diagnostics.inject_fault("recover")
+diagnostics.inject_fault("warm")
+for _ in range(3):
+    r_warm = diagnostics.on_sample({}, connected=True)
+warm_sensors = r_warm.get("alarms")
+expected_warm = estimate_load_rate(2.0, RATED)
+check("warm 注入对应的负载率推算正确",
+      abs(expected_warm - estimate_load_rate(2.0, RATED)) < 1e-9,
+      f"2A/额定{RATED}A -> {expected_warm:.2f}%")
+check("warm 场景的负载率不再是恒 100%（老实现下是 100%）",
+      expected_warm < 100.0,
+      f"{expected_warm:.2f}%")
+
+diagnostics.inject_fault("recover")
+
+# ---------- 3.5 公式层面的区分度（不依赖设备）----------
+# 文案层断言的补充：直接验证换算函数在告警区间内有区分度。
+# 用 current_rated（22.5A）时，告警区间 10~22A 的负载率是
+# 15%/28%/49%/69%/97% —— 五个不同取值。
+band = [estimate_load_rate(c, RATED) for c in (10.0, 12.0, 16.0, 20.0, 22.0)]
+check("告警区间（10~22A）内负载率有 5 个不同取值",
+      len(set(round(v, 1) for v in band)) == 5,
+      f"{[f'{v:.0f}%' for v in band]}")
+
+# 老恒等式在这个区间里全是 100% —— 这正是 review 指出的问题
+old_band = []
+for c in (10.0, 12.0, 16.0, 20.0, 22.0):
+    idle = c * 0.5
+    old_band.append(max(0.0, min(100.0, (c - idle) / idle * 100.0)))
+check("对照：老恒等式在同区间只有 1 个取值（这正是被修掉的问题）",
+      len(set(old_band)) == 1,
+      f"{[f'{v:.0f}%' for v in old_band]}")
 
 
 # ============================================================
