@@ -360,8 +360,9 @@ async function loadAiStatus(){
     const s = await (await fetch('/api/ai-status')).json();
     const el = document.getElementById('aiBadge');
     if(s.available){
-      el.innerHTML = '✅ 已接入 ' + s.provider + ' · 模型 <b>' + s.model
-                    + '</b> · 已调用 ' + s.call_count + ' 次';
+      /* 【issue #8 · L1 修复 2026-10-21】provider/model 来自后端，转义 */
+      el.innerHTML = '✅ 已接入 ' + esc(s.provider) + ' · 模型 <b>' + esc(s.model)
+                    + '</b> · 已调用 ' + esc(s.call_count) + ' 次';
       el.className = 'metric ok';
     } else {
       el.textContent = '⚠️ 大模型未接入，当前使用关键词规则兜底';
@@ -538,10 +539,16 @@ async function loadAlarmHistory(){
       const tr = document.createElement('tr');
       const dur = h.ended_at ? (h.duration_ms/1000).toFixed(1) + 's'
                              : '持续中';
-      tr.innerHTML = `<td>${h.started_at_text}</td>`
-        + `<td><span class="lvl-tag" style="background:${h.color}">${h.level_name}</span></td>`
-        + `<td>${h.name}<br><span style="color:#6b7280">${dur}</span></td>`
-        + `<td>${h.detail}</td>`;
+      /* 【issue #8 · L1 修复 2026-10-21】
+         原来 h.color 直接插进 style="background:${h.color}" ——
+         这是**属性注入**：内容里只要有一个双引号就能闭合属性、
+         塞进 onmouseover 之类的事件处理器。
+         h.detail / h.name / h.level_name 也都是后端来的字符串。
+         全部走 esc() 转义。 */
+      tr.innerHTML = `<td>${esc(h.started_at_text)}</td>`
+        + `<td><span class="lvl-tag" style="background:${esc(h.color)}">${esc(h.level_name)}</span></td>`
+        + `<td>${esc(h.name)}<br><span style="color:#6b7280">${esc(dur)}</span></td>`
+        + `<td>${esc(h.detail)}</td>`;
       body.appendChild(tr);
     });
   }catch(e){ addLog('历史加载失败不阻塞页面：' + e.message, false); }
@@ -559,13 +566,85 @@ async function resetAlarms(){
 // 外设开关状态（与服务端不同步，每次刷新时重新读）
 const periState = { indicator_light: false, fan: false };
 
-function devMsg(text, ok) {
+/* auto=true 表示这是**轮询类**失败（后台自动发的），
+   可以在下次轮询成功时自动消除；
+   默认 false 表示**手动类**（用户刚点的操作），需要他自己看到，
+   只能通过「关闭提示」按钮清除。 */
+function devMsg(text, ok, auto) {
   const el = document.getElementById('devMsg');
   if (!el) return;
   el.textContent = text;
   el.className = 'dev-msg show ' + (ok ? 'ok' : 'bad');
   clearTimeout(devMsg._t);
-  devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  /* 【review 修正 2026-10-22】显示/隐藏「关闭」按钮，
+     让失败常驻提示真的有手动关闭途径（见 index.html 的 devMsgClose）。 */
+  _syncDevMsgClose();
+  /* 【review 修正 2026-10-21】成功消息 5 秒后自动消失没问题，
+     但**失败消息不能消失** ——
+     「设备状态读取失败」这种提示如果 5 秒后就没了，
+     操作员根本没看见，却以为设备是正常的。
+
+     【P3 修正 2026-10-22】上一版只做到「失败常驻」，
+     但漏了清除时机：设备恢复后没有任何路径把它换掉，
+     红色告警会**永久驻留** —— 操作员看到的是
+     「设备读取失败」但设备其实已经好了。
+
+     【review 三轮 2026-10-22 —— 上一版的注释与实现不符】
+     上一版注释声称「下一次成功调用 devMsg(..., true) 会覆盖它
+     并自动隐藏（loadDevices 每 5 秒都会调，所以能自愈）」——
+     但**这条自愈路径根本不存在**：
+       - loadDevices() 的成功分支只调 renderDevices(d)，
+         从不调 devMsg(..., true)
+       - setInterval(loadDevices, 5000) 里也没有任何 devMsg 调用
+
+     结果：一次瞬时失败 → 红色「设备状态读取失败」**永久驻留**，
+     此后设备恢复、列表正常刷新，那条告警还在 ——
+     操作员被一条永不消失的**假告警**持续误导。
+     实测复现：失败 1 次 + 成功轮询 20 次，className 仍是 dev-msg show bad。
+
+     所以「失败常驻」不能无限制，得有明确退出路径：
+       - devMsg(text, ok, **auto**) 的 auto=true 标记「**自动清除类**」
+         （只有轮询失败 loadDevices 会这样标），靠下次成功自愈
+       - 默认的（**手动操作类**：切换失败、控制失败）保持常驻 ——
+         那是用户刚点的操作，需要他看见，只能用「关闭提示」按钮清除
+
+     devMsgClear(true) 只清自动类，手动类留着。 */
+  devMsg._autoFlag = (auto === true);
+  if(ok){
+    devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  }
+}
+
+/* 提示条「关闭」按钮的显隐跟随提示条。
+   没有这个同步，按钮就一直是隐藏的死元素。 */
+function _syncDevMsgClose() {
+  const btn = document.getElementById('devMsgClose');
+  const el = document.getElementById('devMsg');
+  if (!btn || !el) return;
+  btn.style.display = (el.className.indexOf('show') >= 0) ? '' : 'none';
+}
+
+/* 清除设备联调提示。
+   autoOnly=true 时**只清自动类**（轮询失败），
+   手动操作类（切换/控制失败）保持常驻 —— 那是用户刚点的操作。
+
+   【review 修正 2026-10-22】上一版这个函数在整个 web/ 里**零引用**
+   （无按钮、无 onclick），属于不可达的死代码 —— 用户没有任何关闭途径。
+   现在有两个真实调用点：
+     1. loadDevices() 成功分支自愈调用（见上）
+     2. 提示条右侧的「关闭」按钮（见 devMsg 的 innerHTML）
+   verify_panels.js 里有断言防止它再次变成死代码。 */
+function devMsgClear(autoOnly) {
+  const el = document.getElementById('devMsg');
+  if (!el) return false;
+  // 手动类提示（未标记 _autoFlag）不清，除非显式传 autoOnly=false
+  if(autoOnly === true && !devMsg._autoFlag) return false;
+  clearTimeout(devMsg._t);
+  el.className = 'dev-msg';
+  el.textContent = '';
+  devMsg._autoFlag = false;
+  _syncDevMsgClose();
+  return true;
 }
 
 //设备档案 id 可能含中文（历史数据），拼接前要编码
@@ -620,19 +699,42 @@ function renderDevices(d) {
     + (meets ? 'dev-ok' : 'dev-bad') + '">'
     + (meets ? '已达标' : '未达标') + '</b></span>'
     + '<span>当前目标 <b>' + esc(d.current_target || '') + '</b></span>';
+
+  /* 标记「已经成功渲染过」——
+     loadDevices 失败时据此判断能不能覆盖列表：
+     成功过一次就别清空（清空会让操作员误以为设备全没了）。 */
+  list.dataset.loaded = '1';
 }
 
 async function loadDevices() {
   try {
     const d = await api('/api/connection/status');
     renderDevices(d);
+    /* 【review 修正 2026-10-22】自愈：读到了就说明上次失败是瞬时的，
+       把自动类的失败提示清掉。
+
+       为什么必须在这里显式清：loadDevices 的成功分支原本只调 renderDevices，
+       从不碰 devMsg —— 而 devMsg 的失败态又会永久常驻。
+       两者叠加的结果是「一次瞬时失败 → 假告警永不消失」。
+
+       传 true = 只清自动类。手动操作类（切换档案失败、控制失败）
+       仍然常驻 —— 那是用户刚点的操作，需要他自己看到。 */
+    devMsgClear(true);
   } catch (e) {
     /* 这里原来完全吞掉异常，设备面板会永远停在「加载中…」，
        操作员会以为设备没连上，实际是接口报错。
-       现在明确写出来 —— 失败要说人话。 */
+       现在明确写出来 —— 失败要说人话。
+
+       【review 修正 2026-10-21】原来失败时直接把 devList.innerHTML
+       整个替换成错误消息 —— 这会把**已经渲染出来的设备列表清空**，
+       操作员看到的不是"读取失败"而是"设备全没了"，更容易误判。
+       改成：保留原列表，错误信息单独显示在提示条里。 */
     const box = document.getElementById('devList');
-    if(box) box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + e.message + '</div>';
-    devMsg('设备状态读取失败：' + e.message, false);
+    if(box && !box.dataset.loaded){
+      /* 首次就失败（还没有过成功的列表）—— 这时才显示占位错误 */
+      box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + esc(e.message) + '</div>';
+    }
+    devMsg('设备状态读取失败：' + e.message, false, true);  // auto=轮询类
     addLog('设备状态读取失败：' + e.message, false);
   }
 }
@@ -730,8 +832,9 @@ async function togglePeripheral(device) {
   }
   const el = document.getElementById('periStat');
   if (el) {
-    el.innerHTML = '上次控制：' + r.device_name + ' -> ' + r.state
-      + '，耗时 ' + r.cost_ms + 'ms'
+    /* 【issue #8 · L1 修复 2026-10-21】device_name/state 来自后端，转义 */
+    el.innerHTML = '上次控制：' + esc(r.device_name) + ' -> ' + esc(r.state)
+      + '，耗时 ' + esc(r.cost_ms) + 'ms'
       + ' <span class="' + (r.metric_ok ? 'dev-ok' : 'dev-bad') + '">'
       + (r.metric_ok ? '达标' : '超标') + '</span>';
   }
@@ -1798,7 +1901,7 @@ function cvSetText(id, text, cls){
 }
 
 /* 设置**已转义**的 HTML 片段。
-   【为什么需要它 —— 传播自 PR #10 的 review 修正 2026-10-21】
+   【为什么需要它 —— review 修正 2026-10-21】
    cvSetText 直接拼 innerHTML，调用方若把用户输入或异常信息塞进去就成了 XSS。
    典型例子：轨迹优化里 JSON.parse 失败时，V8 的报错会**回显输入原文**：
        SyntaxError: Unexpected token '<', "<img src=x onerror=alert(1)>" is not valid JSON
@@ -1865,11 +1968,24 @@ function renderConsistencyResult(r){
 
   /* 全部校验项都读不到值 → 十有八九是「连错从站」。
      这个坑踩过很多次：面板显示全 0，却不是代码问题。
-     明确提示操作员切档案，比让他对着 0 发呆有用得多。 */
+     明确提示操作员切档案，比让他对着 0 发呆有用得多。
+
+     【P3 修正 2026-10-22】原来的判据只认 null/undefined，
+     但注释描述的症状是「读到全 0」—— 这两者对不上：
+       - 连错从站且读失败 → _read_back 返回 None      （原判据能认）
+       - 连上了但寄存器为空 → 读回 0 / False / 0.0   （原判据认不出）
+     Step46 实测现场现象是后者，所以原来这条提示**从来没触发过**。
+
+     现在两种都认：null/undefined 视为「读不到」，
+     0 / false / '' 视为「读到但全空」——
+     因为写后读回的探测值一定不为 0（探测值是特意挑的非零值），
+     读回 0 本身就说明信号没通。*/
   if(total > 0 && passed === 0 && (r.checks || []).length){
-    const allNull = (r.checks || []).every(c => c.expected === null || c.expected === undefined
-      || c.actual === null || c.actual === undefined);
-    if(allNull){
+    const isBlank = (v) => v === null || v === undefined
+                         || v === 0 || v === false || v === '';
+    const allBlank = (r.checks || []).every(c =>
+      isBlank(c.expected) || isBlank(c.actual));
+    if(allBlank){
       cvSetText('cvWarn',
         '所有信号都读不到值 —— 多半是当前激活的设备档案与实际连接的从站不是同一个'
         + '（数字孪生产线走 1502，自研模拟器走 502，连错时读到的就是全 0）。'
@@ -2025,7 +2141,9 @@ async function loadKinematicsModels(){
       }
     }
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】e.message 未转义 ——
+       这是上一轮 XSS 修复的**未覆盖变体**（新增面板时漏掉的两处）。 */
+    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2051,7 +2169,8 @@ async function loadOptimizeMethods(){
     html += '</tbody></table></div><div class="cv-note">' + (m.note ?? '') + '</div>';
     if(box) box.innerHTML = html;
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】同上，未转义的 e.message */
+    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2081,6 +2200,8 @@ async function runTrajectoryOptimize(){
       + '，限位夹紧 ' + (s.limit_clamped ?? 0)
       + '，共线点移除 ' + (s.points_removed ?? 0), r.ok !== false);
   }catch(e){
+    /* e.message 会回显用户输入原文（JSON.parse 的报错带输入片段），
+       必须转义后再进 DOM —— 见 cvSetHtml 的说明。 */
     cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
     addLog('轨迹优化失败：' + e.message, false);
   }finally{
@@ -2092,6 +2213,7 @@ async function runTrajectoryOptimize(){
 function renderTrajectoryResult(r){
   if(!r) return;
   if(r.ok === false){
+    /* r.stats.error 来自后端响应，同样不能裸进 innerHTML */
     cvSetHtml('tjError', '<div class="cv-warn">'
       + esc((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
     return;
@@ -2155,22 +2277,25 @@ function renderTrajectoryResult(r){
 function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
   const el = document.getElementById(id);
   if(!el) return;
-  let cls = '', text = '正常';
+  /* 【P3 修正 2026-10-22】原来这里有个 cls 变量，
+     在三个分支里分别赋值成 'src-tag derived' / 'src-tag modeled'，
+     但**从头到尾没被读过** —— 函数末尾是 el.className = 'src-tag'，
+     直接覆盖掉了。所以它是死代码，还会误导读代码的人以为
+     徽标是靠 class 区分等级的（其实靠的是内联 style）。
+     已删除。 */
+  let text = '正常';
 
   if(critHigh !== null && critHigh !== undefined && value >= critHigh){
-    cls = 'src-tag derived';  // 用暖色底表示紧急
     text = '紧急 ≥' + critHigh + unit;
     el.style.background = 'var(--danger-light)';
     el.style.color = 'var(--danger)';
     el.style.borderColor = '#fca5a5';
   }else if(warnHigh !== null && warnHigh !== undefined && value >= warnHigh){
-    cls = 'src-tag derived';
     text = '警告 ≥' + warnHigh + unit;
     el.style.background = '#fef3c7';
     el.style.color = 'var(--warn)';
     el.style.borderColor = '#fcd34d';
   }else if(hintHigh !== null && hintHigh !== undefined && value >= hintHigh){
-    cls = 'src-tag modeled';
     text = '提示 ≥' + hintHigh + unit;
     el.style.background = 'var(--primary-light)';
     el.style.color = 'var(--primary)';
@@ -2179,8 +2304,16 @@ function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
     el.style.background = 'var(--success-light)';
     el.style.color = 'var(--success)';
     el.style.borderColor = '#86efac';
-    if(critHigh !== null && critHigh !== undefined) text = '正常 <' + warnHigh + unit;
-    else text = '正常 <' + warnHigh + unit;
+    /* 正常级的上界是「提示阈值」而不是「警告阈值」。
+       【review 修正 2026-10-21】原来这里写的是 warnHigh，
+       导致温度 65℃ 时徽标显示「正常 <80℃」，
+       可 70℃ 就已经进「提示 ≥70℃」了 —— 同一块面板上两个判据自相矛盾。
+       判据应该与实际分级严格一致：
+         正常 < hint  →  提示 ≥ hint  →  警告 ≥ warn  →  紧急 ≥ crit
+       没有提示级的量（如电流 hint=null），
+       正常级上界就退到警告阈值。 */
+    const normalBound = (hintHigh !== null && hintHigh !== undefined) ? hintHigh : warnHigh;
+    text = '正常 <' + normalBound + unit;
   }
   el.className = 'src-tag';
   el.textContent = text;
@@ -2201,6 +2334,20 @@ async function switchToTwin(){
   devMsg('正在切换到数字孪生（1502）…', true);
   try{
     const r = await api('/api/connection/twin', 'POST', {});
+    /* 【P2 修复 2026-10-22】后端 switch_profile() 失败时返回
+         {"ok": false, "message": "...但连接失败..."}，**HTTP 状态仍是 200**，
+       所以 api() 不会抛错 —— 原来只有 catch 分支判失败，
+       结果「切换失败」被当成成功，显示绿色「已切到」。
+
+       这是最坏的一种错：操作员以为切好了，然后对着全 0 的数据发愣
+       （Step46 踩过的坑）。所以必须显式检查 r.ok。 */
+    if(!(r && r.ok)){
+      const why = (r && (r.message || r.error))
+               || '未连上 1502，请确认 Sim IPT 已启动';
+      devMsg('切换失败：' + why, false);
+      addLog('切换数字孪生失败：' + why, false);
+      return;
+    }
     const target = (r && r.current_target) || '1502';
     devMsg('已切到数字孪生产线：' + target
       + '。若关节角仍显示 0.00，请确认 Sim IPT 已启动并连上 1502。', true);
