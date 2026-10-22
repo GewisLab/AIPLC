@@ -36,8 +36,8 @@
 - 提供 `AUTH_DISABLED=1` 环境变量作为答辩兜底开关
 
 运行：
-    启动时会在控制台打印一行 token，形如：
-    [鉴权] 本次启动 token = xxxxxxxxxxxx（写操作需带此token）
+    启动时会把 token 写入受保护文件（不打印明文），
+    位置见 describe_auth()["token_file"]，需要时可自行查看。
 """
 
 import hmac
@@ -55,9 +55,47 @@ logger = logging.getLogger(__name__)
 # ============================================================
 # 启动时生成的一次性 token
 # ============================================================
-# 每次进程启动重新生成 —— 避免固定 token 被长期复用
-# secrets.token_urlsafe 保证不可预测
-_SESSION_TOKEN = secrets.token_urlsafe(12)
+# 每次进程启动重新生成 —— 避免固定 token 被长期复用。
+#
+# 【2026-10-22 安全整改 · issue #9】
+# 原来用 token_urlsafe(12) = 96 bit 熵，且明文打印到控制台。
+# 96 bit 在理论上够用，但：
+#   - 熵不足的 token 若因日志/录屏/共享屏幕泄露，猜中的代价太低
+#   - 明文打印 = 一旦控制台输出被收集转发，token 跟着走
+# 现在：
+#   - 熵提到 32 字节（256 bit），token_urlsafe(32) 约 43 个字符
+#   - **不再明文打印**，改为写入受保护文件（仅本人可读）
+_SESSION_TOKEN = secrets.token_urlsafe(32)
+
+# token 落盘位置：用户级目录下、仅本人可读的文件。
+# 为什么写文件而不是不写：
+#   - 现场若真需要从另一台机器访问，需要能把 token 交给对方
+#   - 打印到控制台是最容易被顺手截图/转发/归档的方式
+_TOKEN_FILE = os.path.join(
+    os.path.expanduser("~"), ".aiplc", "session_token")
+
+
+def _write_token_file(token: str) -> Optional[str]:
+    """
+    把本次启动的 token 写入受保护文件。
+
+    返回文件路径；失败返回 None（不阻断启动，只是拿不到文件副本）。
+    失败不应让整个后端起不来 —— 鉴权本身靠内存里的 token，
+    文件只是给人看的「备用副本」。
+    """
+    try:
+        os.makedirs(os.path.dirname(_TOKEN_FILE), exist_ok=True)
+        # 先以 0600 创建再写入，避免出现「短暂可读」的窗口
+        fd = os.open(_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+        return _TOKEN_FILE
+    except OSError as e:
+        logger.warning("token 文件写入失败（不影响鉴权功能）：%s", e)
+        return None
+
+
+_TOKEN_FILE_PATH = _write_token_file(_SESSION_TOKEN)
 
 # 允许「答辩兜底」：设环境变量 AUTH_DISABLED=1 可完全关闭鉴权。
 # ⚠️ 这是给现场兜底用的，用完记得关掉。
@@ -65,69 +103,69 @@ AUTH_DISABLED = os.environ.get("AUTH_DISABLED", "").strip() in (
     "1", "true", "yes", "on",
 )
 
-# 写操作接口的前缀（这些才需要 token）
-# 读接口（页面展示、状态查询、历史数据）不受限制，
-# 否则每次刷新页面都要 token，反而影响演示。
+# ============================================================
+# 鉴权覆盖：默认拒绝（issue #9 的核心修复）
+# ============================================================
+# 【原来的做法及其问题】
+# 原来是「白名单前缀」模式：只有路径以 WRITE_PREFIXES 里某项开头的
+# 非GET 请求才要求 token，不在白名单的**直接放行**。
+# 这本质是**默认放行**——只要有人新增一个写端点却忘了加进白名单，
+# 它就天然裸奔。
 #
-#【2026-10-19 补齐控制类端点，修复 Q7 残留】
-# 审计曾声称鉴权已全覆盖，实际漏了下面这组端点 ——
-# 它们能改设备档案或直接写线圈，却不在原白名单里。
-# 分类依据是**是否会改变硬件/配置状态**：
-#   控制类 → 必须鉴权（改了就是真动作）
-#   生成类 → 保持开放（只算不写，鉴权反而卡演示）
-WRITE_PREFIXES = (
-    # ---- 指令下发 ----
-    "/api/command",
-    "/api/speak",
-    # ---- 连接管理 ----
-    "/api/connection/connect",
-    "/api/connection/disconnect",
-    "/api/connection/twin",
-    # ---- 外设与多设备协同（直接写线圈）----
-    # 这两个是 Q7 里最危险的两个。
-    # /api/connection/peripheral  能开关现场指示灯/风扇（Coil 3/4）
-    # /api/devices/coordinated    能向多台设备同时下发
-    #     robot_running / gripper_close（启停机器人、开合夹爪）
-    #
-    # 【风险边界的准确表述 —— 别夸大】
-    # 经核实 `coordinated_send()` 里是 `cli._map("coils", a["coil"])`，
-    # 按**契约名**查地址，名字不在契约中会直接抛 KeyError。
-    # 所以它**不能写任意线圈地址**，可写的只有 contract.SIGNALS
-    # 里kind=="coil" 的那4 个（material_arrived / robot_running /
-    # gripper_close / minglingzhixing）。
-    # 危害是「能启停机器人与夹爪」，不是「能写任意寄存器」。
-    # 但这仍属于真实硬件动作，必须纳入鉴权。
-    "/api/connection/peripheral",
-    "/api/devices/coordinated",
-    # ---- 设备档案增删改（可改 IP，等于改指令去向）----
-    "/api/connection/profiles",
-    # ---- 运动学约束（影响后续所有安全校验的基线）----
-    "/api/kinematics/scene-ranges",
-    # ---- 报警与故障 ----
-    "/api/alarms/reset",
-    "/api/diagnostics/simulate",
-    "/api/fault/simulate",
-    # ---- 程序生成 ----
-    "/api/agent/generate",
-    "/api/sequence/generate",
-)
+# 真实的踩坑记录：2026-10-19 补齐过一轮白名单（见下方历史），
+# 但 2026-10-22 上游又新增了 POST /api/agent/verify-execution，
+# 因为没人记得同步白名单，它再次裸奔 —— 这就是issue #9 报的问题。
+#
+# 【现在的做法：默认拒绝】
+# 规则反过来：
+#   - **所有非GET 请求默认都需要 token**（本机来源除外）
+#   - 只有显式列在 OPEN_WRITE_ENDPOINTS 里的才放行
+#   - 这样新增端点**天然受保护**，忘记登记的后果从「裸奔」变成「被拒」
+#     —— 前者是不可见的安全事故，后者是可见的报错。
+#
+# 【为什么不用前缀匹配了】
+# 前缀匹配有天然的歧义：/api/connection/connect-all 曾被
+# /api/connection/connect 前缀「顺带」覆盖，属于蒙对而不是设计对。
+# 现在改为**精确路径匹配**，路径参数（{pid}）用通配处理。
+#
+# ---- 历史：2026-10-19 曾用的前缀白名单（保留说明，便于对照）----
+#   /api/command, /api/speak,
+#   /api/connection/connect, /api/connection/disconnect, /api/connection/twin,
+#   /api/connection/peripheral, /api/devices/coordinated,
+#   /api/connection/profiles,
+#   /api/kinematics/scene-ranges,
+#   /api/alarms/reset, /api/diagnostics/simulate, /api/fault/simulate,
+#   /api/agent/generate, /api/sequence/generate
+# 这些路径已全部纳入默认拒绝范围，无需再单独维护。
 
-# 明确保持开放的端点（只算不写，鉴权只会卡住演示流畅度）。
+# 显式保持开放的**写**端点（只算不写，鉴权只会卡住演示流畅度）。
 #
-# 【为什么显式列出来而不是靠"没进白名单"隐式放行】
-# 因为上面那份白名单是"控制类"的完整清单，
-# 将来若有人把某个生成类端点顺手加进去（比如为了"更安全"），
-# 这里能立刻看出这是个刻意的取舍，而不是漏改。
+# 【必须逐个列明，且每个都要有理由】
+# 因为现在是默认拒绝，这份清单就是「唯一例外」。
+# 每加一行都应回答：**这个接口会不会改变硬件/配置状态？**
+#   会 → 不能加进来
+#   不会 → 可以加进来
+#
+# 【为什么仍然保留这份显式清单，而不是全部锁死】
+# 现场答辩时评委常当场出题，现场生成一段梯形图给人看。
+# 若把 /api/agent/run 也锁上，评委非本机访问时页面会直接 401，
+# 演示当场崩掉 —— 这类「只算不写」的接口锁了没有安全收益，
+# 只有演示风险。
 OPEN_WRITE_ENDPOINTS = (
+    # ---- 意图解析与静态校验（纯文本/规则计算）----
     "/api/agent/parse",            # 意图解析，纯文本处理
     "/api/agent/validate",         # 安全校验，只读规则
     "/api/agent/check-conflicts",  # 冲突检测，只读规则
     "/api/agent/sequence",         # 工序编排，纯计算
     "/api/agent/optimize-trajectory",  # 轨迹优化，纯计算
     "/api/agent/run",              # 编排入口，本身不下发指令
-    "/api/knowledge/ask",          # 知识问答，只读
-    "/api/consistency/verify",     # 一致性自检，只读
+    "/api/agent/verify-execution",  # 梯形图软件解释器执行，不碰真实设备
+    # ---- 知识库问答（只读）----
+    "/api/knowledge/ask",
+    # ---- 一致性自检（只读）----
+    "/api/consistency/verify",
 )
+
 
 
 def get_session_token() -> str:
@@ -229,23 +267,93 @@ def needs_auth(request: Request) -> bool:
     """
     判断该请求是否需要鉴权。
 
-    规则：
+    规则（**默认拒绝**，issue #9 修复后的模型）：
       1. 鉴权被环境变量关闭 → 不需要
       2. 只读方法（GET/HEAD/OPTIONS）→ 不需要（页面展示用）
-      3. 路径不在写操作白名单 → 不需要
+      3. 路径在显式开放清单里→ 不需要（只算不写的接口）
       4. 来自本机 → 不需要（本机答辩场景零摩擦）
-      5. 其余情况 → 需要 token
+      5. **其余一律需要 token**（含将来新增的所有写端点）
+
+    【第5 条是这次修复的核心】
+    旧实现是「在白名单里才要token」，新增端点忘了登记就裸奔。
+    现在反过来：不登记就默认要 token。
+    忘登记的后果从「静默裸奔」变成「被401 拒绝」——
+    后者能在测试里立刻发现，前者不会。
     """
     if AUTH_DISABLED:
         return False
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return False
     path = request.url.path
-    if not any(path.startswith(p) for p in WRITE_PREFIXES):
+    if path in OPEN_WRITE_ENDPOINTS:
         return False
     if _is_local_request(request):
         return False
     return True
+
+
+def needs_auth_ws(websocket) -> bool:
+    """
+    判断该 WebSocket 握手是否需要鉴权。
+
+    【为什么必须单独写一个函数】
+    FastAPI 的 HTTP middleware **不作用于 WebSocket** ——
+    这是框架行为，不是配置问题。
+    所以 @app.websocket("/ws") 天然绕过了 auth_middleware，
+    非本机客户端可直接接入实时控制数据流（issue #9 第3 条）。
+    必须在端点内部自行校验。
+
+    规则与 HTTP 一致：
+      1. 鉴权关闭 → 放行
+      2. 本机来源 → 放行
+      3. 其余 → 需要 token
+    """
+    if AUTH_DISABLED:
+        return False
+    if _is_local_ws(websocket):
+        return False
+    return True
+
+
+def _is_local_ws(websocket) -> bool:
+    """
+    判断 WebSocket 是否来自本机。
+
+    与 HTTP 版同源：只看 TCP 层真实对端，不信客户端自填的头。
+    WebSocket 没有 X-Forwarded-For 可伪造，但仍有反代场景
+    （反代会把 client 变成 127.0.0.1），所以这里明确
+    **不信任任何请求头**，只认 client.address。
+    """
+    client = getattr(websocket, "client", None)
+    if client is None:
+        # 测试客户端或无 client 信息 → 按本机处理
+        return True
+    host = getattr(client, "host", None)
+    if host is None:
+        return True
+    return host in _LOCAL_HOSTS
+
+
+def _has_valid_token_ws(websocket) -> bool:
+    """
+    校验 WebSocket 握手携带的 token。
+
+    浏览器 WebSocket API **不能自定义请求头**，
+    所以 token 只能走查询参数（前端 app.js 已经这么做了）。
+    """
+    token = websocket.query_params.get("token")
+    if not token or not token.strip():
+        return False
+    return hmac.compare_digest(token.strip(), _SESSION_TOKEN)
+
+
+def ws_auth_error(websocket) -> str:
+    """
+    生成 WebSocket 鉴权失败的说明文案。
+    便于测试断言与调用方记录。
+    """
+    return "未授权：WebSocket 握手需携带有效 token"
+
 
 
 async def auth_middleware(request: Request, call_next):
@@ -287,15 +395,20 @@ def describe_auth() -> dict:
     """
     return {
         "enabled": not AUTH_DISABLED,
-        "strategy": "本机绑定 + 启动随机 token（双保险）",
-        "protected_prefixes": list(WRITE_PREFIXES),
+        "strategy": "默认拒绝 + 本机绑定 + 启动随机 token",
+        "model": ("默认拒绝模型：所有非 GET 请求默认要求 token，"
+                  "仅显式登记的只读写接口例外；"
+                  "新增端点若未登记将被拒绝而非裸奔"),
         "open_write_endpoints": list(OPEN_WRITE_ENDPOINTS),
         "local_requests_allowed": True,
+        "websocket_auth": True,
         "token_length": len(_SESSION_TOKEN),
+        "token_file": _TOKEN_FILE_PATH,
         "note": ("本机请求直接放行以保证答辩演示零摩擦；"
                  "非本机的写操作需携带启动 token"),
         "classification_rule": ("按「是否会改变硬件/配置状态」划分："
-                               "控制类进白名单，生成/查询类保持开放"),
+                               "只算不写的接口显式登记为开放，"
+                               "其余一律要求 token"),
         "disable_switch": "设置环境变量 AUTH_DISABLED=1 可关闭（答辩兜底）",
         "hostname": socket.gethostname(),
     }

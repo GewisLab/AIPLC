@@ -11,6 +11,10 @@
 
 // 后端把本次启动的 token 注入到 window.__AUTH_TOKEN__。
 // 鉴权关闭时该值为 null，此时不带 token 也完全可用。
+//
+// 【2026-10-22 安全整改 · issue #9】后端只对本机访问注入 token。
+// 非本机访问时 AUTH_TOKEN 为 null、authRequired 为 true，
+// 写操作会被后端 401（这是预期的安全行为，不是 bug）。
 const AUTH_TOKEN = window.__AUTH_TOKEN__ ?? null;
 
 /** 当前是否处于「鉴权已注入」状态（供页面提示用）。 */

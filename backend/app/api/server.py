@@ -18,7 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -44,6 +44,10 @@ from backend.app.api.auth import (
     describe_auth,
     get_session_token,
     is_auth_disabled,
+    needs_auth_ws,
+    ws_auth_error,
+    _has_valid_token_ws,
+    _is_local_request,
 )
 from backend.app.integration import contract
 from backend.app.services.data_service import data_service
@@ -77,10 +81,21 @@ async def lifespan(_app: FastAPI):
         logger.warning("[鉴权] 已被环境变量 AUTH_DISABLED 关闭！"
                        "当前任何人都可控制设备，仅限答辩现场临时使用")
     else:
-        logger.info("[鉴权] 本机绑定 + 启动 token 已启用")
-        logger.info("[鉴权] 本次启动 token = %s",
-                    get_session_token())
-        logger.info("[鉴权] 非本机的写操作需带此 token（本机请求自动放行）")
+        logger.info("[鉴权] 默认拒绝 + 本机绑定 + 启动 token 已启用")
+        # 【【2026-10-22 安全整改 · issue #9】不再明文打印 token】
+        # 原来这里直接 logger.info("[鉴权] 本次启动 token = %s", token)，
+        # 控制台输出是日志收集/录屏/共享屏幕里最容易被顺手带走的通道。
+        # 现在只提示 token 存在哪里，需要时自行查看文件。
+        auth_desc = describe_auth()
+        token_file = auth_desc.get("token_file")
+        if token_file:
+            logger.info("[鉴权] 本次启动 token 已写入受保护文件（仅本人可读）：%s",
+                        token_file)
+        else:
+            logger.info("[鉴权] token 文件写入失败；"
+                        "本机访问不受影响，非本机访问请重启后端再试")
+        logger.info("[鉴权] 非本机的写操作与 WebSocket 握手需带此 token"
+                    "（本机请求自动放行）")
     logger.info("=" * 60)
 
     yield  # ---- 应用在此期间提供服务 ----
@@ -1063,7 +1078,32 @@ async def websocket_endpoint(websocket: WebSocket):
 
     前端连上后，后端按 10Hz 把最新一帧推过来，
     前端直接刷新图表即可，不需要轮询。
+
+    【【2026-10-22 安全整改 · issue #9】握手必须鉴权】
+    之前这个端点直接 `await websocket.accept()`，**完全没有任何校验**。
+    原因是框架层面的：FastAPI 的 HTTP middleware 不作用于 WebSocket，
+    所以 auth_middleware 根本不经过这里 —— 无论怎么改 auth.py
+    都拦不住一个裸的 WebSocket。
+
+    后果是：局域网内任一主机可直接接入实时数据流，
+    而该数据流包含机器人位置、速度、状态等运行信息。
+
+    现在的做法：在 accept 之前自行校验 token。
+      - 本机来源 → 放行（与 HTTP 侧策略一致，答辩零摩擦）
+      - 非本机 → 必须带 ?token=（浏览器 WS API 不能自定义请求头，
+        所以只能走查询参数；前端 app.js 早就这么带了）
+      - 校验不通过 → 直接关闭连接（code=1008 Policy Violation），
+        **不 accept**，避免先建立连接再判断
     """
+    if needs_auth_ws(websocket):
+        if not _has_valid_token_ws(websocket):
+            logger.warning(
+                "未授权的 WebSocket 握手被拒绝（来源 %s）",
+                getattr(getattr(websocket, "client", None), "host", "未知"))
+            # 关闭而不 accept：让客户端立刻知道被拒，而不是连上再断
+            await websocket.close(code=1008, reason=ws_auth_error(websocket))
+            return
+
     await websocket.accept()
     await data_service.subscribe(websocket)
     try:
@@ -1080,32 +1120,55 @@ async def websocket_endpoint(websocket: WebSocket):
 # ================= 前端页面 =================
 
 @app.get("/", response_class=HTMLResponse)
-async def index():
+async def index(request: Request):
     """
     根路径返回前端页面。
 
     页面直接内嵌在这里，是为了让零基础操作员不用管静态文件目录，
     启动后浏览器打开 http://127.0.0.1:8000 就能看到界面。
 
-    【Step53鉴权注入】
+    【Step53 鉴权注入】
     后端把本次启动的 token 注入页面，页面 fetch 拦截器自动带上，
     因此**操作员无需手动输入任何 token**，演示流程零摩擦。
-    这是「本机绑定」之外的第二层保险：
-    本机请求本来就被放行，token 只在非本机访问时才起作用。
+
+    【【2026-10-22 安全整改 · issue #9】非本机不再注入 token】
+    原来无论谁访问 `/` 都会拿到注入的 token。
+    这条路径等于**把 token 机制整体绕过**：
+        局域网主机 GET / → 从 HTML 源码里读出 token
+                        → 拿 token 调用任意写端点
+    攻击者根本不需要关心白名单覆盖了什么，
+    因为 token 是后端亲手发出去的。
+    （issue #9 报的是「白名单不全 + WS 无鉴权」，
+      但这一条是它们的上游成因 —— token 泄露后，
+      补全白名单也只是把门锁好、把钥匙挂在门口。）
+
+    现在的策略：
+      - **本机访问** → 照旧注入 token（答辩零摩擦，本机已放行）
+      - **非本机访问** → 不注入 token，页面降级为只读展示
+        （写操作会 401；非本机若要控制设备，
+          用 token 文件里的凭据并手动带上）
     """
     from backend.app.api.page import PAGE_HTML
     html = PAGE_HTML
-    if not is_auth_disabled():
-        token = get_session_token()
-        # 注入到 <head> 末尾，页面加载时 window.__AUTH_TOKEN__ 即可用
-        inject = (f"<script>window.__AUTH_TOKEN__={token!r};"
-                  f"window.__AUTH_REQUIRED__=false;</script>")
-        html = html.replace("</head>", inject + "\n</head>", 1)
-    else:
+    if is_auth_disabled():
         html = html.replace(
             "</head>",
             "<script>window.__AUTH_TOKEN__=null;"
             "window.__AUTH_REQUIRED__=false;</script>\n</head>", 1)
+        return html
+
+    if _is_local_request(request):
+        # 本机：注入 token，演示零摩擦
+        token = get_session_token()
+        inject = (f"<script>window.__AUTH_TOKEN__={token!r};"
+                  f"window.__AUTH_REQUIRED__=false;</script>")
+        html = html.replace("</head>", inject + "\n</head>", 1)
+    else:
+        # 非本机：不注入 token，页面只读
+        # 同时告知如何取得 token，避免使用者一头雾水
+        inject = ("<script>window.__AUTH_TOKEN__=null;"
+                  "window.__AUTH_REQUIRED__=true;</script>")
+        html = html.replace("</head>", inject + "\n</head>", 1)
     return html
 
 

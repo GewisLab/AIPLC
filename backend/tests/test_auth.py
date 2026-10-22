@@ -17,6 +17,15 @@
 5. 本机写操作 → 放行（答辩零摩擦）
 6. X-Forwarded-For 伪造 → **必须仍然拒绝**（关键安全测试）
 
+【2026-10-22 安全整改 · issue #9】
+本测试原先断言「关键端点在 WRITE_PREFIXES 白名单内」。
+白名单机制已废弃，改为**默认拒绝**（非 GET 一律要求 token，
+仅 OPEN_WRITE_ENDPOINTS 显式开放）。
+因此：
+  - 原「【七】未保护路径确认」改为断言这些端点**已被默认覆盖**
+  - 路由全覆盖检查移交给 test_auth_coverage.py
+    （它枚举真实 app.routes，新增端点会自动纳入检查）
+
 运行：
     .venv\\Scripts\\python.exe backend\\tests\\test_auth.py
 """
@@ -29,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 
 from backend.app.api.auth import (   # noqa: E402
     AUTH_DISABLED,
-    WRITE_PREFIXES,
+    OPEN_WRITE_ENDPOINTS,
     _has_valid_token,
     _is_local_request,
     auth_middleware,
@@ -108,7 +117,7 @@ def main() -> int:
     print()
     print(f"  鉴权启用状态 : {'已关闭（AUTH_DISABLED）' if AUTH_DISABLED else '已启用'}")
     print(f"  token 长度   : {len(token)}")
-    print(f"  保护前缀数: {len(WRITE_PREFIXES)}")
+    print(f"  显式开放端点 : {len(OPEN_WRITE_ENDPOINTS)} 个")
     print()
 
     if AUTH_DISABLED:
@@ -225,13 +234,18 @@ def main() -> int:
         check(f"本机判定 {h:<15} = {expect}", got == expect)
 
     print()
-    print("【七】未保护路径确认")
+    print("【七】关键控制端点必须已被鉴权覆盖")
     print("-" * 70)
-    # 读接口即使非本机也不该拦，但要确认写接口清单覆盖了关键端点
+    # 【2026-10-22 改动】原来是断言「在 WRITE_PREFIXES 白名单内」，
+    # 现在白名单已废弃 → 改为断言「非本机无 token 时会被要求鉴权」。
+    # 这才是真正要保证的性质，与实现机制解耦。
     for path in ("/api/command", "/api/connection/connect",
-                 "/api/connection/disconnect", "/api/alarms/reset"):
-        check(f"{path} 在保护清单内",
-              any(path.startswith(p) for p in WRITE_PREFIXES))
+                 "/api/connection/disconnect", "/api/alarms/reset",
+                 "/api/connection/profiles",
+                 "/api/connection/profiles/somepid/switch",
+                 "/api/connection/peripheral", "/api/devices/coordinated"):
+        req = FakeRequest(path, method="POST", host="192.168.1.100")
+        check(f"{path} 非本机写入需鉴权", needs_auth(req))
 
     print()
     print("【八】状态描述不含 token 本身")
@@ -242,6 +256,8 @@ def main() -> int:
     check("状态里标明策略", "本机绑定" in desc.get("strategy", ""))
     check("状态里标明答辩兜底开关",
           "AUTH_DISABLED" in desc.get("disable_switch", ""))
+    check("状态里标明 WebSocket 已鉴权",
+          desc.get("websocket_auth") is True)
 
     # --------------------------------------------------------
     print()

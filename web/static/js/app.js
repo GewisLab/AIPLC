@@ -2,26 +2,45 @@
    后端在 </head> 前注入了 window.__AUTH_TOKEN__。
    这里统一劫持 fetch，让所有写操作自动带上 token——
    比逐个改 15 处 fetch 调用可靠得多，且漏不掉。
+
+   【2026-10-22 安全整改 · issue #9】非本机访问不再注入 token
+   后端只对**本机**访问注入 token（否则任何人都能 GET / 拿到 token，
+   整个鉴权被绕过）。所以非本机用户打开页面时 _tok 为 null，
+   写操作会被后端 401。这里加一次友好提示，避免用户以为按钮坏了。
    ---------------------------------------------------------- */
 (function(){
   const _tok = window.__AUTH_TOKEN__;
-  if(!_tok) return;                    // 后端未注入（鉴权关闭）则不拦截
+  const _readOnly = window.__AUTH_REQUIRED__ === true;  // 后端标记：本次为只读模式
+  let _warned = false;      // 只提示一次，别刷屏
   const _orig = window.fetch.bind(window);
   window.fetch = function(input, init){
     try{
       let url = (typeof input === 'string') ? input : (input && input.url);
       const method = ((init && init.method) ||
                       (input && input.method) || 'GET').toUpperCase();
+      const isWrite = url && url.startsWith('/api/') &&
+                      method !== 'GET' && method !== 'HEAD';
       // 只给写操作加 token，读接口加了也是浪费
-      if(url && url.startsWith('/api/') && method !== 'GET' && method !== 'HEAD'){
+      if(_tok && isWrite){
         init = init || {};
         const h = new Headers(init.headers || {});
         h.set('X-Auth-Token', _tok);
         init.headers = h;
         input = (typeof input === 'string') ? input : input;
       }
+      const _p = _orig(input, init);
+      // 只读模式下写操作必然 401，主动提示一次
+      if(_readOnly && isWrite){
+        _p.then(function(res){
+          if(res && res.status === 401 && !_warned){
+            _warned = true;
+            console.warn('[鉴权] 当前为只读模式：非本机访问写操作需要 token。'
+                         + 'token 在后端启动时写入 ~/.aiplc/session_token');
+          }
+        }).catch(function(){});
+      }
+      return _p;
     }catch(e){ /* 拦截失败就退回原生行为，不影响功能 */ }
-    return _orig(input, init);
   };
 })();
 

@@ -2947,3 +2947,143 @@ PLC 与机器人本就该执行不同动作），立刻错。
 - ⚠️ `contract.py` 第 83 / 107 行注释称「波动区 110~115」，
   但模拟器波动线程实际写 HR 100~107（2026-10-19 已改）。注释过时，会误导排查。
 
+
+---
+
+## 【2026-10-22-Step58】修复 issue #9：鉴权改为默认拒绝 + WebSocket 握手鉴权
+
+本轮修复 AtomGit issue #9（High · 安全/越权控制真机）。
+**核心不是「补端点」，而是换掉整个鉴权模型** —— 原模型决定了「永远补不完」。
+
+### 一、先核实 issue 的事实陈述（不盲信 issue 描述）
+
+issue 报「24 个非 GET 端点中至少 16 个 POST/DELETE 不在白名单」。
+用脚本枚举**真实 app 路由表**实测后：
+
+| issue 声称 | 实测结论 |
+| --- | --- |
+| `DELETE /api/connection/profiles/{pid}` 不在白名单 | ❌ 错，`/api/connection/profiles` 前缀已覆盖 |
+| `POST /api/connection/profiles/{pid}/switch` 不在白名单 | ❌ 错，同上 |
+| 「至少 16 个端点裸奔」 | ❌ 夸大，24 个非 GET 中 20 个已被覆盖 |
+| WebSocket 完全未鉴权 | ✅ 属实 |
+| 默认放行机制本身有缺陷 | ✅ 属实（**这才是根因**） |
+| token 仅 96 bit 熵 | ✅ 属实 |
+| token 明文打印 | ✅ 属实 |
+
+**为什么必须实测**：issue 的方向对，但数字错了。若照着 issue 描述改，
+会误以为「补 16 个端点」就完事 —— 而真正的漏洞在模型本身。
+
+### 二、真正的根因：默认放行 = 永远补不完
+
+原实现（Step53 建）：
+
+```python
+if not any(path.startswith(p) for p in WRITE_PREFIXES):
+    return False   # ← 不在白名单 → 放行
+```
+
+**这是一个「默认放行」模型**。新增写端点若没人记得同步白名单，
+它就天然裸奔。已实际发生两轮：
+
+- Step53 首版：写端点全部零鉴权
+- 2026-10-19（Step53 补白名单）：补齐一轮控制类端点
+- 2026-10-22：上游新增 `POST /api/agent/verify-execution`，
+  无人记得同步白名单 → **再次裸奔** → 被 issue #9 抓到
+
+只要模型是默认放行，这种循环就会无限重复。
+
+### 三、本次改动
+
+**1. 鉴权模型反转：默认拒绝**
+
+```
+非 GET 请求 → 默认要求 token
+仅 OPEN_WRITE_ENDPOINTS 显式登记的只算接口放行
+```
+
+`WRITE_PREFIXES` 前缀白名单**整体废弃**，改为精确路径匹配。
+理由：前缀匹配有天然歧义 —— `/api/connection/connect-all`
+曾被 `/api/connection/connect` 前缀「顺带」覆盖，是蒙对而非设计对。
+
+**关键收益**：忘登记的后果从「静默裸奔」变成「被 401 拒绝」——
+后者能在测试里立刻暴露，前者不会。
+
+**2. WebSocket 握手鉴权（`/ws`）**
+
+之前 `await websocket.accept()` 无任何校验。原因是**框架层面**的：
+FastAPI 的 HTTP middleware 不作用于 WebSocket，
+`auth_middleware` 根本不经过这里，改 `auth.py` 也拦不住。
+
+改为在 `accept()` **之前**自行校验（不先建立连接再判断），
+非本机无 token 直接 `close(code=1008)`。
+token 走查询参数（浏览器 WS API 不能自定义请求头，前端早已如此）。
+
+**3. token 强度与泄露面**
+
+- `token_urlsafe(12)` → `token_urlsafe(32)`（96 bit → 256 bit，43 字符）
+- **停止明文打印**，改为写入 `~/.aiplc/session_token`（0600 权限）
+
+**4. 首页 token 注入按来源区分（issue 未提，但更致命）**
+
+原来无论谁访问 `GET /` 都拿到注入的 token。这条路径**整体绕过了 token 机制**：
+
+```
+局域网主机 GET / → 从 HTML 源码读出 token → 拿 token 调用任意写端点
+```
+
+攻击者根本不需要关心白名单覆盖了什么，因为 token 是后端亲手发出去的。
+**这是 issue #9 所列问题的上游成因** —— 补全白名单只是把门锁好、钥匙挂门口。
+
+现在：本机访问照旧注入（答辩零摩擦），非本机访问不注入、页面降级只读。
+
+### 四、回归测试
+
+新增两个测试文件：
+
+| 文件 | 作用 | 结果 |
+| --- | --- | --- |
+| `backend/tests/test_auth_coverage.py` | **枚举真实 `app.routes`**，断言每个非 GET 路由都被覆盖；含 WS 握手、token 强度、日志泄露面检查 | 53/53 |
+| `backend/tests/test_auth_e2e.py` | **真实 HTTP/WS 请求**验证 issue #9 四条验收标准 | 27/27 |
+
+`test_auth_coverage.py` 的价值在于**用 `app.routes` 而非手写清单**：
+手写清单会随代码演进腐化，而这正是原 bug 的成因。
+新增端点会自动纳入检查，无需记得同步。
+
+`test_auth.py`（旧）同步更新：断言从「在白名单内」改为
+「非本机无 token 时需鉴权」——与实现机制解耦。
+
+### 五、测试自纠（本次踩到的三个测试自身缺陷）
+
+| 现象 | 根因 | 修正 |
+| --- | --- | --- |
+| 误报「不存在 WebSocket 路由」 | 用了 `getattr(r, "websocket_endpoint")`，但 FastAPI 建的是 `APIWebSocketRoute`，无此属性 | 改判类名 |
+| 误报「server.py 仍明文打印 token」 | 源码扫描把**历史说明注释**当成了可执行代码 | 扫描前剔除 `#` 开头行 |
+| 误报「未声明默认拒绝模型」 | 实现写「默认要求 token」，测试找「默认拒绝」 | 统一术语 |
+
+**教训**：测试自身出 bug 时，表现和「被测代码有 bug」一模一样。
+若照着失败信息去改生产代码，就是被测试牵着走 —— 这正是本项目
+「静默失效」教训的变体。
+
+### 六、回归验证
+
+- 鉴权相关：`test_auth.py` 44/44、`test_auth_coverage.py` 53/53、
+  `test_auth_e2e.py` 27/27
+- 全量 19 个测试脚本：除 `test_ai_conn` 外全过
+  - `test_ai_conn` 需真实智谱 API Key，**在未修改的原始代码上同样失败**，
+    与本轮改动无关
+  - `test_modbus_conn` / `test_connection` 需从站在线，
+    启动 `fallback/modbus_slave_simulator.py` 后通过（44/44）
+- 语法检查：5 个 Python 文件 `py_compile` 通过，2 个 JS 文件 `node --check` 通过
+- 编码检查：全部改动文件无 U+FFFD 损坏字符
+
+### 七、遗留 / 下一步
+
+- ⚠️ **本机访问仍然完全放行**。这是答辩零摩擦的刻意取舍，
+  但也意味着「本机上的恶意网页/脚本」仍可控制设备。
+  要根治需引入同源校验或 CSRF token，与「零摩擦」目标冲突，需产品决策。
+- ⚠️ `OPEN_WRITE_ENDPOINTS` 现在是「唯一例外清单」，
+  每加一行都应确认**该接口不会改变硬件/配置状态**。
+  `/api/agent/verify-execution` 经核实走软件解释器（`ladder_runtime`），
+  不碰真实设备，故列为开放。
+- ⚠️ 跨平台 PR 是否通畅仍未验证（见 Step56 遗留），
+  本轮改动需走 fork → PR 流程提交。
