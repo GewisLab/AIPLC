@@ -230,6 +230,31 @@ ROBOT_MODELS = {
         ],
         "notes": "ABB RAPID 编程，MoveJ/MoveL 区分关节与直线，DO 用 SetDO",
     },
+    # 我们虚拟产线实际使用的机型（Sim IPT 场景里的 IRB 2600-12/1.85）。
+    # 官方规则点名的四款是 ABB IRB120/库卡/发那科/埃夫特 —— 那四款**一个都不能删**。
+    # 这一款是额外补的：产线里那台机器人就是它，指令生成与轨迹优化要对准真机。
+    "abb_irb2600_12_185": {
+        "name": "ABB IRB 2600-12/1.85",
+        "maker": "ABB",
+        "axes": 6,
+        "payload_kg": 12.0,
+        "repeatability_mm": 0.04,
+        "max_reach_mm": 1850,
+        "command_style": "RAPID",
+        "lang_name": "RAPID",
+        "move_joint": "MoveJ",
+        "move_linear": "MoveL",
+        "speed_cmd": "Speed",
+        "zone": "Fine",
+        "do_cmd": "SetDO",
+        "supported_commands": [
+            "MoveJ", "MoveL", "MoveC", "Speed", "AccSet", "SetDO",
+            "ResetDO", "WaitTime", "Grip", "Home",
+        ],
+        "notes": "ABB RAPID 编程（与 IRB120 同系）；"
+                 "本机型即虚拟产线中实际运行的 IRB 2600-12/1.85，"
+                 "参数取自 ABB 官方数据表",
+    },
     "kuka_kr_agilus": {
         "name": "库卡 KR AGILUS",
         "maker": "KUKA",
@@ -292,8 +317,17 @@ ROBOT_MODELS = {
     },
 }
 
-# 官方列举的四家，作为默认值（埃夫特与三菱语法接近，默认用埃夫特展示国产化）
-DEFAULT_ROBOT = "abb_irb120"
+# 默认机器人型号。
+#
+# 【为什么默认是 IRB 2600 而不是 IRB 120】
+# 官方规则 2.2.1 点名的四款（ABB IRB120 / 库卡 KR AGILUS / 发那科 LR Mate 200iD /
+# 埃夫特 ESTAR）**一台都没删**，仍然是「支持多款」这个评分项的答卷。
+# 但**默认值指向我们虚拟产线里实际运行的那台** IRB 2600-12/1.85 ——
+# Sim IPT 场景 产线搭建2.hemz 里 36 个节点都是它，六路关节信号绑在它的 Axis1~6。
+# 现场演示时，指令生成与轨迹优化用的是同一台机器人，口径统一。
+# 答辩口径：「支持 5 款机器人 —— 官方点名的四款全覆盖，
+# 外加我们产线实际使用的 ABB IRB 2600-12/1.85」。
+DEFAULT_ROBOT = "abb_irb2600_12_185"
 
 
 # ============================================================

@@ -538,7 +538,10 @@ class AgentRunRequest(BaseModel):
     """智能体运行请求体。"""
     text: str                    # 中文工艺需求
     plc: str = "siemens_s7_1200" # 目标 PLC 型号
-    robot: str = "abb_irb120"     # 目标机器人型号
+    # 目标机器人型号。默认用虚拟产线实际运行的那台 ABB IRB 2600-12/1.85，
+    # 现场演示时指令生成与轨迹优化是同一台机器人，口径统一。
+    # 官方点名的四款（含 ABB IRB120）在下拉里都可选，型号数 5 款。
+    robot: str = "abb_irb2600_12_185"
     use_llm: Any = "auto"        # auto=关键词立即返回+AI后台增强 / true=同步等AI / false=纯关键词
 
 
@@ -582,7 +585,7 @@ class SequenceRequest(BaseModel):
     template: Optional[str] = None      # 预置模板名
     actions: Optional[list[str]] = None  # 自定义动作列表
     plc: str = "siemens_s7_1200"
-    robot: str = "abb_irb120"
+    robot: str = "abb_irb2600_12_185"   # 同上：默认对准产线实际机型
     step_timeout_s: int = 30# 每步超时秒数
 
 
@@ -694,6 +697,66 @@ async def agent_run(req: AgentRunRequest):
     from backend.app.services.industrial_agent import agent
     return agent.run(req.text, plc=req.plc, robot=req.robot,
                      use_llm=req.use_llm)
+
+
+@app.post("/api/agent/verify-execution", summary="解释执行验证（梯形图真跑一遍）")
+async def verify_execution(req: AgentRunRequest):
+    """
+    把刚生成的梯形图**真正执行一遍**，输出行为级验证结果。
+
+    【为什么需要这个接口】
+    原来的三层校验全是**静态**的：读文本、数格式、查模式。
+    静态校验回答不了「这段程序跑起来对不对」——
+    它甚至给一个「夹爪永远不闭合」的程序打过满分。
+
+    本接口用 `services/ladder_runtime.py` 的 PLC 解释器执行：
+    解析 → 装载 → 置位启动信号 → 跑N 个扫描周期 → 断言输出是否符合工艺预期。
+    它证明的是**行为正确性**，这是静态校验给不出的。
+
+    【官方指标对应】
+    指标 8「程序编译执行成功率 ≥95%」——原先标注「依赖孪生，需真实设备执行」，
+    现在由 `GET /api/agent/execution-matrix` 用解释器实测给出数字，
+    不再依赖外部设备。
+    """
+    from backend.app.services.ladder import LadderGenerator
+    from backend.app.services.ladder_runtime import verify_program
+    from backend.app.services.industrial_agent import agent
+
+    parsed = agent._parse_with_keywords(req.text)
+    if not parsed.get("ok"):
+        return {"ok": False, "error": parsed.get("error", "无法解析工艺需求"),
+                "parsed": parsed}
+
+    action = parsed.get("action", "move")
+    params = parsed.get("params", {}) or {}
+
+    gen = LadderGenerator()
+    prog = gen.generate(action, params, plc=req.plc, robot=req.robot)
+
+    res = verify_program(prog["ladder"], action, req.plc, cycles=10)
+    res["ladder"] = prog["ladder"]
+    res["plc_name"] = prog["plc_name"]
+    res["robot_name"] = prog["robot_name"]
+    from backend.app.services.agent_catalog import ACTIONS
+    res["action_name"] = ACTIONS.get(action, {}).get("name", action)
+    return res
+
+
+@app.get("/api/agent/execution-matrix", summary="工艺×PLC 执行成功率矩阵")
+async def execution_matrix(cycles: int = 5):
+    """
+    跑「6 类工艺 × 3 款 PLC」全矩阵，输出程序编译执行成功率。
+
+    这是官方量化指标 8 的**直接取证接口**：
+    「程序编译执行成功率 ≥95%」，达标线写在 `metric_threshold` 里。
+
+    与 `check-conflicts`（静态冲突检测）的分工：
+        静态校验 —— 程序写得对不对（格式、冲突、互锁）
+        执行验证 —— 程序跑起来对不对（输出是否按预期动作）
+    两者都过，才敢下发到现场设备。
+    """
+    from backend.app.services.ladder_runtime import run_matrix
+    return run_matrix(cycles=max(1, min(cycles, 100)))
 
 
 @app.post("/api/agent/check-conflicts", summary="检测逻辑冲突与IO冲突")
@@ -1246,7 +1309,11 @@ async def set_scene_ranges(req: SceneRangesRequest):
 class TrajectoryRequest(BaseModel):
     """轨迹优化请求体。"""
     points: list[list[float]]   # [[a1..a6], ...] 路径点序列
-    model_key: str = "abb_irb120"
+    # 默认用 IRB 2600-12/1.85 —— 这是我们虚拟产线里实际运行的那台机器人
+    # （Sim IPT 场景 产线搭建2.hemz 里 36 个节点都是这个前缀）。
+    # 用 IRB 120 的限位去判它的轨迹会出错：A3 范围方向都相反
+    # （IRB120 是 -70~200°，IRB2600 是 -180~+75°）。
+    model_key: str = "abb_irb2600_12_185"
     interval_s: float = 1.0     # 相邻点间隔（秒），用于速度估算
 
 

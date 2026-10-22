@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import copy
 import logging
 import threading
 import time
@@ -142,6 +143,67 @@ class DataService:
             cls._instance._started = False
         return cls._instance
 
+    # **在途**发送任务上限（跨广播累计，不是单次广播内的计数）。
+    #
+    # 超过说明有慢客户端消费不过来，再多就是积压 —— 必须限流，
+    # 否则内存无限增长，且新订阅者也会被拖慢。
+    #
+    # 【2026-10-22 修正】原来这个数叫 pending，但它是**每次广播从 0 重新计数**的
+    # 循环下标 —— 统计的是「本次广播里第几个订阅者」，
+    # 与本注释宣称的「在途未完成发送任务数」完全不是一回事：
+    #   - 订阅者 > 64 时，第 65 个及以后的会在**每次广播**里被无条件下线，
+    #     与它们是否健康、是否慢无关；
+    #   - 单个慢客户端堆积几百个 future，只要订阅者总数 ≤64 就永远不会触发限流。
+    # 现在改成实例级的 `_pending_sends`（投递 +1、任务完成 -1），
+    # 限流时**跳过本帧**而不是下线订阅者 ——
+    # 「系统忙」不该被当成「客户端坏了」。
+    _MAX_PENDING_SENDS = 64
+
+    # 单个订阅者允许的在途发送任务数（超出就只跳过它自己）。
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    #
+    # 背景：_MAX_PENDING_SENDS 原先是**所有订阅者共享**的一个桶，
+    # 而名额要等到该订阅者的 _send_with_timeout 结束
+    # （成功 / 异常 / _SEND_TIMEOUT_S 超时）才归还。
+    # _collect_loop 是 10Hz ⇒ 一个卡住的客户端在 5 秒超时前
+    # 可以独自累计约 50 个在途名额。
+    # 于是「2 个慢客户端」就能把共享桶占满，
+    # 期间**包括完全健康、毫秒级返回的前端在内**的所有订阅者
+    # 都被 continue 跳过 —— 前端整页实时数据冻结数秒。
+    #
+    # 这就是跨订阅者的队头阻塞（head-of-line blocking）：
+    # 共享桶把各订阅者的额度耦合在了一起。
+    # 改造前按「本次广播下标」计数，健康订阅者仍能拿到帧。
+    #
+    # 修法：在途额度**按订阅者隔离** ——
+    # 单个订阅者超限只跳过它本人，不牵连其他订阅者。
+    _MAX_PENDING_PER_SUB = 8
+
+    # ------------------------------------------------------------------
+    # 【2026-10-22 review 修正 —— 队头阻塞根治】
+    # 只做到「按订阅者隔离」但**仍保留** `or self._pending_sends >= _MAX_PENDING_SENDS`
+    # 这道全局闸门，是不够的：共享桶一旦被慢客户端占满，
+    # 健康客户端照样被 continue 跳过。
+    # 实测（全局桶=4、per_sub=2、2 个慢客户端）健康客户端只收到 2/60 帧。
+    # 只要再多一个慢客户端，桶就还能被占满 ⇒ 队头阻塞只是被推迟，
+    # 不是被消除。任何「共享桶 + 固定阈值」的组合都有这个问题，
+    # 调参（把 64 调大）只是把阈值往后挪而已。
+    #
+    # 共享桶原本的作用是「防止总在途任务数无上限增长」（内存护栏）。
+    # 但真正的内存上界应该由**订阅者总数有界**来保证 ——
+    # 每订阅者至多 _MAX_PENDING_PER_SUB 个在途任务，
+    # 于是 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB = 32×8 = 256。
+    # 护栏因此从「共享桶」移到「订阅者准入」（见 subscribe 的拒绝逻辑），
+    # 广播闸门只剩按订阅者隔离的那一道。
+
+    # 订阅者（WebSocket 连接）总数上限 —— 内存护栏的真正落点。
+    # 超过就拒绝新订阅。
+    _MAX_SUBSCRIBERS = 32
+
+    # 单个订阅者的发送超时（秒）。
+    # 超过这个时间还没发出去，就认为这个客户端已经不可用了。
+    _SEND_TIMEOUT_S = 5.0
+
     def __init__(self):
         if getattr(self, "_started", False):
             return
@@ -165,6 +227,24 @@ class DataService:
         self._stop_flag = threading.Event()
         self._lock = threading.Lock()
         self._thread_alive = False    # 采集线程是否在运行
+
+        # 在途（已投递但未完成）的发送任务数 —— 背压用。
+        # 【2026-10-22】原来是 _broadcast 里的局部变量 pending，
+        # 每次广播重置、从不递减，统计的不是在途任务数（详见 _MAX_PENDING_SENDS）。
+        # 投递时 +1，任务完成（成功/失败/取消）时 -1。
+        self._pending_sends = 0
+        # 按订阅者隔离的在途计数：{ws: 在途任务数}
+        # 【2026-10-22 review 修正 —— 队头阻塞】_pending_sends 是
+        # 全局共享桶，少数慢连接就能占满它、把健康订阅者一起挤掉。
+        # 这个字典让额度互不干扰：某个订阅者超限只跳过它自己。
+        # 用 WeakKeyDictionary 风格的显式 discard 清理（见 _cleanup）。
+        self._pending_by_sub: dict[int, int] = {}
+        self._pending_lock = threading.Lock()
+
+        # 【2026-10-22 review 修正】广播轮转游标。
+        # 背压触发时本帧发不出去的订阅者，下一帧**优先**发 ——
+        # 详见 _broadcast 里「轮转，避免尾部队列被饿死」的说明。
+        self._rr_cursor = 0
 
         # 关节角采集状态（限频读取，见 _collect_loop 里的说明）
         self._last_joint_ts = 0.0
@@ -363,12 +443,26 @@ class DataService:
                 # 它会在这里判定警告级/紧急级并最终触发自动停机。
                 diag = diagnostics.on_sample({}, connected=False)
                 # 连接失败时把缓存标记为离线，让前端显示离线状态
+                #
+                # 【issue #8 · H3 修复 2026-10-21】
+                # 原来只更新 _latest，**没有广播**：
+                # 依赖 WebSocket 实时推送的前端会一直显示最后一次成功采集的数据，
+                # 连接状态也仍是 connected=true —— 明明已经掉线了却看不出来。
+                #
+                # 用 copy.deepcopy 做快照再改：
+                # _latest 里的 alarms 等是嵌套对象，直接改会让其他持有者
+                # 看到"被污染"的中间状态。
                 with self._lock:
-                    self._latest["connected"] = False
-                    self._latest["error"] = str(e)
-                    self._latest["alarm_worst"] = diag["worst"]
-                    self._latest["alarms"] = diag["alarms"]
-                    self._latest["diagnosis_ms"] = diag["diagnosis_ms"]
+                    frame = copy.deepcopy(self._latest)
+                    frame["connected"] = False
+                    frame["error"] = str(e)
+                    frame["alarm_worst"] = diag["worst"]
+                    frame["alarms"] = diag["alarms"]
+                    frame["diagnosis_ms"] = diag["diagnosis_ms"]
+                    frame["timestamp"] = time.time()
+                    self._latest = frame
+                # 广播离线帧：推送型前端能立即把状态标成离线
+                self._broadcast(frame)
                 logger.warning("采集失败（第 %d 次）: %s", self._errors, e)
 
             # 控制循环节奏，保证频率稳定在目标值
@@ -388,14 +482,52 @@ class DataService:
 
     async def subscribe(self, websocket) -> None:
         """注册一个 WebSocket 客户端，并先把最新一帧发过去。"""
+        # 【issue #8 · H2 修复 2026-10-21】
+        # 原来是「先注册再发送」：如果这一帧发送失败（客户端已断开），
+        # 订阅者已经进了集合，却永远不会有人把它清掉 —— 订阅者泄漏。
+        # 改成「先发成功再注册」：失败就让这次订阅自然失败，
+        # 不留下无效连接。
+        #
+        # 【2026-10-22 review 修正 —— 队头阻塞】
+        # 这里同时承担**内存护栏**：订阅者总数有界（_MAX_SUBSCRIBERS）。
+        # 广播闸门已改成「按订阅者隔离」（不再有共享桶），
+        # 总在途任务数的上界就靠这个准入限制兜住：
+        # 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB。
+        #
+        # 注意必须在 send_json **之前**判：满了就立刻拒绝，
+        # 别让新连接白等一次发送。
+        if len(self._subscribers) >= self._MAX_SUBSCRIBERS:
+            logger.warning(
+                "订阅者已达上限 %d，拒绝新连接（内存护栏）",
+                self._MAX_SUBSCRIBERS)
+            raise RuntimeError(
+                f"订阅者数量已达上限 {self._MAX_SUBSCRIBERS}")
+        await websocket.send_json(self.get_latest())
         self._subscribers.add(websocket)
         logger.info("新增订阅者，当前订阅数 %d", len(self._subscribers))
-        await websocket.send_json(self.get_latest())
 
     def unsubscribe(self, websocket) -> None:
         """注销一个 WebSocket 客户端。"""
+        # discard 本身是幂等的（不存在也不报错），重复移除安全。
         self._subscribers.discard(websocket)
+        # 【2026-10-22 review 修正 —— 队头阻塞】同步清掉该订阅者的
+        # 在途额度条目，防止 _pending_by_sub 随订阅者增删无限增长。
+        # 注意：此刻可能还有在途任务，它们的 _cleanup 回调会再走一次
+        # 「-1 后归零即 pop」—— 键已不存在时 pop(None) 是安全的空操作，
+        # 不会把 _pending_sends 算成负数（那个计数由 _cleanup 单独维护）。
+        with self._pending_lock:
+            self._pending_by_sub.pop(id(websocket), None)
         logger.info("移除订阅者，当前订阅数 %d", len(self._subscribers))
+
+    async def _send_with_timeout(self, ws, frame: dict) -> None:
+        """
+        带超时的发送。
+
+        【issue #8 · H2 修复 2026-10-21】
+        慢客户端如果卡住，裸 send_json 会让协程一直挂着，
+        发送任务持续积压。所以加超时，超时即视为该订阅者已失效。
+        """
+        await asyncio.wait_for(ws.send_json(frame), timeout=self._SEND_TIMEOUT_S)
 
     def _broadcast(self, frame: dict) -> None:
         """
@@ -424,16 +556,168 @@ class DataService:
                     "主事件循环未捕获，实时推送不可用（页面需手动刷新）")
             return
 
-        dead = []
-        for ws in list(self._subscribers):
+        # 【issue #8 · H2 修复 2026-10-21】
+        # 原来是把 run_coroutine_threadsafe 的返回值**直接丢掉**：
+        #
+        #     asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+        #
+        # 问题：send_json 是在事件循环里执行的，异常发生在**异步任务内部**，
+        # 外层线程的 try/except 根本捕获不到。
+        # 于是 dead 列表永远是空的 —— 客户端断开后，
+        # 订阅者仍留在集合里，订阅者泄漏 + 发送任务积压。
+        #
+        # 修法：保存 Future，用 add_done_callback 在任务完成时检查异常，
+        # 失败就把该订阅者移除。同时加发送超时与在途任务上限，
+        # 避免慢客户端把内存吃光。
+        # 【issue #8 · H2 修正 2026-10-22 —— 在途任务计数改为实例级】
+        #
+        # 原来这里是 `pending = 0` + 循环内 `pending += 1`，
+        # 每次广播都从 0 重新计数 —— 它统计的是
+        # 「本次广播里第几个订阅者」，而不是注释宣称的「在途未完成发送任务数」：
+        #
+        #   - 订阅者 > 64 时，第 65 个及以后的会在**每次广播**里被无条件下线，
+        #     与它们是否健康、是否慢完全无关；
+        #   - 反过来，单个慢客户端堆积几百个未完成的 future，
+        #     只要订阅者总数 ≤64，这段背压逻辑就永远不会触发 ——
+        #     注释承诺的「避免慢客户端把内存吃光」并没有实现。
+        #
+        # 现在改成实例级的 `_pending_sends`：
+        #   投递 +1、任务完成（成功/失败/取消）-1，是**真实在途数**。
+        # 超过上限时**跳过本帧**，而不是下线订阅者 ——
+        # 「系统忙」不等于「客户端坏了」，不能因为忙就把人踢下线。
+        #
+        # 【2026-10-22 review 修正 —— 轮转，避免尾部队列被饿死】
+        # 原来超限时用的是 `break`：
+        #
+        #     if self._pending_sends >= self._MAX_PENDING_SENDS:
+        #         skipped += 1
+        #         break                      # ← 直接跳出整个循环
+        #
+        # 两个问题：
+        #   ① **skipped 计数恒为 1** —— break 之后循环就结束了，
+        #      后面还有多少订阅者没收到帧，一个都没统计。
+        #      日志说「跳过 1 个订阅者」，实际可能跳过了几十个。
+        #   ② **尾部队列被长期饿死** —— `_subscribers` 是 set，
+        #      同一进程内 `list(set)` 的顺序是**稳定的**。
+        #      于是每次广播都是「靠前的那批拿到帧、靠后的那批永远拿不到」。
+        #      前 64 个订阅者畅通无阻，第 65 个之后**永远收不到任何帧** ——
+        #      这不是「忙时降级」，是「这些客户端被静默抛弃」。
+        #
+        # 修法：**轮转（round-robin）**。
+        # 每次广播从上次结束的位置继续，让每个订阅者轮到。
+        # 配合 `continue` 把真正没收到帧的订阅者**逐个计数**。
+        #
+        # ⚠️ 为什么要先排序 —— `_subscribers` 是 set，
+        # `list(set)` 的顺序虽然在同一进程内稳定，
+        # 但**增删元素后会漂移**，游标指向的位置就不可靠了。
+        # 按 id 排序给出一个确定的全序：
+        # 只要订阅者还在集合里，它的位置就不会莫名变动。
+        # （id 只在本次排序内用于定序，不承载任何业务含义）
+        subs = sorted(self._subscribers, key=id)
+        start = 0
+        if subs:
+            # 从上次停下的位置开始 → 尾部队列下一帧就能轮到
+            start = getattr(self, "_rr_cursor", 0) % len(subs)
+            subs = subs[start:] + subs[:start]
+        skipped = 0
+        sent = 0
+        for ws in subs:
+            # ---- 背压：投递**之前**检查在途任务数 ----
+            # 必须在投递前判断：run_coroutine_threadsafe 一旦调用，
+            # 协程就已经进事件循环了，那时再「跳过」也停不下来。
+            # 【2026-10-22 review 修正 —— 队头阻塞】
+            # 原来这里判的是**全局共享桶** self._pending_sends >= _MAX_PENDING_SENDS，
+            # 于是「几个慢客户端」就能占满名额，
+            # 让**完全健康的前端**也被 continue 跳过数秒。
+            #
+            # 现在额度**只按订阅者隔离**判：
+            # 该订阅者自己的在途数超上限 → 只跳过它自己。
+            #
+            # 刻意**不再**保留 `or self._pending_sends >= _MAX_PENDING_SENDS`
+            # 这道全局闸门 —— 只要它还在，队头阻塞就只是被推迟而非消除
+            # （实测全局桶=4、per_sub=2、2 个慢客户端时健康端只收到 2/60 帧）。
+            # 内存护栏改由 _MAX_SUBSCRIBERS 在订阅准入处承担：
+            # 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB。
+            #
+            # 注意保留 `continue` 而不是 `break`：
+            # break 会让 skipped 停在 1，且尾部队列被饿死。
+            sub_id = id(ws)
+            with self._pending_lock:
+                mine = self._pending_by_sub.get(sub_id, 0)
+                if mine >= self._MAX_PENDING_PER_SUB:
+                    # 只跳过本订阅者 —— 其他订阅者继续投递，不受牵连。
+                    skipped += 1
+                    continue
+                self._pending_by_sub[sub_id] = mine + 1
+                self._pending_sends += 1
+            sent += 1
             try:
-                asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+                # 包一层 wait_for：慢客户端不会让这个协程永远挂着。
+                # 超时算失败，走下面的 _cleanup 把订阅者摘掉。
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._send_with_timeout(ws, frame), loop)
             except Exception as e:                   # noqa: BLE001
-                # 单个订阅者异常不能影响其他订阅者，更不能影响采集
-                dead.append(ws)
-                logger.debug("推送失败，移除该订阅者：%s", e)
-        for ws in dead:
-            self._subscribers.discard(ws)
+                # 投递本身就失败（事件循环已关闭等）→ 归还计数 + 直接移除
+                with self._pending_lock:
+                    self._pending_sends -= 1
+                    _sid = self._pending_by_sub.get(sub_id, 0) - 1
+                    if _sid > 0:
+                        self._pending_by_sub[sub_id] = _sid
+                    else:
+                        # 归零就删掉条目，避免字典随订阅者增删无限增长
+                        self._pending_by_sub.pop(sub_id, None)
+                self._subscribers.discard(ws)
+                logger.debug("推送投递失败，移除该订阅者：%s", e)
+                continue
+
+            def _cleanup(fut, subscriber=ws):
+                """发送任务完成后的清理：失败/取消都要摘掉订阅者。"""
+                # 无论成功失败，在途计数都要减 —— 否则会永久虚高，
+                # 触发不必要的限流。
+                sid = id(subscriber)
+                with self._pending_lock:
+                    self._pending_sends -= 1
+                    left = self._pending_by_sub.get(sid, 0) - 1
+                    if left > 0:
+                        self._pending_by_sub[sid] = left
+                    else:
+                        # 归零即删除，防止 dict 随订阅者增删无限增长
+                        self._pending_by_sub.pop(sid, None)
+                if fut.cancelled():
+                    self._subscribers.discard(subscriber)
+                    return
+                try:
+                    exc = fut.exception()
+                except Exception:                    # noqa: BLE001
+                    exc = True
+                if exc is not None:
+                    self._subscribers.discard(subscriber)
+                    logger.debug("推送失败，移除该订阅者")
+
+            # 【附带修正】原来 `continue` 那一支（积压超限）里，
+            # fut 已经投递出去、却没有注册 _cleanup ——
+            # 异常永远不会被检索（Future 悬着，还会打
+            # "Future exception was never retrieved" 警告），
+            # 也不会被取消。
+            # 现在超限时**根本不投递**，不存在悬空的 future；
+            # 而投递成功的每一个 future 都注册了 _cleanup。
+            fut.add_done_callback(_cleanup)
+
+        # 【2026-10-22 review 修正】推进轮转游标 ——
+        # 下一帧从「本帧第一个没拿到帧的订阅者」之后开始，
+        # 这样被跳过的订阅者下一帧就排到前面，**不会有人被永久饿死**。
+        #
+        # sent = 本帧为多少个订阅者预留了在途名额（即成功投递的个数）。
+        # 投递失败的订阅者已被移出集合，不会在下一帧出现，
+        # 游标越过它无害。
+        if subs:
+            self._rr_cursor = (start + sent) % len(subs)
+
+        if skipped:
+            logger.warning(
+                "在途发送任务已达上限 %d，本次广播跳过 %d 个订阅者"
+                "（订阅者保留，下一帧轮转重试）",
+                self._MAX_PENDING_SENDS, skipped)
 
     # ================= 对外查询接口 =================
 

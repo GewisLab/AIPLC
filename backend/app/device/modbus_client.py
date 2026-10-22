@@ -28,9 +28,11 @@ Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
   5. 统计每次操作的耗时，用于验证大赛的三个性能指标
 """
 
+import functools
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 
 from backend.app.device import config
@@ -40,7 +42,7 @@ from backend.app.device.device_profile import (
     ROLE_ROBOT,
     DeviceProfile,
     describe_profiles,
-    profile_store,
+    profile_store
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,33 @@ logger = logging.getLogger(__name__)
 
 class ModbusError(Exception):
     """Modbus 通信异常（连接失败、从站返回异常等）。"""
+
+
+def _profile_atomic(fn):
+    """让「档案派生」的读/写整体原子化。
+
+    【为什么需要 —— 2026-10-22 review 修正】
+    switch_profile 会**同时**换掉三样东西：
+        self._profile（地址表 / 字节序）
+        self._slave_id（站号）
+        self._client（底层连接）
+
+    而 _timed 是在**锁内**解析 self._client 的。
+    如果地址、字节序这些**档案派生的值**在锁外算好再传进去，
+    就可能出现「拿着**旧地址**去访问**新连接**」：
+    读回来的寄存器是按新地址表的语义解释的，
+    而解码用的偏移量是按旧地址表算的 —— **静默读到错数据**。
+
+    所以这类方法必须**整体持锁**：从算地址到解出数据，
+    用的都是同一时刻的同一套档案值。
+
+    锁是 RLock，内部再调 _timed / connect 不会自死锁。
+    """
+    @functools.wraps(fn)
+    def _wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return _wrapper
 
 
 class ModbusDeviceClient:
@@ -80,7 +109,17 @@ class ModbusDeviceClient:
         self._profile = profile            # None = 跟随当前档案
         self._client: Optional[object] = None
         self._connected = False
-        self._lock = threading.Lock()      # 同一设备的操作串行化
+        # 【issue #8 · H1 修复 2026-10-21】
+        # 这把锁原来建了但**从未使用**。PyModbus 的 TCP 客户端不是线程安全的，
+        # 采集线程（10Hz）与 FastAPI 写接口可能同时收发，
+        # 会导致报文交错、响应错配或通信状态异常。
+        #
+        # 用 RLock（可重入）而不是 Lock：
+        # 生命周期操作之间存在嵌套调用路径
+        # （例如 _install_client 内部会 close 旧客户端，
+        #   而 _timed 内部又会取 self._lock），
+        # 普通 Lock 在这种嵌套下会自死锁。
+        self._lock = threading.RLock()   # 同一设备的操作串行化
         self._latencies: list[float] = []
         self._connected_target = ""# 记录实际连到哪，便于排查
         self._rebuild_client(self._resolve_target())
@@ -102,25 +141,67 @@ class ModbusDeviceClient:
             return cur.host, cur.port, cur.slave_id
         return config.HOST, config.PORT, config.SLAVE_ID
 
+    def _create_client(self, host: str, port: int):
+        """
+        构造一个**新的**底层 pymodbus 客户端（不做任何 I/O）。
+
+        单独拆出来有两个原因：
+          ① 构造本身不做 TCP 握手，很快，可以放在锁外；
+          ② **可被测试打桩** —— 测试要能替换成假客户端，
+             否则会真的去连 127.0.0.1:502。
+
+        真正慢的是 `client.connect()`（TCP 握手，config.TIMEOUT = 3 秒），
+        所以调用方必须把 connect 放在锁外。
+        """
+        from pymodbus.client import ModbusTcpClient
+
+        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
+        return ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
+
+    def _install_client(self, new_client, target: tuple, connected: bool) -> None:
+        """
+        原子换装底层客户端（**调用方必须已持有 self._lock**）。
+
+        【issue #8 · H5 加固 2026-10-22 —— 慢操作在锁外，快操作在锁内】
+        这里只做「关旧的 + 装新的 + 改状态」，
+        全部是内存操作，耗时在微秒级。
+        采集线程最多等这几微秒，不会被 TCP 握手（秒级）拖住。
+
+        换装在锁内完成，保证采集线程要么看到完整的旧档案+旧连接，
+        要么看到完整的新档案+新连接，不会撞上中间态。
+        """
+        host, port, slave_id = target
+        old = self._client
+        self._client = new_client
+        self._host, self._port, self._slave_id = host, port, slave_id
+        self._connected = connected
+        self._connected_target = f"{host}:{port}#{slave_id}"
+        if old is not None and old is not new_client:
+            try:
+                old.close()
+            except Exception:
+                pass
+
     def _rebuild_client(self, target: Optional[tuple] = None) -> None:
         """
         （重）创建底层 pymodbus 客户端。
 
         换设备或改IP 后必须重建——pymodbus 的连接参数在构造时固定。
-        """
-        host, port, slave_id = target or self._resolve_target()
-        from pymodbus.client import ModbusTcpClient
 
-        if self._client is not None:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
-        self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
-        self._host, self._port, self._slave_id = host, port, slave_id
-        self._connected = False
-        self._connected_target = f"{host}:{port}#{slave_id}"
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：这里会 close 旧客户端并替换 self._client，
+        必须与采集线程的读操作互斥。
+        调用方 connect() / switch_profile() 也持同一把锁（RLock，可重入）。
+
+        【issue #8 · H5 加固 2026-10-22】
+        本方法**只负责换装，不负责连接**——
+        真正慢的 TCP 握手由调用方在锁外完成
+        （见 switch_profile 的两阶段实现）。
+        """
+        with self._lock:
+            host, port, slave_id = target or self._resolve_target()
+            new_client = self._create_client(host, port)
+            self._install_client(new_client, (host, port, slave_id), connected=False)
 
     # ---------- 档案访问 ----------
 
@@ -244,25 +325,85 @@ class ModbusDeviceClient:
 
         返回 True 表示连上了，False 表示失败。
         失败时会在日志里写明可能原因，方便现场排查。
+
+        【issue #8 · H5 修复 2026-10-21】
+        换装底层 socket 必须与采集线程的读操作互斥，
+        否则采集线程可能正拿着旧客户端读，而这里把它 close 掉了。
+
+        【issue #8 · H5 加固 2026-10-22 —— 慢操作在锁外，快操作在锁内】
+        TCP 握手最长要等 config.TIMEOUT = 3 秒。
+        原来整个 connect() 都持着 self._lock，
+        这 3 秒里采集线程的每一次读都被卡住 → 采集全面停摆。
+        现在拆成两阶段：
+          阶段一（锁外）：建新客户端 + TCP 握手（慢，允许阻塞 3 秒）
+          阶段二（锁内）：原子换装（快，微秒级）
         """
         if self._connected:
             return True
 
-        host, port, slave_id = self._resolve_target()
-        # 目标变了（用户切了档案或改了 IP）→ 重建再连
-        if self._connected_target != f"{host}:{port}#{slave_id}":
-            logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
-                        self._connected_target, host, port, slave_id)
-            self._rebuild_client((host, port, slave_id))
+        with self._lock:
+            # 双检：等锁期间可能已被别的线程连上
+            if self._connected:
+                return True
 
+            host, port, slave_id = self._resolve_target()
+            target = (host, port, slave_id)
+            if self._connected_target != f"{host}:{port}#{slave_id}":
+                logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
+                            self._connected_target, host, port, slave_id)
+
+        # ---------- 阶段一：锁外建连（慢，允许阻塞 3 秒）----------
+        new_client = self._create_client(host, port)
         ok = False
         try:
-            ok = bool(self._client.connect())
+            ok = bool(new_client.connect())
         except Exception as e:
-            logger.error("连接异常 %s：%s", self._connected_target, e)
+            logger.error("连接异常 %s:%s#%s：%s", host, port, slave_id, e)
             ok = False
 
-        self._connected = ok
+        # ---------- 阶段二：锁内原子换装（快，微秒级）----------
+        with self._lock:
+            # 【2026-10-22 review 加固 —— 必须复核「目标是否已被换掉」】
+            #
+            # 原来这里只查了 `self._connected`（是否已连上），
+            # 但**没查目标还是不是阶段一解析的那个**。
+            # 于是有这条竞态：
+            #
+            #   线程A: connect() → 锁外对 target=T1 握手（慢，最多 3 秒）
+            #   线程B: switch_profile(T2) → 锁内换装
+            #           → _profile=T2，_client=T2 的客户端
+            #   线程A: 阶段二拿到锁 → _connected 是 False（T2 连失败了）
+            #           → _install_client(T1 的客户端, T1, ok)
+            #
+            # 结果：**_profile 指向 T2，_client 却是 T1 的客户端** ——
+            # 档案与连接不匹配，正是 issue #8 要消灭的那类错配。
+            #
+            # 修法：阶段二在锁内**重新解析一次目标**，
+            # 与阶段一解析出的 target 比对；
+            # 不一致说明期间被 switch_profile 换掉了 → 丢弃本次结果。
+            current = self._resolve_target()
+            if current != target:
+                # 目标已被换掉 —— 丢弃本次连接结果，
+                # 不要把旧目标的客户端装回去。
+                try:
+                    new_client.close()
+                except Exception:
+                    pass
+                logger.info(
+                    "连接目标在握手期间已变为 %s:%s#%s，丢弃本次 %s:%s#%s 的连接结果",
+                    current[0], current[1], current[2],
+                    host, port, slave_id)
+                return self._connected
+            if self._connected:
+                # 期间已有别的线程连上了 —— 丢弃本次结果，
+                # 不要把别人刚建好的连接换掉。
+                try:
+                    new_client.close()
+                except Exception:
+                    pass
+                return True
+            self._install_client(new_client, target, ok)
+
         if ok:
             logger.info("已连接设备「%s」%s", self.name, self._connected_target)
         else:
@@ -274,14 +415,21 @@ class ModbusDeviceClient:
         return ok
 
     def disconnect(self) -> None:
-        """断开连接，释放 socket。"""
-        try:
-            if self._client is not None:
-                self._client.close()
-        except Exception:
-            pass
-        self._connected = False
-        logger.info("已断开设备「%s」%s", self.name, self._connected_target)
+        """
+        断开连接，释放 socket。
+
+        【issue #8 · H5 修复 2026-10-21】
+        持锁执行：close() 会让采集线程手里的 socket 失效，
+        必须等它这轮的读操作结束再关。
+        """
+        with self._lock:
+            try:
+                if self._client is not None:
+                    self._client.close()
+            except Exception:
+                pass
+            self._connected = False
+            logger.info("已断开设备「%s」%s", self.name, self._connected_target)
 
     def switch_profile(self, profile: DeviceProfile) -> bool:
         """
@@ -289,11 +437,65 @@ class ModbusDeviceClient:
 
         这是「切换当前档案」的底层实现：
         页面点「连接」时调用，后端无需重启即可换设备。
+
+        【issue #8 · H5 修复 2026-10-21】
+        切换过程要与采集线程的读操作互斥：
+        采集线程要么在切换前完成这轮读，要么在切换完成后开始，
+        不会拿到「已被关闭的旧客户端」或「档案与客户端不匹配」的中间态。
+
+        【issue #8 · H5 加固 2026-10-22 —— 两阶段：慢操作在锁外，快操作在锁内】
+        原来的写法是**全程持一把锁**：
+
+            with self._lock:
+                self.disconnect()
+                self._profile = profile
+                self._rebuild_client(...)   # ← 内部会 close 旧客户端
+                return self.connect()       # ← TCP 握手，config.TIMEOUT = 3 秒
+
+        问题在于 `connect()` 里的 TCP 握手最长要等 **3 秒**，
+        而这段时间**锁一直被占着** →
+        采集线程的每一次读（_timed 里要拿同一把锁）都被卡住 3 秒。
+        切到一个**离线档案**（IP 不通）时最典型：
+        握手要等满 3 秒才超时失败，
+        这 3 秒里整个设备的采集全面停摆（不只是这一台，是这台设备的所有读）。
+
+        修法：拆成两个阶段。
+
+        阶段一（**锁外**）：构造新客户端并做 TCP 握手。
+            握手期间旧连接还活着，采集线程照常读旧设备，完全不受影响。
+            旧客户端此时**还没被 close**，所以不会读到已关闭的 socket。
+
+        阶段二（**锁内**）：原子换装。
+            关旧 client、装新 client、落档案与目标地址、置连接状态。
+            全是内存操作，微秒级，采集线程最多等这几微秒。
+
+        这样即使新档案离线（握手要等满 3 秒），
+        采集线程也**不会**被卡住 —— 它继续读旧设备，直到新连接就绪才切换。
         """
-        self.disconnect()
-        self._profile = profile
-        self._rebuild_client((profile.host, profile.port, profile.slave_id))
-        return self.connect()
+        target = (profile.host, profile.port, profile.slave_id)
+
+        # ---------- 阶段一：锁外建连（慢，允许阻塞 3 秒）----------
+        new_client = self._create_client(profile.host, profile.port)
+        connected = False
+        try:
+            connected = bool(new_client.connect())
+        except Exception as e:
+            logger.error("连接异常 %s:%s#%s：%s",
+                         profile.host, profile.port, profile.slave_id, e)
+            connected = False
+
+        # ---------- 阶段二：锁内原子换装（快，微秒级）----------
+        with self._lock:
+            self._profile = profile
+            self._install_client(new_client, target, connected)
+
+        if connected:
+            logger.info("已切换设备「%s」→ %s", self.name, self._connected_target)
+        else:
+            logger.error(
+                "切换到 %s:%s#%s 失败（设备：%s）—— 请确认该从站是否在线",
+                profile.host, profile.port, profile.slave_id, self.name)
+        return connected
 
     @property
     def connected(self) -> bool:
@@ -308,17 +510,128 @@ class ModbusDeviceClient:
             return True
         return self.connect()
 
-    def _timed(self, func, *args, **kwargs):
+    def _timed(self, method_name: str, *args, on_send=None, resolve=None, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
         这是验证「指令下发 <=100ms、状态回传 <=200ms」指标的关键：
         每次调用都会把耗时毫秒数记进 _latencies 环形缓冲。
+
+        【issue #8 · H1 修复 2026-10-21】
+        这里是**所有底层 I/O 的唯一出口** —— 读、写、置位走的都是这里。
+        所以锁加在这一处，一处覆盖全部报文收发，
+        不用逐个方法改（逐个方法改容易漏，也会造成锁粒度不一致）。
+
+        【issue #8 · H5 加固 2026-10-22 —— 必须在锁内解析客户端引用】
+        原来这里收的是 **bound method**：
+
+            self._timed('read_holding_registers', ...)   # ← 锁外绑定
+
+        Python 在**求值实参时**就完成了 `self._client.read_holding_registers`
+        的绑定 —— 也就是在**锁外**读了一次 `self._client`，
+        并把那个**旧客户端**的方法绑死了。
+
+        于是存在这样的窗口：
+            线程A: 读 self._client（旧的）→ 绑定成 bound method
+            线程B: switch_profile() → disconnect() → close(旧客户端)
+            线程A: 拿锁 → 调用绑好的旧方法 → socket 已被关闭 → ModbusError
+
+        锁**完全挡不住**这一下，因为被关掉的正是它要用的那个对象。
+        实测复现（4 读线程 + 1 切换线程）：**1200 次 socket closed 错误**。
+
+        修法：**收方法名而不是 bound method**，
+        在锁内 getattr(self._client, method_name) 解析 ——
+        这样拿到的永远是**当前有效**的客户端，
+        而 close 与使用之间被锁严格串行化，窗口彻底关闭。
+
+        【issue #8 · H4 修正 2026-10-22 —— on_send 在锁内采样】
+        `on_send` 是**可选回调**，在**锁内、紧邻实际调用之前**触发，
+        用来记录「报文真正发出的时刻」。
+
+        为什么需要它：H4 的指标口径 `timing_spread_ms`
+        要的是「各设备**实际发出**指令的时刻差」。
+        如果在调用方（锁外）采样，锁等待时间会被算进去 ——
+        某台设备正被采集线程占着锁时，它的 send_at 会**提前**，
+        口径失真。实测：锁被 2ms 周期地持有时，
+        锁外采样最多提前 **1.5ms**，锁内采样为 **0**。
+
+        keyword-only 参数（放在 `*args` 之后）——
+        不会混进 **kwargs，不会被透传给底层 write_coil。
+
+        【issue #8 · 修正 2026-10-22 —— 计时与站号都在锁内】
+        ① **t0 移进锁内**：原来 t0 在锁外采样，
+           等锁的时间被算进 _latencies —— 那是**排队耗时**不是 I/O 耗时。
+           现在 t0 在锁内、紧邻实际调用前采样，与 on_send 同一口径。
+        ② **device_id 锁内自动填**：原来调用点写 `device_id=self._slave_id`，
+           而**实参在调用前求值** —— 那是锁外读的 _slave_id。
+           切档案时 _slave_id / _client / _profile 会一起变，
+           于是可能拿着**旧站号**去访问**新连接**。
+           现在调用点传 device_id=None（或干脆不传），
+           由 _timed 在锁内取当前的 self._slave_id。
+
+        【2026-10-22 review 加固 —— resolve：地址等实参也必须在锁内解析】
+        上面两个问题都源于同一件事：**实参在进函数之前就求值了**。
+        device_id 已经改成锁内自动填，但**地址**（address）此前仍是
+        调用方在外面算好的：
+
+            addr = cli._map("coils", act["coil"])   # ← 锁外读档案地址表
+            cli._timed('write_coil', address=addr, ...)
+
+        `_map()` 读的是 `self._profile.address_map` ——
+        切档案时档案与地址表会一起被换掉。于是存在这样的窗口：
+            线程A: 锁外算出 addr（**旧档案**的地址）
+            线程B: switch_profile() → 换档案 → 换连接
+            线程A: 拿锁 → 用**旧地址**写**新连接** → 写到了错误的线圈
+
+        锁挡不住这一下，因为被换掉的是地址表本身。
+        修法：新增 keyword-only 参数 `resolve` ——
+        它是一个**回调**，在**锁内**被调用，返回要合并进 kwargs 的字典。
+        调用方把「怎么算地址」交给 _timed，由它在锁内执行：
+
+            cli._timed('write_coil',
+                       resolve=lambda: {"address": cli._map("coils", act["coil"])},
+                       ...)
+
+        这样地址、站号、客户端引用三者**同源同刻**，
+        不会再出现「旧地址写新连接」。
         """
-        t0 = time.perf_counter()
+        t0 = None
         try:
-            result = func(*args, **kwargs)
+            # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
+            # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
+            with self._lock:
+                # ⚠️ 顺序很重要：先 resolve（锁内解析地址等实参），
+                # **再**解析客户端引用。
+                # 因为 resolve 里可能会触发档案切换（换档案 → 换连接），
+                # 若先取了 func 再 resolve，拿到的就是**已被换掉的旧客户端**
+                # （socket 已关闭 → SocketClosedError）。
+                # 现在的顺序保证：地址、站号、客户端引用三者同源同刻。
+                #
+                # ⚠️ 地址等实参也要在锁内解析（见上面 resolve 的说明）：
+                # 调用方若在外面算好 address，切档案瞬间就会
+                # 「用旧档案的地址写新连接」。resolve 回调在锁内执行。
+                if resolve is not None:
+                    resolved = resolve()
+                    if resolved:
+                        kwargs.update(resolved)
+                # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
+                func = getattr(self._client, method_name)
+                # ⚠️ 站号也要在锁内取：调用方若写 device_id=self._slave_id，
+                # 那个实参是在**锁外**求值的 —— 切档瞬间会拿到旧站号。
+                # 传 None（或不传）时，这里用**当前**的 _slave_id。
+                if kwargs.get("device_id") is None:
+                    kwargs["device_id"] = self._slave_id
+                # 锁内、紧邻实际调用前 —— 这才是「报文真正发出」的时刻
+                if on_send is not None:
+                    on_send()
+                # t0 同样在锁内采样：等锁的时间是**排队耗时**，
+                # 不该混进 I/O 耗时指标。
+                t0 = time.perf_counter()
+                result = func(*args, **kwargs)
         finally:
+            if t0 is None:
+                # 进锁前就出错了（getattr 失败等），没有有效的计时起点
+                t0 = time.perf_counter()
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self._latencies.append(elapsed_ms)
             # 只保留最近 200 条，防止内存无限增长
@@ -332,6 +645,7 @@ class ModbusDeviceClient:
 
     # ================= 读传感器 =================
 
+    @_profile_atomic
     def read_sensors(self) -> dict:
         """
         一次读取传感器与负载状态值（温度/电压/电流/负载率）。
@@ -380,8 +694,8 @@ class ModbusDeviceClient:
             span = 8 if addr_l_chk == addr_c + 2 else 6
 
             rr = self._timed(
-                self._client.read_holding_registers,
-                address=base_addr, count=span, device_id=self._slave_id)
+                'read_holding_registers',
+                address=base_addr, count=span)
             regs = rr.registers
             bo = self._byte_order()
             # ⚠️ 切片必须用**相对偏移**，不能直接用绝对地址。
@@ -405,14 +719,15 @@ class ModbusDeviceClient:
         for key, addr in list(base_map.items()) + [("load_rate", addr_l)]:
             try:
                 rr = self._timed(
-                    self._client.read_holding_registers,
-                    address=addr, count=2, device_id=self._slave_id)
+                    'read_holding_registers',
+                    address=addr, count=2)
                 out[key] = round(
                     decode_real(rr.registers[:2], self._byte_order()), 2)
             except KeyError:
                 continue
         return out
 
+    @_profile_atomic
     def read_joints(self) -> dict:
         """
         读取机械臂六关节角度（HR 0~11）。
@@ -439,8 +754,8 @@ class ModbusDeviceClient:
 
         count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
         rr = self._timed(
-            self._client.read_holding_registers,
-            address=base, count=count, device_id=self._slave_id)
+            'read_holding_registers',
+            address=base, count=count)
         bo = self._byte_order()
 
         out: dict = {}
@@ -453,6 +768,7 @@ class ModbusDeviceClient:
         out["joints"] = angles
         return out
 
+    @_profile_atomic
     def read_motion(self) -> dict:
         """
         读取机械臂**原生**速度与加速度信号（HR 12~15）。
@@ -481,19 +797,19 @@ class ModbusDeviceClient:
         # 两项间隔 2 才能一次读完；否则退化为分开读
         if addr_a == addr_v + 2:
             rr = self._timed(
-                self._client.read_holding_registers,
-                address=addr_v, count=4, device_id=self._slave_id)
+                'read_holding_registers',
+                address=addr_v, count=4)
             regs = rr.registers
             bo = self._byte_order()
             vel = round(decode_real(regs[0:2], bo), 2)
             acc = round(decode_real(regs[2:4], bo), 2)
         else:
             rv = self._timed(
-                self._client.read_holding_registers,
-                address=addr_v, count=2, device_id=self._slave_id)
+                'read_holding_registers',
+                address=addr_v, count=2)
             ra = self._timed(
-                self._client.read_holding_registers,
-                address=addr_a, count=2, device_id=self._slave_id)
+                'read_holding_registers',
+                address=addr_a, count=2)
             bo = self._byte_order()
             vel = round(decode_real(rv.registers[:2], bo), 2)
             acc = round(decode_real(ra.registers[:2], bo), 2)
@@ -507,6 +823,7 @@ class ModbusDeviceClient:
 
     # ================= 读物料信号 =================
 
+    @_profile_atomic
     def read_material_arrived(self) -> bool:
         """
         读 Coil 0 物料到位信号。
@@ -517,9 +834,8 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读取物料信号")
 
         rr = self._timed(
-            self._client.read_coils,
-            address=self._map("coils", "material_arrived"), count=1,
-            device_id=self._slave_id)
+            'read_coils',
+            address=self._map("coils", "material_arrived"), count=1)
         return bool(rr.bits[0])
 
     # ================= 读寄存器 =================
@@ -541,10 +857,11 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读寄存器")
 
         rr = self._timed(
-            self._client.read_holding_registers,
-            address=address, count=1, device_id=self._slave_id)
+            'read_holding_registers',
+            address=address, count=1)
         return int(rr.registers[0])
 
+    @_profile_atomic
     def read_register_named(self, key: str) -> int:
         """
         按业务名读寄存器（走该设备的地址映射）。
@@ -554,6 +871,26 @@ class ModbusDeviceClient:
         """
         return self.read_register(self._map("holding_regs", key))
 
+    def read_coil(self, address: int) -> bool:
+        """
+        读单个线圈（FC01，按地址）。
+
+        为什么需要它：握手协议的第4 步「拉高执行标志」和第 6 步「复位通道」
+        都需要读回线圈状态，才能证明标志真的被从站接收了——
+        只写不读，评委问「从站到底看见没有」时无法举证。
+
+        与 read_coil_named 的分工：那个按业务名寻址（走地址映射），
+        本方法按裸地址寻址，用于协议级验证与地址映射表未覆盖的信号。
+        """
+        if not self._ensure_connected():
+            raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
+
+        rr = self._timed(
+            'read_coils',
+            address=address, count=1)
+        return bool(rr.bits[0])
+
+    @_profile_atomic
     def read_coil_named(self, key: str) -> bool:
         """
         按业务名读线圈（走该设备的地址映射）。
@@ -565,9 +902,8 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法读线圈")
 
         rr = self._timed(
-            self._client.read_coils,
-            address=self._map("coils", key), count=1,
-            device_id=self._slave_id)
+            'read_coils',
+            address=self._map("coils", key), count=1)
         return bool(rr.bits[0])
 
     # ================= 写控制 =================
@@ -585,12 +921,13 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法写线圈")
 
         self._timed(
-            self._client.write_coil,
-            address=address, value=value, device_id=self._slave_id)
+            'write_coil',
+            address=address, value=value)
         logger.info("设备「%s」写线圈 address=%s -> %s",
                     self.name, address, value)
         return True
 
+    @_profile_atomic
     def write_coil_named(self, key: str, value: bool) -> bool:
         """
         按业务名写线圈（走该设备的地址映射）。
@@ -618,8 +955,8 @@ class ModbusDeviceClient:
             raise ModbusError(f"未连接到设备「{self.name}」，无法写寄存器")
 
         self._timed(
-            self._client.write_register,
-            address=address, value=int(value), device_id=self._slave_id)
+            'write_register',
+            address=address, value=int(value))
         logger.info("设备「%s」写寄存器 address=%s -> %s",
                     self.name, address, value)
         return True
@@ -642,12 +979,13 @@ class ModbusDeviceClient:
 
         payload = [int(v) for v in values]
         self._timed(
-            self._client.write_registers,
-            address=address, values=payload, device_id=self._slave_id)
+            'write_registers',
+            address=address, values=payload)
         logger.info("设备「%s」写寄存器段 address=%s -> %s",
                     self.name, address, payload)
         return True
 
+    @_profile_atomic
     def write_register_named(self, key: str, value: int) -> bool:
         """
         按业务名写寄存器（走该设备的地址映射）。
@@ -738,12 +1076,68 @@ class DeviceManager:
     def __init__(self):
         self._clients: dict[str, ModbusDeviceClient] = {}
         self._lock = threading.Lock()
+        # 【issue #8 · L2 修复 2026-10-21】
+        # _stats 的复合读改写（+= / append / 截断）需要独立的锁。
+        # 不用 self._lock：那个锁是保护 _clients 字典的，
+        # 统计更新如果抢它，会把「设备列表操作」和「计数」耦合在一起，
+        # 粒度不一致还容易把持锁时间拉长。
+        self._stats_lock = threading.Lock()
         self._stats = {
             "connect_ok": 0,
             "connect_fail": 0,
             "coordinated_total": 0,
             "timing_errors": [],
         }
+
+    # ----------------------------------------------------------------
+    # 【2026-10-22 review 修正 —— 惰性兜底属性】
+    #
+    # 背景：L2 加固给 DeviceManager 引入了独立的 `_stats_lock`，
+    # 而 `coordinated_send()` / `get_stats()` 会**无条件**用到它。
+    # 只要有人**手工构造** DeviceManager（绕过 __init__），
+    # 这两个方法就会直接崩：
+    #
+    #     mgr = DeviceManager.__new__(DeviceManager)   # 绕过 __init__
+    #     mgr.coordinated_send(actions)
+    #     -> AttributeError: 'DeviceManager' object has no attribute '_stats_lock'
+    #
+    # 测试里为了绕过「__init__ 会真连设备」而用 `__new__` 造桩，
+    # 于是每加一个 __init__ 里建的属性，桩就得跟着补一次 ——
+    # 这次补了 `_stats_lock`，下次加 `_xxx_lock` 又要再补一遍，
+    # 漏补就是**整个测试文件崩掉**（而且崩在用例之外，很难定位）。
+    #
+    # 修法：把「__init__ 里建、但方法无条件依赖」的属性，
+    # 统一用 __getattr__ 惰性补齐 ——
+    # 正常路径（走 __init__）完全不受影响，
+    # 手工构造的桩第一次用到时才补上，**不会崩**。
+    #
+    # 为什么要用 __getattr__ 而不是「在每个方法里写 getattr 默认值」：
+    #   - 后者要在**每个**使用点写一遍，漏一个就崩；
+    #   - __getattr__ 只在属性**确实不存在**时触发，
+    #     正常实例早已在 __init__ 里建好，压根不会进这里。
+    def __getattr__(self, name):
+        """惰性补齐「__init__ 里建、但方法无条件依赖」的属性。
+
+        只处理这两个 —— 其它属性缺失仍然是真 bug，
+        应该照常抛 AttributeError，不能被这里悄悄掩盖。
+        """
+        # 注意：__getattr__ 只在**正常查找失败**时调用，
+        # 所以这里不能访问 self 的其它属性（会递归）。
+        if name == "_stats_lock":
+            lock = threading.Lock()
+            self.__dict__["_stats_lock"] = lock
+            return lock
+        if name == "_stats":
+            stats = {
+                "connect_ok": 0,
+                "connect_fail": 0,
+                "coordinated_total": 0,
+                "timing_errors": [],
+            }
+            self.__dict__["_stats"] = stats
+            return stats
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}")
 
     # ---------- 连接管理 ----------
 
@@ -770,9 +1164,11 @@ class DeviceManager:
             ok = cli.connect()
             ms = round((time.perf_counter() - t0) * 1000, 2)
             if ok:
-                self._stats["connect_ok"] += 1
+                with self._stats_lock:
+                    self._stats["connect_ok"] += 1
             else:
-                self._stats["connect_fail"] += 1
+                with self._stats_lock:
+                    self._stats["connect_fail"] += 1
             results.append({
                 "id": p.id,
                 "name": p.name,
@@ -855,20 +1251,57 @@ class DeviceManager:
         参数 actions：
             [{"profile_id": "xxx", "coil": "robot_running", "value": True}, ...]
 
+        【issue #8 · H4 修复 2026-10-21 —— 测量口径澄清】
+        原来的实现只记录每台设备的**完成时刻**（at_ms），
+        算 spread = max - min。
+
+        问题：这个值把**串行 I/O 的累积耗时**也算进去了 ——
+        第 1 台写完（含网络往返）之后第 2 台才开始写，
+        所以第 2 台的 at_ms 天然比第 1 台大。
+        测到的是「串行写操作的完成时刻差」，
+        **不是**「各设备实际开始动作的时间差」。
+
+        前一台设备的网络延迟/超时/响应慢，都会累积到后续设备的时间戳里。
+        所以原来的数字不能用来证明「多设备动作时序误差 ≤50ms」。
+
+        修复：**改为并行下发** + 分别记录两个时刻 ——
+          1. `timing_spread_ms`：**实际发出时刻**的最大值 - 最小值
+             （命令下发离散度 —— 这是我们能测、也确实测准的）
+          2. `done_spread_ms`：完成时刻的最大值 - 最小值
+             （含各设备自身响应耗时，**只作参考，不能当指标**）
+        并在返回值里用 `metric_scope` 明确写出测的是什么。
+
+        ⚠️ 只改记法不够：原来**串行**下发时，
+        第 1 台写完（含量 RTT）之后第 2 台才开始，
+        所以第 2 台的"发出时刻"天然晚了一个 RTT ——
+        实测设备B 慢 120ms 时 send 离散度也是 121ms，与 done 几乎一样。
+        真正的解法是**并行下发**（各设备独立客户端 + 独立锁，互不阻塞）。
+
+        诚实边界：
+          本函数测量的是**命令下发时序**，不是**物理动作同步误差**。
+          后者需要设备侧时间戳、硬件触发或外部测量设备才能验证。
+          答辩口径：「命令下发时序离散度 ≤Xms（要求≤50ms）；
+          物理动作同步靠 Sim IPT 实机验证」。
+
         实现要点：
-          1. **先连接所有设备**（连接耗时不计入时序误差，
+          1. **先连接所有设备**（连接耗时不计入时序，
              因为现场「动作时序」指的是设备收到指令的时间差，
              不是指令发起的时间差）
-          2. **用同一基准时刻** 逐个下发，记录每台的实际完成时刻
-          3. 时序误差 = 各设备完成时刻的最大值 - 最小值
-
-        这样测出来的误差反映的是「设备间响应离散度」，
-        正是官方要考的东西。
+          2. **并行下发**，各设备独立客户端独立锁
+          3. 分别记录发出与完成时刻，两个口径分别给结论，不混用
         """
         if not actions:
             return {"ok": False, "error": "没有要下发的指令"}
 
         # ---- 第1 步：确保所有目标设备在线（不计入时序）----
+        # 【bug 修复 2026-10-21】这里必须把 action 一起存进 targets。
+        # 原来的写法是第 1 步循环用变量 a，第 2 步循环又用 a，
+        # 而第 1 步循环结束后 a 指向【最后一个】action ——
+        # 于是第 2 步给**所有**设备下发的都是最后一个 action 的指令。
+        # 实测复现：actions=[A:robot_running, B:gripper_close] 时，
+        # 设备 A 收到的是 gripper_close 而不是自己的 robot_running。
+        # 多设备协同是决赛要求（官方 2.2.3「动作时序精准匹配」），
+        # 错发指令会让这个演示直接失效。
         targets = []
         for a in actions:
             p = profile_store.get(a.get("profile_id", ""))
@@ -879,70 +1312,165 @@ class DeviceManager:
             if not cli.connected and not cli.connect():
                 return {"ok": False,
                         "error": f"设备「{p.name}」{cli.target} 连接失败"}
-            # 【2026-10-19 修复】必须把 a 一起存进 targets。
-            # 原先只存 (p, cli)，第 2 步循环里却继续引用第 1 步残留的
-            # 循环变量 a —— 循环结束后 a 恒等于 actions[-1]，
-            # 于是**所有设备都被写上了最后一条指令的线圈和值**，
-            # 接口还返回 ok:true，属于静默写错硬件动作。
             targets.append((p, cli, a))
 
-        # ---- 第 2 步：以同一基准时刻下发 ----
+        # ---- 第 2 步：并行下发 ----
+        # 【issue #8 · H4 修复 2026-10-21 —— 改为并行】
+        # 原来这里是**串行**的，即使记录"发出时刻"也会被污染：
+        # 第 1 台的 write_coil 返回之前，第 2 台根本没开始，
+        # 所以第 2 台的"发出时刻"天然晚了一个 RTT。
+        # 实测：设备B 慢 120ms → 串行下 send 离散度也是 121ms，
+        # 跟 done_spread 几乎一样 —— 换个记法没解决问题。
+        #
+        # 真正的问题在"串行"本身。改成并行下发：
+        #   - 每个设备有独立客户端（client_for 按档案 id 缓存）
+        #   - 每个客户端有自己的锁，互不阻塞
+        #   - ThreadPoolExecutor 提交后各线程几乎同时进入 write_coil
+        # 这样"实际发出时刻"的离散度才真正反映下发同步性，
+        # 而单台设备慢只影响它自己的完成时刻。
+        #
+        # 诚实边界（不变）：这测的是**命令下发时序**，
+        # 不是物理动作同步误差。后者需设备侧时间戳/硬件触发/外部测量设备。
         base = time.perf_counter()
         marks: list[dict] = []
         errors: list[str] = []
-        for p, cli, act in targets:
-            try:
-                addr = cli._map("coils", act["coil"])
-                cli._timed(cli._client.write_coil,
-                           address=addr, value=bool(act["value"]),
-                           device_id=cli._slave_id)
-                marks.append({
-                    "id": p.id,
-                    "name": p.name,
-                    "role": p.role,
-                    "coil": act["coil"],
-                    "value": bool(act["value"]),
-                    "at_ms": round((time.perf_counter() - base) * 1000, 3),
-                })
-            except Exception as e:
-                errors.append(f"{p.name}: {e}")
 
-        # ---- 第 3 步：算时序误差 ----
+        # 【2026-10-22 冲突解决残留清理】
+        # 合并 H4（并行下发）与 H5（锁内解析）时，旧的**串行**下发块
+        # 被留在了 _send_one 之前 —— 它会先执行并把 marks 填成旧格式
+        # （没有 send_at_ms），导致后面算时序误差时 KeyError。
+        # 现在只保留并行版。
+
+        def _send_one(p, cli, act):
+            """下发一条指令，返回该设备的时刻记录。"""
+            # 【H4 修正 2026-10-22】send_at 改为**在 cli 的锁内**采样。
+            #
+            # 原来是在这里（锁外）采样 time.perf_counter()，
+            # 然后才进 cli._timed() 拿锁 —— 两者之间隔着：
+            #   1. 等待 cli 的锁（该设备正被采集线程占用时会等几 ms）
+            #   2. getattr 解析客户端引用
+            # 这段时间会被算进「实际发出时刻」之前，
+            # 导致 send_at **系统性提前**，指标口径 timing_spread_ms 失真。
+            #
+            # 现在用 _timed 的 on_send 回调：
+            # 它在**锁内、紧邻 write_coil 实际调用之前**触发，
+            # 采到的就是「报文真正发出的时刻」。
+            send_at = [0.0]        # 用列表包一下，供闭包回填
+            # 【2026-10-22 review 加固 —— 地址也必须在锁内解析】
+            # 原来这里写的是：
+            #     addr = cli._map("coils", act["coil"])      ← 锁外
+            #     cli._timed('write_coil', address=addr, ...)
+            # `_map()` 读的是 cli._profile.address_map，
+            # 而 switch_profile() 会在锁内把档案连同地址表一起换掉。
+            # 于是切档瞬间会出现：
+            #     线程A: 锁外算出 addr（旧档案的地址）
+            #     线程B: switch_profile() → 换档案 + 换连接
+            #     线程A: 进锁 → 用**旧地址**写**新连接** → 写错线圈
+            # 锁挡不住，因为被换掉的是地址表本身。
+            # 现在把「怎么算地址」交给 _timed，由它在**锁内**执行：
+            # 地址、站号、客户端引用三者同源同刻。
+            #
+            # 【H5 加固 2026-10-22】传方法名而不是 bound method ——
+            # 跨客户端调用（cli 不是 self），要在 cli 自己的锁内
+            # 解析它当前的客户端引用，否则切档案时可能用到已关闭的旧客户端。
+            #
+            # device_id 同样**不显式传** —— 实参会锁外求值；
+            # 传 None 让 _timed 在锁内取 cli 当前的 _slave_id。
+            cli._timed('write_coil',
+                       resolve=lambda: {
+                           "address": cli._map("coils", act["coil"])},
+                       value=bool(act["value"]),
+                       device_id=None,
+                       on_send=lambda: send_at.__setitem__(
+                           0, time.perf_counter()))
+            done_at = time.perf_counter()
+            return {
+                "id": p.id,
+                "name": p.name,
+                "role": p.role,
+                "coil": act["coil"],
+                "value": bool(act["value"]),
+                "send_at_ms": round((send_at[0] - base) * 1000, 3),
+                "at_ms": round((done_at - base) * 1000, 3),
+                "io_ms": round((done_at - send_at[0]) * 1000, 3),
+            }
+
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            futures = {pool.submit(_send_one, p, cli, act): (p, cli, act)
+                       for p, cli, act in targets}
+            for fut, (p, cli, act) in futures.items():
+                try:
+                    marks.append(fut.result(timeout=30))
+                except Exception as e:
+                    errors.append(f"{p.name}: {e}")
+
+        # ---- 第 3 步：算两个口径的时序误差 ----
         if len(marks) >= 2:
-            times = [m["at_ms"] for m in marks]
-            spread = max(times) - min(times)
+            send_times = [m["send_at_ms"] for m in marks]
+            done_times = [m["at_ms"] for m in marks]
+            # 口径 1（指标口径）：命令下发的离散度
+            send_spread = max(send_times) - min(send_times)
+            # 口径 2（参考）：含串行 I/O 累积的完成时刻差
+            done_spread = max(done_times) - min(done_times)
         else:
-            spread = 0.0
+            send_spread = 0.0
+            done_spread = 0.0
 
-        self._stats["coordinated_total"] += 1
-        self._stats["timing_errors"].append(round(spread, 3))
-        if len(self._stats["timing_errors"]) > 100:
-            self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
+        # 【issue #8 · L2 修复 2026-10-21】统计更新持锁
+        with self._stats_lock:
+            self._stats["coordinated_total"] += 1
+            self._stats["timing_errors"].append(round(send_spread, 3))
+            if len(self._stats["timing_errors"]) > 100:
+                self._stats["timing_errors"] = self._stats["timing_errors"][-100:]
 
-        logger.info("多设备协同下发 %d 台，时序误差 %.3fms", len(marks), spread)
+        logger.info("多设备协同下发 %d 台，命令下发离散度 %.3fms（完成时刻差 %.3fms，含串行 I/O 累积）",
+                    len(marks), send_spread, done_spread)
         return {
             "ok": not errors,
             "devices": marks,
             "device_count": len(marks),
-            "timing_spread_ms": round(spread, 3),
+            # 指标口径：命令下发时序离散度
+            "timing_spread_ms": round(send_spread, 3),
             "limit_ms": 50,
-            "meets_limit": spread <= 50,
+            "meets_limit": send_spread <= 50,
+            # 参考口径：完成时刻差（含串行 I/O 累积，不作指标）
+            "done_spread_ms": round(done_spread, 3),
+            "metric_scope": "命令下发时序离散度（各设备实际发出时刻的最大差）",
+            "metric_limit_note": (
+                "本值测的是命令下发时序，不是物理动作同步误差。"
+                "物理动作同步需设备侧时间戳/硬件触发/外部测量设备验证。"),
             "errors": errors,
-            "metric_desc": "官方表3：多设备动作时序误差 <=50ms",
+            "metric_desc": "官方表3：多设备动作时序误差 <=50ms（命令下发口径）",
         }
 
     def get_stats(self) -> dict:
-        """调度统计，供答辩取证。"""
-        errs = self._stats["timing_errors"]
+        """
+        调度统计，供答辩取证。
+
+        【issue #8 · H4 修复 2026-10-21】
+        timing_* 系列现在是**命令下发时序离散度**（各设备实际发出时刻的最大差），
+        不是物理动作同步误差 —— 口径见 coordinated_send 的说明。
+        """
+        # 【issue #8 · L2 修复 2026-10-21】读取也要持锁取快照 ——
+        # 否则可能读到「append 了但还没截断」的中间状态。
+        with self._stats_lock:
+            errs = list(self._stats["timing_errors"])
+            connect_ok = self._stats["connect_ok"]
+            connect_fail = self._stats["connect_fail"]
+            coordinated_total = self._stats["coordinated_total"]
         return {
-            "connect_ok": self._stats["connect_ok"],
-            "connect_fail": self._stats["connect_fail"],
-            "coordinated_total": self._stats["coordinated_total"],
+            "connect_ok": connect_ok,
+            "connect_fail": connect_fail,
+            "coordinated_total": coordinated_total,
             "timing_last_ms": errs[-1] if errs else None,
             "timing_max_ms": max(errs) if errs else None,
             "timing_avg_ms": round(sum(errs) / len(errs), 3) if errs else None,
             "limit_ms": 50,
             "all_within_limit": all(e <= 50 for e in errs) if errs else None,
+            "metric_scope": "命令下发时序离散度（各设备实际发出时刻的最大差）",
+            "metric_limit_note": (
+                "命令下发时序，不等于物理动作同步误差；"
+                "后者需设备侧时间戳/硬件触发/外部测量设备验证。"),
         }
 
 
