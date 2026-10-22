@@ -114,9 +114,11 @@ class ModbusDeviceClient:
         # 采集线程（10Hz）与 FastAPI 写接口可能同时收发，
         # 会导致报文交错、响应错配或通信状态异常。
         #
-        # 用 RLock（可重入）而不是 Lock：switch_profile() 内部会
-        # disconnect() → _rebuild_client() → connect()，
-        # 这条链上多处都要持锁，普通 Lock 会自死锁。
+        # 用 RLock（可重入）而不是 Lock：
+        # 生命周期操作之间存在嵌套调用路径
+        # （例如 _install_client 内部会 close 旧客户端，
+        #   而 _timed 内部又会取 self._lock），
+        # 普通 Lock 在这种嵌套下会自死锁。
         self._lock = threading.RLock()   # 同一设备的操作串行化
         self._latencies: list[float] = []
         self._connected_target = ""# 记录实际连到哪，便于排查
@@ -139,6 +141,47 @@ class ModbusDeviceClient:
             return cur.host, cur.port, cur.slave_id
         return config.HOST, config.PORT, config.SLAVE_ID
 
+    def _create_client(self, host: str, port: int):
+        """
+        构造一个**新的**底层 pymodbus 客户端（不做任何 I/O）。
+
+        单独拆出来有两个原因：
+          ① 构造本身不做 TCP 握手，很快，可以放在锁外；
+          ② **可被测试打桩** —— 测试要能替换成假客户端，
+             否则会真的去连 127.0.0.1:502。
+
+        真正慢的是 `client.connect()`（TCP 握手，config.TIMEOUT = 3 秒），
+        所以调用方必须把 connect 放在锁外。
+        """
+        from pymodbus.client import ModbusTcpClient
+
+        # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
+        return ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
+
+    def _install_client(self, new_client, target: tuple, connected: bool) -> None:
+        """
+        原子换装底层客户端（**调用方必须已持有 self._lock**）。
+
+        【issue #8 · H5 加固 2026-10-22 —— 慢操作在锁外，快操作在锁内】
+        这里只做「关旧的 + 装新的 + 改状态」，
+        全部是内存操作，耗时在微秒级。
+        采集线程最多等这几微秒，不会被 TCP 握手（秒级）拖住。
+
+        换装在锁内完成，保证采集线程要么看到完整的旧档案+旧连接，
+        要么看到完整的新档案+新连接，不会撞上中间态。
+        """
+        host, port, slave_id = target
+        old = self._client
+        self._client = new_client
+        self._host, self._port, self._slave_id = host, port, slave_id
+        self._connected = connected
+        self._connected_target = f"{host}:{port}#{slave_id}"
+        if old is not None and old is not new_client:
+            try:
+                old.close()
+            except Exception:
+                pass
+
     def _rebuild_client(self, target: Optional[tuple] = None) -> None:
         """
         （重）创建底层 pymodbus 客户端。
@@ -149,21 +192,16 @@ class ModbusDeviceClient:
         持锁执行：这里会 close 旧客户端并替换 self._client，
         必须与采集线程的读操作互斥。
         调用方 connect() / switch_profile() 也持同一把锁（RLock，可重入）。
+
+        【issue #8 · H5 加固 2026-10-22】
+        本方法**只负责换装，不负责连接**——
+        真正慢的 TCP 握手由调用方在锁外完成
+        （见 switch_profile 的两阶段实现）。
         """
         with self._lock:
             host, port, slave_id = target or self._resolve_target()
-            from pymodbus.client import ModbusTcpClient
-
-            if self._client is not None:
-                try:
-                    self._client.close()
-                except Exception:
-                    pass
-            # pymodbus 3.x 里 slave 参数已改名为 device_id，这里统一在底层传
-            self._client = ModbusTcpClient(host, port=port, timeout=config.TIMEOUT)
-            self._host, self._port, self._slave_id = host, port, slave_id
-            self._connected = False
-            self._connected_target = f"{host}:{port}#{slave_id}"
+            new_client = self._create_client(host, port)
+            self._install_client(new_client, (host, port, slave_id), connected=False)
 
     # ---------- 档案访问 ----------
 
@@ -289,9 +327,16 @@ class ModbusDeviceClient:
         失败时会在日志里写明可能原因，方便现场排查。
 
         【issue #8 · H5 修复 2026-10-21】
-        持锁执行：连接/重建会替换底层 socket，
-        必须与采集线程的读操作互斥，
+        换装底层 socket 必须与采集线程的读操作互斥，
         否则采集线程可能正拿着旧客户端读，而这里把它 close 掉了。
+
+        【issue #8 · H5 加固 2026-10-22 —— 慢操作在锁外，快操作在锁内】
+        TCP 握手最长要等 config.TIMEOUT = 3 秒。
+        原来整个 connect() 都持着 self._lock，
+        这 3 秒里采集线程的每一次读都被卡住 → 采集全面停摆。
+        现在拆成两阶段：
+          阶段一（锁外）：建新客户端 + TCP 握手（慢，允许阻塞 3 秒）
+          阶段二（锁内）：原子换装（快，微秒级）
         """
         if self._connected:
             return True
@@ -302,29 +347,41 @@ class ModbusDeviceClient:
                 return True
 
             host, port, slave_id = self._resolve_target()
-            # 目标变了（用户切了档案或改了 IP）→ 重建再连
+            target = (host, port, slave_id)
             if self._connected_target != f"{host}:{port}#{slave_id}":
                 logger.info("连接目标变化 %s → %s:%s#%s，重建连接",
                             self._connected_target, host, port, slave_id)
-                self._rebuild_client((host, port, slave_id))
 
+        # ---------- 阶段一：锁外建连（慢，允许阻塞 3 秒）----------
+        new_client = self._create_client(host, port)
+        ok = False
+        try:
+            ok = bool(new_client.connect())
+        except Exception as e:
+            logger.error("连接异常 %s:%s#%s：%s", host, port, slave_id, e)
             ok = False
-            try:
-                ok = bool(self._client.connect())
-            except Exception as e:
-                logger.error("连接异常 %s：%s", self._connected_target, e)
-                ok = False
 
-            self._connected = ok
-            if ok:
-                logger.info("已连接设备「%s」%s", self.name, self._connected_target)
-            else:
-                logger.error(
-                    "连接失败 %s（设备：%s）—— 请确认："
-                    "1) 从站是否已启动（双击 1_start_slave.bat）；"
-                    "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
-                    self._connected_target, self.name)
-            return ok
+        # ---------- 阶段二：锁内原子换装（快，微秒级）----------
+        with self._lock:
+            if self._connected:
+                # 期间已有别的线程连上了 —— 丢弃本次结果，
+                # 不要把别人刚建好的连接换掉。
+                try:
+                    new_client.close()
+                except Exception:
+                    pass
+                return True
+            self._install_client(new_client, target, ok)
+
+        if ok:
+            logger.info("已连接设备「%s」%s", self.name, self._connected_target)
+        else:
+            logger.error(
+                "连接失败 %s（设备：%s）—— 请确认："
+                "1) 从站是否已启动（双击 1_start_slave.bat）；"
+                "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
+                self._connected_target, self.name)
+        return ok
 
     def disconnect(self) -> None:
         """
@@ -351,16 +408,63 @@ class ModbusDeviceClient:
         页面点「连接」时调用，后端无需重启即可换设备。
 
         【issue #8 · H5 修复 2026-10-21】
-        整个切换过程持一把锁：断开 → 换档案 → 重建 → 连接。
+        切换过程要与采集线程的读操作互斥：
         采集线程要么在切换前完成这轮读，要么在切换完成后开始，
         不会拿到「已被关闭的旧客户端」或「档案与客户端不匹配」的中间态。
-        锁是 RLock，所以内部调 disconnect/connect 不会自死锁。
+
+        【issue #8 · H5 加固 2026-10-22 —— 两阶段：慢操作在锁外，快操作在锁内】
+        原来的写法是**全程持一把锁**：
+
+            with self._lock:
+                self.disconnect()
+                self._profile = profile
+                self._rebuild_client(...)   # ← 内部会 close 旧客户端
+                return self.connect()       # ← TCP 握手，config.TIMEOUT = 3 秒
+
+        问题在于 `connect()` 里的 TCP 握手最长要等 **3 秒**，
+        而这段时间**锁一直被占着** →
+        采集线程的每一次读（_timed 里要拿同一把锁）都被卡住 3 秒。
+        切到一个**离线档案**（IP 不通）时最典型：
+        握手要等满 3 秒才超时失败，
+        这 3 秒里整个设备的采集全面停摆（不只是这一台，是这台设备的所有读）。
+
+        修法：拆成两个阶段。
+
+        阶段一（**锁外**）：构造新客户端并做 TCP 握手。
+            握手期间旧连接还活着，采集线程照常读旧设备，完全不受影响。
+            旧客户端此时**还没被 close**，所以不会读到已关闭的 socket。
+
+        阶段二（**锁内**）：原子换装。
+            关旧 client、装新 client、落档案与目标地址、置连接状态。
+            全是内存操作，微秒级，采集线程最多等这几微秒。
+
+        这样即使新档案离线（握手要等满 3 秒），
+        采集线程也**不会**被卡住 —— 它继续读旧设备，直到新连接就绪才切换。
         """
+        target = (profile.host, profile.port, profile.slave_id)
+
+        # ---------- 阶段一：锁外建连（慢，允许阻塞 3 秒）----------
+        new_client = self._create_client(profile.host, profile.port)
+        connected = False
+        try:
+            connected = bool(new_client.connect())
+        except Exception as e:
+            logger.error("连接异常 %s:%s#%s：%s",
+                         profile.host, profile.port, profile.slave_id, e)
+            connected = False
+
+        # ---------- 阶段二：锁内原子换装（快，微秒级）----------
         with self._lock:
-            self.disconnect()
             self._profile = profile
-            self._rebuild_client((profile.host, profile.port, profile.slave_id))
-            return self.connect()
+            self._install_client(new_client, target, connected)
+
+        if connected:
+            logger.info("已切换设备「%s」→ %s", self.name, self._connected_target)
+        else:
+            logger.error(
+                "切换到 %s:%s#%s 失败（设备：%s）—— 请确认该从站是否在线",
+                profile.host, profile.port, profile.slave_id, self.name)
+        return connected
 
     @property
     def connected(self) -> bool:
