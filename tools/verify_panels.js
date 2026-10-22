@@ -686,8 +686,24 @@ global.fetch = async (url, opts) => {
         : '❌ 缺符号: ' + lackSym.join(', ') + ' —— 行为断言会 ReferenceError 崩掉');
 
       /* 保护判据本体：必须在「内容非空且不等于上次自动填充值」时提前返回。
-         这行是整个功能的根，删掉它用户输入就会被静默覆盖。 */
-      console.log(/!\s*force\s*&&\s*cur\s*&&\s*cur\s*!==\s*TJ_LAST_AUTO_FILLED\s*\)\s*return\s+false/
+         这行是整个功能的根，删掉它用户输入就会被静默覆盖。
+
+         【review 修正 2026-10-22 第一次】原来这里把**正则字面量直接放进三元条件**：
+             console.log(/!\\s*force\\s*&&.../ ? '✅ ...' : '❌ ...')
+         正则字面量求值得到的是 **RegExp 对象**，对象恒为 truthy，
+         代码里从未调用 .test(srcJs) —— srcJs 压根没参与判断。
+         后果：无论那行判据是否存在、是否被换写法、是否整行删除，
+         这条断言都打印 ✅ —— 一个「永远为真、只虚增通过数」的假守护。
+
+         修法：用 **.test(srcJs)** 的布尔结果作为条件。
+
+         【review 修正 2026-10-22 第二次】光有 .test 还不够 ——
+         正则太脆，把 `if(cond) return false;` 改成语义等价的
+         `if(cond){ return false; }` 就会被误判为「缺失」（实测确实误报）。
+         所以条件里显式容忍**可选的花括号**：`(?!\{)\s*return\s+false`
+         与 `\{\s*return\s+false\s*;?\s*\}` 二选一。 */
+      const guardRe = /!\s*force\s*&&\s*cur\s*&&\s*cur\s*!==\s*TJ_LAST_AUTO_FILLED\s*\)[\s]*(\{\s*)?return\s+false\s*;?\s*(\})?/;
+      console.log(guardRe.test(srcJs)
         ? '✅ 保护判据本体在（用户改过就 return false 保留输入）'
         : '❌ 保护判据缺失，用户手输的轨迹会被静默覆盖');
 
