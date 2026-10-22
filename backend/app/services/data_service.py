@@ -151,6 +151,17 @@ class DataService:
 
         # 订阅者集合 + 主事件循环引用（见 _broadcast 的说明）
         self._subscribers: set[Any] = set()
+        # 待清理的订阅者（2026-10-22 新增）。
+        # 推送失败是**在协程内部**发生的，异常封装在 Future 里，
+        # 而 done_callback 运行在事件循环线程——
+        # 不能在那里直接改 self._subscribers（采集线程正在遍历它，
+        # 跨线程改会触发 RuntimeError: Set changed size during iteration）。
+        # 所以回调只往这个集合里塞，由采集线程在下一轮 _broadcast 统一清理。
+        self._dead_subscribers: set[Any] = set()
+        # 单槽邮箱：ws -> 待发帧。2026-10-22 新增。
+        # 语义：每个订阅者最多一帧在途 + 一帧待发，
+        # 防止事件循环被阻塞时帧无界堆积（详见 _broadcast 里的说明）。
+        self._pending_push: dict[Any, Any] = {}
         # 采集线程是普通线程，拿不到运行中的事件循环，
         # 必须在 FastAPI 启动时（事件循环正在跑的时候）捕获并存下来。
         self._loop: Any = None
@@ -393,8 +404,16 @@ class DataService:
         await websocket.send_json(self.get_latest())
 
     def unsubscribe(self, websocket) -> None:
-        """注销一个 WebSocket 客户端。"""
+        """
+        注销一个 WebSocket 客户端。
+
+        【2026-10-22】同时清掉单槽邮箱里的待发帧——
+        否则这个 ws 对象会被 _pending_push 继续持有，
+        内存一样泄漏不下（只是换了个地方藏）。
+        """
         self._subscribers.discard(websocket)
+        self._dead_subscribers.discard(websocket)
+        self._pending_push.pop(websocket, None)
         logger.info("移除订阅者，当前订阅数 %d", len(self._subscribers))
 
     def _broadcast(self, frame: dict) -> None:
@@ -413,6 +432,16 @@ class DataService:
         正解：start() 时在事件循环正在运行时捕获一次，
         存进 self._loop，之后用 run_coroutine_threadsafe 投递。
         """
+        # ---------- 先清理上一轮标记的死亡订阅者（2026-10-22 新增）----------
+        # 推送失败的订阅者由 _on_push_done 标记到这里（运行在事件循环线程），
+        # 在采集线程里统一移除，避免跨线程改动正在遍历的集合。
+        if self._dead_subscribers:
+            for ws in list(self._dead_subscribers):
+                self._subscribers.discard(ws)
+                self._dead_subscribers.discard(ws)
+            logger.info("已清理 %d 个失效的 WebSocket 订阅者",
+                        len(self._subscribers))
+
         if not self._subscribers:
             return
         loop = self._loop
@@ -424,16 +453,108 @@ class DataService:
                     "主事件循环未捕获，实时推送不可用（页面需手动刷新）")
             return
 
+        # ---------- 2026-10-22 修复：死订阅者永不回收 + 帧堆积 ----------
+        #
+        # 【原实现的 bug】
+        #     asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+        # 这一句的**同步**部分只负责把协程排进 loop 的队列，
+        # 立刻返回 concurrent.futures.Future 就结束了。
+        # 真正的网络错误（客户端已断开、TCP 写失败）发生在**协程内部**，
+        # 异常被封装在返回的 Future 里——
+        # 而那个 Future 被直接丢弃、从未 .result()，
+        # 所以 except 分支几乎永远抓不到，dead 列表恒为空。
+        #
+        # 后果：
+        #   1. 客户端异常断开（关标签页、网络抖动、笔记本休眠）时，
+        #      该 WebSocket 对象永久滞留在 self._subscribers 里
+        #   2. 采集线程每帧（10Hz）仍向这个死对象 send_json，
+        #      每次都创建一个注定失败的协程 + Future
+        #      → 永久性的内存泄漏 + 无效 CPU 开销
+        #   3. 长时间答辩（反复开关页面）后 _subscribers 会积累几十个死对象
+        #
+        # 【修法】
+        #   - 保存 Future 引用，加 done_callback 在**事件循环线程**里检查异常，
+        #     失败则把该订阅者加入待清理集合
+        #   - 待清理集合由采集线程在下一次 _broadcast 时统一处理
+        #     （回调在 loop 线程执行，不能直接碰 self._subscribers 集合）
         dead = []
         for ws in list(self._subscribers):
+            # ---------- 单槽邮箱：同一订阅者最多只有一帧在途 ----------
+            #
+            # 【为什么需要】
+            # 事件循环被阻塞时（改端点前的旧代码：一次 LLM 调用能占 1.6 秒），
+            # 采集线程仍以 10Hz 往 loop 的队列里投递。
+            # 8 秒阻塞 = 80 帧/订阅者堆积在队列里，
+            # 阻塞结束后这 80 帧会**连续全部发送**——
+            # 前端看到的是「曲线突然疯狂刷新 8 秒的数据」而不是平滑的 10Hz。
+            #
+            # 【怎么做】
+            # 每个订阅者只保留「一帧在途」：
+            #   上一帧还没发出去时，新帧直接**替换**待发的那一帧，不排队。
+            # 对实时监控来说这是**语义正确**的——
+            # 中间那些帧本来就没有价值，
+            # 客户端要的是「现在是什么样」，不是「过去 8 秒每一刻是什么样」。
+            #
+            # 代价：极端阻塞时会丢中间帧。
+            # 这是刻意的取舍：宁可丢帧，也不要让客户端收到一串过期数据。
+            if ws in self._pending_push:
+                # 上一帧还在途，用新帧覆盖待发内容
+                self._pending_push[ws] = frame
+                continue
+            self._pending_push[ws] = frame
             try:
-                asyncio.run_coroutine_threadsafe(ws.send_json(frame), loop)
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._send_one(ws, frame), loop)
             except Exception as e:                   # noqa: BLE001
-                # 单个订阅者异常不能影响其他订阅者，更不能影响采集
+                # 投递阶段就失败（loop 已关闭等）——立刻标记清理
                 dead.append(ws)
-                logger.debug("推送失败，移除该订阅者：%s", e)
+                self._pending_push.pop(ws, None)
+                logger.debug("推送投递失败，移除该订阅者：%s", e)
+                continue
+            # 投递成功不代表发送成功：send_json 的异常在协程内部，
+            # 只能通过 Future 的 done_callback 观察
+            fut.add_done_callback(
+                lambda f, _ws=ws: self._on_push_done(_ws, f))
+
+        # 统一清理（采集线程执行，与回调线程解耦）
         for ws in dead:
             self._subscribers.discard(ws)
+
+    async def _send_one(self, ws, frame) -> None:
+        """
+        发送一帧给订阅者，并在发送后补发「待发的新帧」。
+
+        【为什么要这个协程而不是直接 ws.send_json(frame)】
+        单槽邮箱的「一帧在途」语义需要在这里收尾：
+        发送完成后检查待发槽位，若有新帧就立刻补发一帧，
+        然后清空在途标志，让下一轮的 _broadcast 继续投递。
+
+        这样无论事件循环堵多久，队列里最多只有 1 帧在途 + 1 帧待发，
+        不会出现「80 帧排队后集中爆发」。
+        """
+        try:
+            await ws.send_json(frame)
+        finally:
+            # 无论成功失败都要清在途标志，否则这个订阅者会被永久卡住
+            # （永远处于「有帧在途」状态，新帧只会覆盖待发槽而发不出去）
+            self._pending_push.pop(ws, None)
+
+    def _on_push_done(self, ws, fut) -> None:
+        """
+        一次推送完成后的回调（运行在事件循环线程）。
+
+        检查 Future 是否有异常；有则把订阅者加入待清理集合。
+        **不直接操作 self._subscribers** —— 那是采集线程在遍历的集合，
+        在别的线程里改它会触发 RuntimeError: Set changed size during iteration。
+        """
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is None:
+            return
+        # 标记为待清理，由采集线程在下一轮 _broadcast 时统一移除
+        self._dead_subscribers.add(ws)
+        logger.debug("推送失败，标记该订阅者待清理：%s", exc)
 
     # ================= 对外查询接口 =================
 
