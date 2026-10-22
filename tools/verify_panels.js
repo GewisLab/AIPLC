@@ -396,18 +396,49 @@ global.fetch = async (url, opts) => {
       : '❌ 75℃ 文案错误: ' + t75);
   }
 
-  // P2-2 轨迹解析失败时，用户输入不得原样进 DOM
+  /* P2-2 轨迹解析失败时，用户输入不得原样进 DOM
+     【2026-10-22 review 修正 —— 必须走生产代码路径】
+     原来的写法是**在测试里复刻一遍** app.js 的错误处理：
+
+         try { JSON.parse(payload); } catch(e){
+           cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
+         }
+
+     问题在于：这段复刻代码是**测试自己写的**，
+     它用的是测试里能找到的 esc()，而**不是** app.js 里那个真实的 esc()。
+     也就是说：
+       - 生产代码 app.js 哪天不转义了，这个断言照样通过；
+       - 测试里的 esc 副本与生产 esc 行为不一致时，断言测的是副本。
+     等于「用一个安全实现证明另一个安全实现是安全的」。
+
+     现在改成**真的调用生产函数** runTrajectoryOptimize()：
+       1. 把 XSS payload 填进 tjPoints.value（生产代码从这里 JSON.parse）；
+       2. await runTrajectoryOptimize()；
+       3. 生产代码自己走 catch 分支 → 自己调 esc() → 写入 tjError；
+       4. 断言 DOM 里没有未转义的 <img，且有 &lt;。
+     这样断言测的**就是**生产代码的真实行为。 */
   const tjError = store['tjError'];
-  if(tjError){
+  const tjPointsEl = store['tjPoints'];
+  if(tjError && tjPointsEl){
     const payload = '<img src=x onerror=alert(1)>';
+    /* 备份原值，测完还原（后面还有用例依赖示例轨迹） */
+    const savedPoints = tjPointsEl.value;
+    tjPointsEl.value = payload;
     tjError.innerHTML = '';
-    try { JSON.parse(payload); } catch(e){
-      cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
-    }
+    tjError.textContent = '';
+    /* 真的调生产函数：它会 JSON.parse(payload) 失败 → catch → esc() → 写 DOM */
+    await runTrajectoryOptimize();
+    tjPointsEl.value = savedPoints;
     const html = tjError.innerHTML || '';
     console.log(!/<img/i.test(html) && html.includes('&lt;')
-      ? '✅ 轨迹解析失败时用户输入已转义（DOM 型 XSS 已封）'
+      ? '✅ 轨迹解析失败时用户输入已转义（DOM 型 XSS 已封，走生产代码路径）'
       : '❌ 用户输入被原样注入 DOM: ' + html.slice(0, 80));
+    /* 补充断言：确认确实走了生产的 catch 分支 ——
+       否则「html 里没有 <img」可能只是因为**什么都没写进去**
+       （比如生产代码压根没跑），断言就成了空跑通过。 */
+    console.log(html.includes('cv-warn') && html.includes('优化失败')
+      ? '✅ 生产代码的轨迹失败分支确实被触发（断言非空跑）'
+      : '❌ 未见生产失败分支输出: ' + html.slice(0, 120));
   }
 
   /* P3 断言：失败提示常驻，且**恢复成功后能被清除**
