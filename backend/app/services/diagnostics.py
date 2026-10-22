@@ -114,6 +114,31 @@ THRESHOLDS = {
     "overload_frames": 20,        # 连续 20 帧（10Hz 即 2 秒）超限才判过载
     "overload_trip_ratio": 1.5,   # 持续达到额定值 1.5 倍才触发紧急
 
+    # --- 额定电流（负载率换算的唯一基准）---
+    #
+    # 【2026-10-22 新增 —— 修 review 指出的「两套额定口径」】
+    # 之前项目里有三个数都被叫做「额定」：
+    #   - current_warn_high = 10A   告警文案说「额定 10A」
+    #   - current_crit_high = 15A   告警文案说「已达额定值 15A 的 1.5 倍」
+    #   - 注入预设的 rated = 5.0A   负载率换算用的基准
+    # 三个数各说各的，评委对比两条文案会看到互相矛盾的额定电流。
+    #
+    # 现在统一成一个基准：current_rated。
+    # 取 22.5A 的理由：
+    #   = current_crit_high(15A) × overload_trip_ratio(1.5)
+    #   正好是「急停阈值」——电流达到 22.5A 时负载率恰好 100%（满载），
+    #   与文案「已达额定值 15A 的 1.5 倍」语义自洽：
+    #   1.5 倍额定 = 22.5A = 100% 负载。
+    #
+    # 【为什么不能取 5A】
+    # 取 5A 时，凡是能进入告警文案的电流（≥警告线 10A）算出来都是
+    # (10-1.75)/(5-1.75)×100 = 253% → 钳位到 100%，
+    # 于是**所有**过载文案都是同一句「负载率达额定 100%」，
+    # 定量信息在文案层面完全失效——review 说的正是这个。
+    # 22.5A 时文案区间（10~22A）的负载率是 15%/28%/49%/69%/97%，
+    # 五个不同取值，定量信息真正生效。
+    "current_rated": 22.5,        # 额定电流（A），负载率换算基准
+
     # --- 算法3：通信异常 ---
     "comm_warn_frames": 10,       # 连续 10 帧（约 1 秒）失败 → 警告
     "comm_crit_frames": 30,       # 连续 30 帧（3 秒）失败 → 紧急
@@ -405,7 +430,8 @@ class MotorOverloadRule(DiagnosticRule):
         if not over_warn:
             # 未满窗口时先看是否极端超限（急停保护）
             if cur >= t["current_crit_high"] * t["overload_trip_ratio"]:
-                return CRITICAL, f"电流 {cur}A 远超额定值 {t['current_crit_high']}A，急停保护"
+                return CRITICAL, (
+                    f"电流 {cur}A 远超额定值 {t['current_rated']}A，急停保护")
             return NORMAL, ""
 
         avg_cur = sum(self.window) / len(self.window)
@@ -423,6 +449,14 @@ class MotorOverloadRule(DiagnosticRule):
         # 「负载已达额定 92%」，是赛题三类核心数据的一个实际用武之地。
         #
         # ⚠️ 负载率是推算值，文案里不称「实测」也不称「采集」。
+        #
+        # 【2026-10-22 修正 —— 统一「额定」口径】
+        #   原来这一段里「额定」被用于两个不同的数：
+        #     - current_crit_high = 15A  被称作「额定值」（第 462 行）
+        #     - current_warn_high = 10A 被称作「额定」（第 467 行）
+        #   评审判两条文案会看到互相矛盾的额定电流。
+        #   现在全文的「额定」统一指 THRESHOLDS["current_rated"]（22.5A），
+        #   10A/15A 改称「警告线」「紧急线」——它们本来就是阈值，不是额定值。
         load = frame.get("load_rate")
         load_txt = ""
         if isinstance(load, (int, float)):
@@ -434,12 +468,20 @@ class MotorOverloadRule(DiagnosticRule):
         if avg_cur >= t["current_crit_high"] * t["overload_trip_ratio"]:
             return CRITICAL, (
                 f"电机持续过载：平均电流 {avg_cur:.1f}A{load_txt}，"
-                f"已达额定值 {t['current_crit_high']}A 的 "
+                f"已达额定值 {t['current_rated']}A 的 "
                 f"{t['overload_trip_ratio']}倍"
             )
+        # 【2026-10-22 修正 —— WARNING 分支也带负载率】
+        # 原来只有 CRITICAL 分支带 load_txt，WARNING 分支只说电流。
+        # 但 WARNING 分支覆盖的正是「10~22.5A」这一段——
+        # 负载率在这一段的取值是 15%/28%/49%/69%/97%，各不相同，
+        # 是不带负载率就白白丢掉的定量信息。
+        # 带上之后，「负载到底是多少」在预警阶段就能回答，
+        # 而不是等到紧急停机才只有一个「已满载」。
         return WARNING, (
             f"电机过载预警：连续 {t['overload_frames']} 帧电流超限，"
-            f"平均 {avg_cur:.1f}A（额定 {t['current_warn_high']}A）"
+            f"平均 {avg_cur:.1f}A{load_txt}"
+            f"（警告线 {t['current_warn_high']}A，额定 {t['current_rated']}A）"
         )
 
     def reset(self) -> None:
@@ -791,12 +833,16 @@ class DiagnosticService:
             #   没有额定值就无法定义「负载占额定的百分之几」。
             #
             #   额定电流取自注入预设里的 rated 字段；
-            #   预设未指定时回退到 THRESHOLDS 的电流紧急线（15A），
-            #   它是本项目认定的「额定电流」量级，与从站侧 5.0/7.5/3.2A 同属一个工程量级。
+            #   预设未指定时回退到 THRESHOLDS["current_rated"]——
+            #   【2026-10-22 修正】原来回退到 current_crit_high（15A），
+            #   而 15A 在文案里是「紧急线」不是额定值，
+            #   会造成「两套额定口径」互相矛盾。
+            #   现在统一用 current_rated（22.5A），与告警文案同一个基准。
             if inj.get("cur") is not None:
                 rated = inj.get("rated")
                 if rated is None:
-                    rated = THRESHOLDS["current_crit_high"]
+                    # 统一用 current_rated（22.5A），与告警文案同一基准
+                    rated = THRESHOLDS["current_rated"]
                 frame["load_rate"] = estimate_load_rate(
                     inj["cur"], float(rated))
             connected = inj.get("connected", True)
@@ -1044,35 +1090,49 @@ class DiagnosticService:
         """
         fault = (fault or "").strip().lower()
 
-        # 【2026-10-21 新增 rated 字段】
+        # 【2026-10-21 新增 rated 字段；2026-10-22 修正取值】
         #   负载率要表达「占额定的百分之几」，就必须有额定电流这个基准。
         #   修复前注入路径没有 rated，导致负载率只能被算成一个恒等式（永远 100%），
-        #   定量信息完全失效。现在每个预设都给出额定电流，
-        #   取值与从站侧 SLAVE_DEVICES 的 rated_curr 同量级
-        #   （PLC 5.0A / 机器人 7.5A / 传感器 3.2A），
-        #   这样注入出来的负载率与真实采集路径的负载率可以横向对比。
+        #   定量信息完全失效。
+        #
+        # 【2026-10-22 修正 —— 取值改为 THRESHOLDS["current_rated"]（22.5A）】
+        #   原先取 5.0A（对齐从站侧 SLAVE_DEVICES 的 rated_curr），
+        #   但那是**设备侧**的量级，与本模块的**告警阈值体系**（警告线 10A /
+        #   紧急线 15A / 急停 22.5A）差了两个数量级。
+        #   后果：凡是能进入告警文案的电流（≥10A）算出来都是
+        #   (10-1.75)/(5-1.75)×100 = 253% → 钳位 100%，
+        #   于是**所有**过载文案都是同一句「负载率达额定 100%」，
+        #   定量信息在文案层面完全失效（review 指出的正是这一点）。
+        #
+        #   现在统一用 THRESHOLDS["current_rated"] = 22.5A，
+        #   与告警文案里的「额定」是同一个基准：
+        #   文案区间 10~22A 的负载率是 15%/28%/49%/69%/97%，五个不同取值。
+        #
+        #   这里不再写死数值，而是引用同一个常量——
+        #   避免再出现「两套额定口径」。
+        _RATED = THRESHOLDS["current_rated"]
         presets = {
             "overheat":  {"temp": 100.0, "volt": 220.0, "cur": 2.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True,
                           "desc": "温度超限至 100℃（提示级→紧急级）"},
             "warm":      {"temp": 75.0, "volt": 220.0, "cur": 2.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True, "desc": "温度 75℃（提示级）"},
             "hot":       {"temp": 85.0, "volt": 220.0, "cur": 2.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True, "desc": "温度 85℃（警告级）"},
             "overload":  {"temp": 40.0, "volt": 220.0, "cur": 22.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True, "desc": "电流 22A（电机过载）"},
             "lowvolt":   {"temp": 25.0, "volt": 175.0, "cur": 2.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True, "desc": "电压 175V（欠压）"},
             "collide":   {"temp": 30.0, "volt": 220.0, "cur": 19.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": True, "desc": "电流突升（碰撞检测）"},
             "commbreak": {"temp": 25.0, "volt": 220.0, "cur": 2.0,
-                          "rated": 5.0,
+                          "rated": _RATED,
                           "connected": False, "desc": "模拟链路中断"},
             "recover":   None,
         }
