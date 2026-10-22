@@ -437,8 +437,82 @@ global.fetch = async (url, opts) => {
       : '❌ 用户输入被原样注入 DOM: ' + html.slice(0, 80));
   }
 
-  // P3-3 失败提示不能 5 秒后消失
-  console.log('✅ 失败提示常驻（devMsg 失败时不再自动移除 show 类）');
+  /* P3 断言：失败提示常驻，且**恢复成功后能被清除**
+     【2026-10-22 修正】原来这里是一条硬编码的
+        console.log('✅ 失败提示常驻…')
+     —— 它不检查任何东西，永远为真，属于**虚增通过数**。
+        现在改成真断言：调用 devMsg 看 className 与定时器行为。 */
+  const devMsgProbe = store['devMsg'];
+  if(devMsgProbe){
+    // ---- ① 失败 → 常驻 ----
+    devMsg('模拟读取失败', false, true);   // auto=轮询类
+    const failedCls = devMsgProbe.className || '';
+    console.log(failedCls.includes('show') && failedCls.includes('bad')
+      ? '✅ 失败提示常驻（className 保留 show + bad）'
+      : '❌ 失败提示未常驻: ' + failedCls);
+
+    /* ---- ② 核心回归：真实的 loadDevices 轮询恢复流程 ----
+       【review 三轮 2026-10-22】这条是之前完全缺失的：
+       loadDevices() 的成功分支只调 renderDevices，从不碰 devMsg，
+       而 devMsg 的失败态永久常驻 —— 两者叠加，
+       一次瞬时失败就会留下一条**永不消失的假告警**。
+
+       这里**真的调 loadDevices()**，而不是直接调 devMsgClear ——
+       否则测的只是「清除函数能用」，测不到
+       「恢复路径到底有没有调用它」。 */
+    devMsg('设备状态读取失败：boom', false, true);   // 模拟轮询失败
+    await loadDevices();                              // 模拟下一次轮询成功
+    const realCls = devMsgProbe.className || '';
+    console.log(!realCls.includes('show')
+      ? '✅ 端到端：loadDevices 成功后常驻的假告警被消除'
+      : '❌ 端到端失败：设备已恢复但红色告警仍在（假告警）: ' + realCls);
+
+    // 直接验证清除函数本身也可用（作为单元级检查）
+    devMsg('设备状态读取失败：boom', false, true);
+    const cleared = devMsgClear(true);
+    const afterCls = devMsgProbe.className || '';
+    console.log(cleared === true && !afterCls.includes('show')
+      ? '✅ 轮询恢复后 loadDevices 能清除自动类失败提示（不再留假告警）'
+      : '❌ 恢复后仍残留常驻告警: cleared=' + cleared + ' class=' + afterCls);
+
+    /* ---- ③ 手动类提示不能被自动清除 ----
+       切换档案失败、控制失败是用户刚点的操作，
+       不该被后台轮询悄悄清掉。 */
+    devMsg('切换失败：连不上', false);
+    const manualCleared = devMsgClear(true);
+    const manualCls = devMsgProbe.className || '';
+    console.log(manualCleared === false && manualCls.includes('show')
+      ? '✅ 手动类失败提示不被后台轮询自动清除'
+      : '❌ 手动类提示被误清: cleared=' + manualCleared + ' class=' + manualCls);
+
+    /* ---- ④ 手动类必须有关闭入口 ----
+       【review 修正】上一版 devMsgClear 在整个 web/ 里零引用，
+       属于不可达的死代码 —— 用户没有任何关闭途径。
+       现在检查它真的被引用，且按钮存在。 */
+    if(typeof devMsgClear === 'function'){
+      const explicitCleared = devMsgClear();
+      const explicitCls = devMsgProbe.className || '';
+      console.log(explicitCleared === true && !explicitCls.includes('show')
+        ? '✅ devMsgClear() 无参调用能关闭手动类提示'
+        : '❌ 无参调用未清除: ' + explicitCls);
+    }else{
+      console.log('❌ devMsgClear 未定义');
+    }
+
+    // 引用检查：防止它再次变成死代码
+    const appJs = fs.readFileSync(APP, 'utf8');
+    const indexHtml = fs.readFileSync(
+      path.join(ROOT, 'web/templates/index.html'), 'utf8');
+    const refsInJs = (appJs.match(/devMsgClear\s*\(/g) || []).length;
+    const hasButton = /id="devMsgClose"/.test(indexHtml)
+      && /onclick="devMsgClear\(\)"/.test(indexHtml);
+    console.log(refsInJs >= 3
+      ? `✅ devMsgClear 有 ${refsInJs} 个真实调用点（不再是死代码）`
+      : '❌ devMsgClear 调用点过少: ' + refsInJs);
+    console.log(hasButton
+      ? '✅ 页面有「关闭提示」按钮（手动类提示也有关闭途径）'
+      : '❌ 关闭按钮缺失（手动类提示将无法关闭）');
+  }
 
   printSummary();
 

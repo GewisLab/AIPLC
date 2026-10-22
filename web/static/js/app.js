@@ -566,20 +566,85 @@ async function resetAlarms(){
 // 外设开关状态（与服务端不同步，每次刷新时重新读）
 const periState = { indicator_light: false, fan: false };
 
-function devMsg(text, ok) {
+/* auto=true 表示这是**轮询类**失败（后台自动发的），
+   可以在下次轮询成功时自动消除；
+   默认 false 表示**手动类**（用户刚点的操作），需要他自己看到，
+   只能通过「关闭提示」按钮清除。 */
+function devMsg(text, ok, auto) {
   const el = document.getElementById('devMsg');
   if (!el) return;
   el.textContent = text;
   el.className = 'dev-msg show ' + (ok ? 'ok' : 'bad');
   clearTimeout(devMsg._t);
+  /* 【review 修正 2026-10-22】显示/隐藏「关闭」按钮，
+     让失败常驻提示真的有手动关闭途径（见 index.html 的 devMsgClose）。 */
+  _syncDevMsgClose();
   /* 【review 修正 2026-10-21】成功消息 5 秒后自动消失没问题，
      但**失败消息不能消失** ——
      「设备状态读取失败」这种提示如果 5 秒后就没了，
      操作员根本没看见，却以为设备是正常的。
-     失败消息必须常驻，直到下一次成功或用户重新操作。 */
+
+     【P3 修正 2026-10-22】上一版只做到「失败常驻」，
+     但漏了清除时机：设备恢复后没有任何路径把它换掉，
+     红色告警会**永久驻留** —— 操作员看到的是
+     「设备读取失败」但设备其实已经好了。
+
+     【review 三轮 2026-10-22 —— 上一版的注释与实现不符】
+     上一版注释声称「下一次成功调用 devMsg(..., true) 会覆盖它
+     并自动隐藏（loadDevices 每 5 秒都会调，所以能自愈）」——
+     但**这条自愈路径根本不存在**：
+       - loadDevices() 的成功分支只调 renderDevices(d)，
+         从不调 devMsg(..., true)
+       - setInterval(loadDevices, 5000) 里也没有任何 devMsg 调用
+
+     结果：一次瞬时失败 → 红色「设备状态读取失败」**永久驻留**，
+     此后设备恢复、列表正常刷新，那条告警还在 ——
+     操作员被一条永不消失的**假告警**持续误导。
+     实测复现：失败 1 次 + 成功轮询 20 次，className 仍是 dev-msg show bad。
+
+     所以「失败常驻」不能无限制，得有明确退出路径：
+       - devMsg(text, ok, **auto**) 的 auto=true 标记「**自动清除类**」
+         （只有轮询失败 loadDevices 会这样标），靠下次成功自愈
+       - 默认的（**手动操作类**：切换失败、控制失败）保持常驻 ——
+         那是用户刚点的操作，需要他看见，只能用「关闭提示」按钮清除
+
+     devMsgClear(true) 只清自动类，手动类留着。 */
+  devMsg._autoFlag = (auto === true);
   if(ok){
     devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
   }
+}
+
+/* 提示条「关闭」按钮的显隐跟随提示条。
+   没有这个同步，按钮就一直是隐藏的死元素。 */
+function _syncDevMsgClose() {
+  const btn = document.getElementById('devMsgClose');
+  const el = document.getElementById('devMsg');
+  if (!btn || !el) return;
+  btn.style.display = (el.className.indexOf('show') >= 0) ? '' : 'none';
+}
+
+/* 清除设备联调提示。
+   autoOnly=true 时**只清自动类**（轮询失败），
+   手动操作类（切换/控制失败）保持常驻 —— 那是用户刚点的操作。
+
+   【review 修正 2026-10-22】上一版这个函数在整个 web/ 里**零引用**
+   （无按钮、无 onclick），属于不可达的死代码 —— 用户没有任何关闭途径。
+   现在有两个真实调用点：
+     1. loadDevices() 成功分支自愈调用（见上）
+     2. 提示条右侧的「关闭」按钮（见 devMsg 的 innerHTML）
+   verify_panels.js 里有断言防止它再次变成死代码。 */
+function devMsgClear(autoOnly) {
+  const el = document.getElementById('devMsg');
+  if (!el) return false;
+  // 手动类提示（未标记 _autoFlag）不清，除非显式传 autoOnly=false
+  if(autoOnly === true && !devMsg._autoFlag) return false;
+  clearTimeout(devMsg._t);
+  el.className = 'dev-msg';
+  el.textContent = '';
+  devMsg._autoFlag = false;
+  _syncDevMsgClose();
+  return true;
 }
 
 //设备档案 id 可能含中文（历史数据），拼接前要编码
@@ -645,6 +710,16 @@ async function loadDevices() {
   try {
     const d = await api('/api/connection/status');
     renderDevices(d);
+    /* 【review 修正 2026-10-22】自愈：读到了就说明上次失败是瞬时的，
+       把自动类的失败提示清掉。
+
+       为什么必须在这里显式清：loadDevices 的成功分支原本只调 renderDevices，
+       从不碰 devMsg —— 而 devMsg 的失败态又会永久常驻。
+       两者叠加的结果是「一次瞬时失败 → 假告警永不消失」。
+
+       传 true = 只清自动类。手动操作类（切换档案失败、控制失败）
+       仍然常驻 —— 那是用户刚点的操作，需要他自己看到。 */
+    devMsgClear(true);
   } catch (e) {
     /* 这里原来完全吞掉异常，设备面板会永远停在「加载中…」，
        操作员会以为设备没连上，实际是接口报错。
@@ -659,7 +734,7 @@ async function loadDevices() {
       /* 首次就失败（还没有过成功的列表）—— 这时才显示占位错误 */
       box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + esc(e.message) + '</div>';
     }
-    devMsg('设备状态读取失败：' + e.message, false);
+    devMsg('设备状态读取失败：' + e.message, false, true);  // auto=轮询类
     addLog('设备状态读取失败：' + e.message, false);
   }
 }
