@@ -2343,12 +2343,41 @@ async function loadKinematicsModels(){
   }
 }
 
+/* ---- 示例轨迹的填充保护 -------------------------------------------
+   【为什么需要这个 · 2026-10-22 移植自 stash@{0}】
+   切换机器人型号时要重填示例轨迹，但**不能无条件覆盖**：
+   用户手输的轨迹点会被静默冲掉，且不可撤销。
+
+   现场演示时这一点很致命 ——
+   评委若手改了一组轨迹试参数，切换一下型号下拉框，
+   手改的内容就没了，而且界面上没有任何提示。
+
+   判据：只有「内容为空」或「内容仍等于上一次自动填充的值」时才覆盖：
+     用户没动过→ 跟着换（正常演示路径）
+     用户手改过  → 保留用户输入，不动
+   记录 TJ_LAST_AUTO_FILLED 就是为了区分这两种情况。 */
+let TJ_LAST_AUTO_FILLED = '';
+
+/* 按型号填充示例轨迹；返回 true 表示确实填了 */
+function tjApplySample(force){
+  const ta = document.getElementById('tjPoints');
+  if(!ta) return false;
+  const cur = (ta.value || '').trim();
+  /* 已被用户改过（既非空、也不等于上次自动填的内容）→ 保留 */
+  if(!force && cur && cur !== TJ_LAST_AUTO_FILLED) return false;
+  const next = JSON.stringify(TJ_SAMPLE_POINTS);
+  ta.value = next;
+  TJ_LAST_AUTO_FILLED = next;
+  return true;
+}
+
 /* 型号下拉变化时同步更新示例轨迹（换型号意味着限位不同） */
 function tjModelChanged(){
   const sel = document.getElementById('tjModel');
   if(!sel) return;
-  const ta = document.getElementById('tjPoints');
-  if(ta && !ta.value.trim()) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+  /* 不 force：用户手改过就保留，只在「没动过」时才跟着换。
+     演示路径（不动手直接切型号）依然会自动跟随。 */
+  tjApplySample(false);
 }
 
 /* 加载优化项与阈值说明 */
@@ -2456,8 +2485,11 @@ function renderTrajectoryResult(r){
 
 /* 页面加载时初始化这两个面板 */
 (function initVerifyPanels(){
-  const ta = document.getElementById('tjPoints');
-  if(ta) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+  /* 走 tjApplySample(true) 是为了登记 TJ_LAST_AUTO_FILLED ——
+     之后才能区分「用户没动过」与「用户手改过」，
+     切型号时才不会冲掉用户输入。
+     页面刚加载时不存在用户输入，所以 force=true 无害。 */
+  tjApplySample(true);
   loadKinematicsModels();
   loadOptimizeMethods();
 })();

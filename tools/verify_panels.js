@@ -260,6 +260,35 @@ global.fetch = async (url, opts) => {
     ? '✅ 示例轨迹已预填（含奇异点与超限位样本）'
     : '❌ 示例轨迹未预填: ' + (tjPoints ? tjPoints.value : 'null'));
 
+  /* 【用户输入保护】用户手改的轨迹不能被切型号静默冲掉
+     （2026-10-22 移植自 stash@{0}，见 tjApplySample） */
+  const USER_TRAJ = '[[99,99,99,99,99,99]]';
+  tjPoints.value = USER_TRAJ;
+  tjModelChanged();
+  console.log(tjPoints.value === USER_TRAJ
+    ? '✅ 用户手输的轨迹未被切型号冲掉'
+    : '❌ 用户输入被静默覆盖: ' + String(tjPoints.value).slice(0, 60));
+
+  /* 保护生效后，未被改过的场景仍要能正常跟随切换（演示路径不能坏） */
+  tjApplySample(true);                       // 复位成「自动填充」状态
+  tjModelChanged();
+  console.log(tjPoints.value !== USER_TRAJ && String(tjPoints.value).length > 0
+    ? '✅ 演示路径未受影响（未编辑时仍跟随型号切换）'
+    : '❌ 演示路径被破坏');
+
+  /* 反向对照：tjApplySample 的返回值必须正确区分「用户改过」与「没改过」两种状态。
+     没改过时 tjApplySample(false) 应返回 true（跟着型号切换）；
+     用户改过后应返回 false（保留输入不动）。
+     少了这条，前两条可能只是因为 tjApplySample 压根没生效而空跑通过。
+     ⚠️ 不能引用 TJ_SAMPLE_POINTS：它是 const，eval 出的作用域外取不到。 */
+  tjApplySample(true);                       // 复位到「自动填充」状态
+  const untouched = tjApplySample(false);    // 未编辑 → 应跟随切换
+  tjPoints.value = '[[77,77,77,77,77,77]]';  // 模拟用户手改
+  const edited = tjApplySample(false);       // 已编辑 → 应保留
+  console.log(untouched === true && edited === false
+    ? '✅ tjApplySample 返回值正确区分「未编辑/已编辑」（保护判据生效）'
+    : '❌ tjApplySample 返回值异常: untouched=' + untouched + ' edited=' + edited);
+
   // 实际调用：轨迹优化
   await runTrajectoryOptimize();
   const tjMetrics = store['tjMetrics'];
@@ -639,6 +668,35 @@ global.fetch = async (url, opts) => {
       console.log(lackKpi.length === 0
         ? '✅ 四个 KPI 都有 id（可被 JS 刷成真实数值）'
         : '❌ KPI 缺 id，页面会一直显示静态假数: ' + lackKpi.join(', '));
+    }
+
+    /* ===== 用户输入保护的静态守护 =====
+       【为什么加这个断言】
+       tjApplySample / TJ_LAST_AUTO_FILLED 是2026-10-22 从 stash@{0} 移植的。
+       上面的行为断言依赖它们存在 —— 一旦有人「清理未使用代码」
+       把这两个符号删掉，行为断言会因 ReferenceError 直接崩掉整个脚本，
+       而崩掉 ≠ 失败，CI 里可能被当噪声忽略。
+       所以要在**执行之前**先静态确认它们在源码里。 */
+    {
+      const srcJs = fs.readFileSync(APP, 'utf8');
+      const needSym = ['TJ_LAST_AUTO_FILLED', 'tjApplySample'];
+      const lackSym = needSym.filter(s => !srcJs.includes(s));
+      console.log(lackSym.length === 0
+        ? `✅ 用户输入保护的符号齐全（${needSym.join(', ')}）`
+        : '❌ 缺符号: ' + lackSym.join(', ') + ' —— 行为断言会 ReferenceError 崩掉');
+
+      /* 保护判据本体：必须在「内容非空且不等于上次自动填充值」时提前返回。
+         这行是整个功能的根，删掉它用户输入就会被静默覆盖。 */
+      console.log(/!\s*force\s*&&\s*cur\s*&&\s*cur\s*!==\s*TJ_LAST_AUTO_FILLED\s*\)\s*return\s+false/
+        ? '✅ 保护判据本体在（用户改过就 return false 保留输入）'
+        : '❌ 保护判据缺失，用户手输的轨迹会被静默覆盖');
+
+      /* initVerifyPanels 必须走 tjApplySample(true)，
+         否则 TJ_LAST_AUTO_FILLED 从未登记 → 后续所有判断都失效。 */
+      const initMatch = srcJs.match(/initVerifyPanels[\s\S]{0,400}?\n\}\)\(\)/);
+      console.log(initMatch && initMatch[0].includes('tjApplySample(true)')
+        ? '✅ initVerifyPanels 走 tjApplySample(true)（登记了自动填充值）'
+        : '❌ initVerifyPanels 未登记 TJ_LAST_AUTO_FILLED，保护会失效');
     }
 
   printSummary();
