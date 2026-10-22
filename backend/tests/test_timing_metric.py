@@ -251,6 +251,17 @@ def main() -> int:
 
         def _timed(self, fn, **kw):
             on_send = kw.pop('on_send', None)
+            # 【2026-10-22 review 加固】本文件里第二个 _timed 桩，
+            # 之前只 pop 了 on_send、漏了 resolve ——
+            # 真实实现里 resolve 是 keyword-only 的「锁内参数解析」回调，
+            # 不pop 的话会被当成 write_coil 的关键字实参传下去 → TypeError。
+            # 同文件第一个桩（SlowClient._timed）已 pop，这里也必须 pop：
+            # 「同文件任意位置出现过 resolve」不能代表每个桩都同步了。
+            resolve = kw.pop('resolve', None)
+            if resolve is not None:
+                extra = resolve()
+                if extra:
+                    kw.update(extra)
             # 阻塞放在**采样之前** —— 模拟「等锁 / 准备时间」：
             #   锁内采样（on_send）→ send_at 在阻塞之后 → send_at_ms ≈ 30
             #   锁外采样（调用方在进 _timed 前就采）→ send_at 在阻塞之前 → ≈ 0
