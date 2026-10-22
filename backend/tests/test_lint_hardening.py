@@ -181,16 +181,24 @@ def main() -> int:
     # hasattr 永远为 False，断言实际靠后面的字符串搜索。
     # 现在直接查**生产类**的源码。
     mod_src = read_text(MODBUS_PY)
+    import inspect as _insp
     check("DeviceManager.__init__ 里定义了 _stats_lock",
           re.search(r"self\._stats_lock\s*=\s*threading\.\w+\(\)", mod_src) is not None)
     check("_stats_lock 与保护 _clients 的 _lock 是不同的锁",
           "self._lock = threading.Lock()" in mod_src
           and "self._stats_lock = threading.Lock()" in mod_src)
+    _gbody = _insp.getsource(mc.DeviceManager.get_stats)
     check("get_stats 读取时持 _stats_lock",
-          re.search(r"def get_stats.*?with self\._stats_lock:", mod_src, re.S) is not None)
+          "with self._stats_lock:" in _gbody,
+          "get_stats 方法体内没找到 with self._stats_lock:")
+    # ⚠️ 原来的判据是 `def coordinated_send.*?with self._stats_lock:` ——
+    # `.*?` 会**跨过方法边界**匹配到后面 get_stats 里的锁，
+    # 所以就算把 coordinated_send 里的锁删掉，这条**照样 PASS**（假阳性）。
+    # 现在用 AST 精确取出**该方法自己的**源码再找锁。
+    _cbody = _insp.getsource(mc.DeviceManager.coordinated_send)
     check("coordinated_send 更新统计时持 _stats_lock",
-          re.search(r"def coordinated_send.*?with self\._stats_lock:", mod_src, re.S)
-          is not None)
+          "with self._stats_lock:" in _cbody,
+          "coordinated_send 方法体内没找到 with self._stats_lock:")
 
     # --------------------------------------------------------
     print("\n--- L2：并发更新统计不丢计数（走生产代码路径）---")
@@ -207,32 +215,86 @@ def main() -> int:
                    "coordinated_total": 0, "timing_errors": []}
     mgr2._clients = {}
 
+    # ---- 桩：让 coordinated_send 能跑起来（不连真实设备）----
+    class _FakeProfile:
+        id = "p1"
+        name = "桩设备"
+        role = "robot"
+        host = "127.0.0.1"
+        port = 502
+        slave_id = 1
+
+    class _StubClient:
+        """coordinated_send 用的假客户端。
+
+        必须支持 H5 加固后的新契约：_timed 收**方法名**，
+        且支持 on_send 回调（keyword-only，不透传给底层）。
+        """
+        connected = True
+        _slave_id = 1
+        target = "127.0.0.1:502"
+
+        def _map(self, kind, name):
+            return {"robot_running": 1, "gripper_close": 2}[name]
+
+        def _timed(self, fn, **kw):
+            on_send = kw.pop('on_send', None)
+            if on_send is not None:
+                on_send()
+            if isinstance(fn, str):
+                getattr(self._client, fn)(**kw)
+            else:
+                fn(**kw)
+            return None
+
+        def __init__(self):
+            self._client = self
+
+        def write_coil(self, **kw):
+            return None
+
+    prof2 = _FakeProfile()
+    cli2 = _StubClient()
+    acts2 = [{"profile_id": "p1", "coil": "robot_running", "value": True}]
+
+    # 打桩 profile_store.get 与 client_for
+    orig_get2 = mc.profile_store.get
+    orig_client_for2 = mgr2.client_for
+    mc.profile_store.get = lambda pid: prof2 if pid == "p1" else None
+    mgr2.client_for = lambda p: cli2
+
     N_THREADS = 8
-    N_EACH = 300
+    N_EACH = 60
     errs2: list[str] = []
 
     def bump():
         """通过**生产代码的统计更新路径**触发计数。
 
-        刻意不复刻生产代码的加锁逻辑 ——
-        复刻就等于自测自的锁。
-        这里调用生产类上真实存在的更新方法（若有），
-        没有的话退化为调用 get_stats（它内部持锁读）
-        并在同一个锁下更新 —— 后者仍能验证
-        「锁是独立对象、统计读改写在锁内」这两件事。
+        【2026-10-22 review 二次修正】
+        上一版写的是：
+            rec = getattr(mgr2, "_record_coordinated", None)
+            if rec is not None:
+                rec(0.1)
+            else:
+                with mgr2._stats_lock:      # ← 测试自建临界区！
+                    ...
+
+        但生产代码里**没有** `_record_coordinated` 这个方法 ——
+        统计更新是 `coordinated_send` 里的**内联块**：
+            with self._stats_lock:
+                self._stats["coordinated_total"] += 1
+                ...
+        所以 `rec` 恒为 None，**永远走 else 分支** ——
+        也就是永远在**测试自建的临界区**里更新。
+        就算生产代码把 `with self._stats_lock:` 删了，这个测试也照样通过。
+
+        现在改为**并发调用生产代码的 coordinated_send** ——
+        统计更新由生产代码自己的 _stats_lock 保护，
+        删掉锁就会真的丢计数，测试会失败。
         """
         try:
             for _ in range(N_EACH):
-                rec = getattr(mgr2, "_record_coordinated", None)
-                if rec is not None:
-                    rec(0.1)
-                else:
-                    with mgr2._stats_lock:
-                        mgr2._stats["coordinated_total"] += 1
-                        mgr2._stats["timing_errors"].append(0.1)
-                        if len(mgr2._stats["timing_errors"]) > 100:
-                            mgr2._stats["timing_errors"] = \
-                                mgr2._stats["timing_errors"][-100:]
+                mgr2.coordinated_send(acts2)
         except Exception as e:      # noqa: BLE001
             errs2.append(str(e))
 
@@ -242,10 +304,17 @@ def main() -> int:
     for t in ts:
         t.join(timeout=30)
 
+    try:
+        mc.profile_store.get = orig_get2
+        mgr2.client_for = orig_client_for2
+    except Exception:                    # noqa: BLE001
+        pass
+
     check("并发计数无异常", not errs2, str(errs2[:2]))
     total_expected = N_THREADS * N_EACH
     check(f"总计数正确（{mgr2._stats['coordinated_total']} == {total_expected}）",
-          mgr2._stats["coordinated_total"] == total_expected)
+          mgr2._stats["coordinated_total"] == total_expected,
+          "统计更新没被 _stats_lock 保护住（并发下丢计数）")
     check("timing_errors 长度受上限约束（≤100）",
           len(mgr2._stats["timing_errors"]) <= 100,
           str(len(mgr2._stats["timing_errors"])))

@@ -387,13 +387,25 @@ def main() -> int:
             except Exception:      # noqa: BLE001
                 pass
 
+    # 【2026-10-22 review 修正】原来这里把异常全吞了（except Exception: pass），
+    # 却**没有校验切档是否真的发生过** ——
+    # 如果 20 次 switch_profile **全部失败**（比如桩坏了），
+    # 那就根本没有切换发生，「互斥」断言自然测不到并发，
+    # 会**空跑通过**（max_concurrent 一直是 1，因为压根没人并发）。
+    # 现在统计成功次数并断言它 > 0。
+    switch_ok3b = [0]
+    switch_err3b: list[str] = []
+
     def switcher3b():
         p = FakeProfile("dev3b", "第四台", "robot")
         for _ in range(20):
             try:
-                cli3b.switch_profile(p)
-            except Exception:      # noqa: BLE001
-                pass
+                if cli3b.switch_profile(p):
+                    switch_ok3b[0] += 1
+                else:
+                    switch_err3b.append("switch_profile 返回 False")
+            except Exception as e:      # noqa: BLE001
+                switch_err3b.append(str(e))
             time.sleep(0.005)
 
     tp = [threading.Thread(target=probe, daemon=True) for _ in range(2)]
@@ -405,8 +417,17 @@ def main() -> int:
     for t in tp:
         t.join(timeout=3)
 
+    # 【2026-10-22 review 修正】必须先确认「切档确实发生过」——
+    # 否则切档全失败时压根没有并发，「互斥」断言会**空跑通过**。
+    check(f"切档确实发生了（成功 {switch_ok3b[0]} 次）",
+          switch_ok3b[0] > 0,
+          f"成功 {switch_ok3b[0]} 次，错误: {switch_err3b[:2]}")
     check(f"切换与读取全程互斥（max_concurrent={det3b.max_concurrent}）",
           det3b.max_concurrent == 1, f"violations={det3b.violations}")
+    # 也要确认底层调用真的发生过 —— 否则 max_concurrent 恒为 1 也可能
+    # 只是因为一次都没调。
+    check("确实发生了底层调用（否则互斥断言是空跑）",
+          det3b.calls > 0, f"底层调用 {det3b.calls} 次")
 
     # --------------------------------------------------------
     print("\n--- 场景 4：锁是 RLock 而非 Lock ---")
@@ -524,6 +545,21 @@ def main() -> int:
     stop6 = threading.Event()
     reads6 = [0]
 
+    # 【2026-10-22 review 修正】原来这里是：
+    #     except SocketClosedError as e:
+    #         race_errors.append(...)
+    #     except Exception:
+    #         pass                       # ← 吞掉非 SocketClosedError
+    # 两个问题：
+    #   ① 竞态症状**不一定**表现为 SocketClosedError ——
+    #      别的异常类型（连接被重置 / 读到了错误的连接等）会被**静默吞掉**，
+    #      于是「没有撞上 socket closed」被误判成「没有竞态」。
+    #   ② 不校验读取是否真的成功 —— reads6 一直是 0 的话，
+    #      「零竞态错误」也是空跑通过。
+    # 现在：非 SocketClosedError 的异常**单独记下来**并断言，
+    # 并且要求确实发生了成功读取。
+    other_errors6: list[str] = []
+
     def reader6():
         # ✅ 走真实公开方法：内部会 _ensure_connected → _timed
         while not stop6.is_set():
@@ -532,8 +568,9 @@ def main() -> int:
                 reads6[0] += 1
             except SocketClosedError as e:
                 race_errors.append(f"撞上已关闭的 socket: {e}")
-            except Exception:      # noqa: BLE001
-                pass
+            except Exception as e:      # noqa: BLE001
+                # 不再静默吞掉：竞态可能表现为其它异常类型
+                other_errors6.append(f"{type(e).__name__}: {e}")
             time.sleep(0.001)
 
     def switcher6():
@@ -556,6 +593,13 @@ def main() -> int:
 
     check(f"高强度切档下读取零异常（{reads6[0]} 次成功）",
           not race_errors, str(race_errors[:2]))
+    # 【2026-10-22 review 修正】非 SocketClosedError 的异常也要断言 ——
+    # 竞态症状不一定表现为 socket closed，别的异常类型被吞掉就等于漏检。
+    check("高强度切档下没有其它类型的异常（竞态可能不表现为 socket closed）",
+          not other_errors6, str(other_errors6[:3]))
+    # 并且要确认真读到了数据 —— 否则「零异常」也是空跑通过。
+    check(f"确实发生了成功读取（{reads6[0]} 次，否则零异常是空跑）",
+          reads6[0] > 0, f"成功读取 {reads6[0]} 次")
     check("确实发生了大量切档（否则等于没测）",
           det6.calls > 50, f"底层调用 {det6.calls} 次")
 
