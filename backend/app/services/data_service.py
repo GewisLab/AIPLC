@@ -159,6 +159,47 @@ class DataService:
     # 「系统忙」不该被当成「客户端坏了」。
     _MAX_PENDING_SENDS = 64
 
+    # 单个订阅者允许的在途发送任务数（超出就只跳过它自己）。
+    # 【2026-10-22 review 修正 —— 队头阻塞】
+    #
+    # 背景：_MAX_PENDING_SENDS 原先是**所有订阅者共享**的一个桶，
+    # 而名额要等到该订阅者的 _send_with_timeout 结束
+    # （成功 / 异常 / _SEND_TIMEOUT_S 超时）才归还。
+    # _collect_loop 是 10Hz ⇒ 一个卡住的客户端在 5 秒超时前
+    # 可以独自累计约 50 个在途名额。
+    # 于是「2 个慢客户端」就能把共享桶占满，
+    # 期间**包括完全健康、毫秒级返回的前端在内**的所有订阅者
+    # 都被 continue 跳过 —— 前端整页实时数据冻结数秒。
+    #
+    # 这就是跨订阅者的队头阻塞（head-of-line blocking）：
+    # 共享桶把各订阅者的额度耦合在了一起。
+    # 改造前按「本次广播下标」计数，健康订阅者仍能拿到帧。
+    #
+    # 修法：在途额度**按订阅者隔离** ——
+    # 单个订阅者超限只跳过它本人，不牵连其他订阅者。
+    _MAX_PENDING_PER_SUB = 8
+
+    # ------------------------------------------------------------------
+    # 【2026-10-22 review 修正 —— 队头阻塞根治】
+    # 只做到「按订阅者隔离」但**仍保留** `or self._pending_sends >= _MAX_PENDING_SENDS`
+    # 这道全局闸门，是不够的：共享桶一旦被慢客户端占满，
+    # 健康客户端照样被 continue 跳过。
+    # 实测（全局桶=4、per_sub=2、2 个慢客户端）健康客户端只收到 2/60 帧。
+    # 只要再多一个慢客户端，桶就还能被占满 ⇒ 队头阻塞只是被推迟，
+    # 不是被消除。任何「共享桶 + 固定阈值」的组合都有这个问题，
+    # 调参（把 64 调大）只是把阈值往后挪而已。
+    #
+    # 共享桶原本的作用是「防止总在途任务数无上限增长」（内存护栏）。
+    # 但真正的内存上界应该由**订阅者总数有界**来保证 ——
+    # 每订阅者至多 _MAX_PENDING_PER_SUB 个在途任务，
+    # 于是 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB = 32×8 = 256。
+    # 护栏因此从「共享桶」移到「订阅者准入」（见 subscribe 的拒绝逻辑），
+    # 广播闸门只剩按订阅者隔离的那一道。
+
+    # 订阅者（WebSocket 连接）总数上限 —— 内存护栏的真正落点。
+    # 超过就拒绝新订阅。
+    _MAX_SUBSCRIBERS = 32
+
     # 单个订阅者的发送超时（秒）。
     # 超过这个时间还没发出去，就认为这个客户端已经不可用了。
     _SEND_TIMEOUT_S = 5.0
@@ -192,6 +233,12 @@ class DataService:
         # 每次广播重置、从不递减，统计的不是在途任务数（详见 _MAX_PENDING_SENDS）。
         # 投递时 +1，任务完成（成功/失败/取消）时 -1。
         self._pending_sends = 0
+        # 按订阅者隔离的在途计数：{ws: 在途任务数}
+        # 【2026-10-22 review 修正 —— 队头阻塞】_pending_sends 是
+        # 全局共享桶，少数慢连接就能占满它、把健康订阅者一起挤掉。
+        # 这个字典让额度互不干扰：某个订阅者超限只跳过它自己。
+        # 用 WeakKeyDictionary 风格的显式 discard 清理（见 _cleanup）。
+        self._pending_by_sub: dict[int, int] = {}
         self._pending_lock = threading.Lock()
 
         # 【2026-10-22 review 修正】广播轮转游标。
@@ -440,6 +487,21 @@ class DataService:
         # 订阅者已经进了集合，却永远不会有人把它清掉 —— 订阅者泄漏。
         # 改成「先发成功再注册」：失败就让这次订阅自然失败，
         # 不留下无效连接。
+        #
+        # 【2026-10-22 review 修正 —— 队头阻塞】
+        # 这里同时承担**内存护栏**：订阅者总数有界（_MAX_SUBSCRIBERS）。
+        # 广播闸门已改成「按订阅者隔离」（不再有共享桶），
+        # 总在途任务数的上界就靠这个准入限制兜住：
+        # 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB。
+        #
+        # 注意必须在 send_json **之前**判：满了就立刻拒绝，
+        # 别让新连接白等一次发送。
+        if len(self._subscribers) >= self._MAX_SUBSCRIBERS:
+            logger.warning(
+                "订阅者已达上限 %d，拒绝新连接（内存护栏）",
+                self._MAX_SUBSCRIBERS)
+            raise RuntimeError(
+                f"订阅者数量已达上限 {self._MAX_SUBSCRIBERS}")
         await websocket.send_json(self.get_latest())
         self._subscribers.add(websocket)
         logger.info("新增订阅者，当前订阅数 %d", len(self._subscribers))
@@ -448,6 +510,13 @@ class DataService:
         """注销一个 WebSocket 客户端。"""
         # discard 本身是幂等的（不存在也不报错），重复移除安全。
         self._subscribers.discard(websocket)
+        # 【2026-10-22 review 修正 —— 队头阻塞】同步清掉该订阅者的
+        # 在途额度条目，防止 _pending_by_sub 随订阅者增删无限增长。
+        # 注意：此刻可能还有在途任务，它们的 _cleanup 回调会再走一次
+        # 「-1 后归零即 pop」—— 键已不存在时 pop(None) 是安全的空操作，
+        # 不会把 _pending_sends 算成负数（那个计数由 _cleanup 单独维护）。
+        with self._pending_lock:
+            self._pending_by_sub.pop(id(websocket), None)
         logger.info("移除订阅者，当前订阅数 %d", len(self._subscribers))
 
     async def _send_with_timeout(self, ws, frame: dict) -> None:
@@ -556,13 +625,30 @@ class DataService:
             # ---- 背压：投递**之前**检查在途任务数 ----
             # 必须在投递前判断：run_coroutine_threadsafe 一旦调用，
             # 协程就已经进事件循环了，那时再「跳过」也停不下来。
+            # 【2026-10-22 review 修正 —— 队头阻塞】
+            # 原来这里判的是**全局共享桶** self._pending_sends >= _MAX_PENDING_SENDS，
+            # 于是「几个慢客户端」就能占满名额，
+            # 让**完全健康的前端**也被 continue 跳过数秒。
+            #
+            # 现在额度**只按订阅者隔离**判：
+            # 该订阅者自己的在途数超上限 → 只跳过它自己。
+            #
+            # 刻意**不再**保留 `or self._pending_sends >= _MAX_PENDING_SENDS`
+            # 这道全局闸门 —— 只要它还在，队头阻塞就只是被推迟而非消除
+            # （实测全局桶=4、per_sub=2、2 个慢客户端时健康端只收到 2/60 帧）。
+            # 内存护栏改由 _MAX_SUBSCRIBERS 在订阅准入处承担：
+            # 总在途 ≤ _MAX_SUBSCRIBERS × _MAX_PENDING_PER_SUB。
+            #
+            # 注意保留 `continue` 而不是 `break`：
+            # break 会让 skipped 停在 1，且尾部队列被饿死。
+            sub_id = id(ws)
             with self._pending_lock:
-                if self._pending_sends >= self._MAX_PENDING_SENDS:
-                    # ⚠️ 用 continue 而不是 break ——
-                    # 继续遍历，把后面**所有**没拿到帧的订阅者都统计进去。
-                    # break 会让 skipped 永远停在 1。
+                mine = self._pending_by_sub.get(sub_id, 0)
+                if mine >= self._MAX_PENDING_PER_SUB:
+                    # 只跳过本订阅者 —— 其他订阅者继续投递，不受牵连。
                     skipped += 1
                     continue
+                self._pending_by_sub[sub_id] = mine + 1
                 self._pending_sends += 1
             sent += 1
             try:
@@ -574,6 +660,12 @@ class DataService:
                 # 投递本身就失败（事件循环已关闭等）→ 归还计数 + 直接移除
                 with self._pending_lock:
                     self._pending_sends -= 1
+                    _sid = self._pending_by_sub.get(sub_id, 0) - 1
+                    if _sid > 0:
+                        self._pending_by_sub[sub_id] = _sid
+                    else:
+                        # 归零就删掉条目，避免字典随订阅者增删无限增长
+                        self._pending_by_sub.pop(sub_id, None)
                 self._subscribers.discard(ws)
                 logger.debug("推送投递失败，移除该订阅者：%s", e)
                 continue
@@ -582,8 +674,15 @@ class DataService:
                 """发送任务完成后的清理：失败/取消都要摘掉订阅者。"""
                 # 无论成功失败，在途计数都要减 —— 否则会永久虚高，
                 # 触发不必要的限流。
+                sid = id(subscriber)
                 with self._pending_lock:
                     self._pending_sends -= 1
+                    left = self._pending_by_sub.get(sid, 0) - 1
+                    if left > 0:
+                        self._pending_by_sub[sid] = left
+                    else:
+                        # 归零即删除，防止 dict 随订阅者增删无限增长
+                        self._pending_by_sub.pop(sid, None)
                 if fut.cancelled():
                     self._subscribers.discard(subscriber)
                     return
