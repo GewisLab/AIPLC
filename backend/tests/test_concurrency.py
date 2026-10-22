@@ -397,6 +397,21 @@ def main() -> int:
     check("调用点已无「锁外传 bound method」的写法",
           not leftovers, str(leftovers[:2]))
 
+    # 【2026-10-22】防「合并冲突残留把别的功能覆盖掉」
+    # 合并 H4（并行下发）与 H5（锁内解析）时，旧的串行块被留在
+    # _send_one 之前，它会先执行并把 marks 填成旧格式，
+    # 导致 H4 的时序指标计算 KeyError —— 而单看每个 PR 都发现不了。
+    # 这里断言 coordinated_send 里只有**一处** marks.append
+    # （并行版那处），残留的串行块会变成两处。
+    csrc = inspect.getsource(mc.DeviceManager.coordinated_send)
+    n_append = csrc.count("marks.append")
+    check("coordinated_send 只有一处 marks.append（无冲突残留）",
+          n_append == 1, f"实际 {n_append} 处")
+    check("coordinated_send 保留了并行下发实现",
+          "ThreadPoolExecutor" in csrc and "_send_one" in csrc)
+    check("coordinated_send 的 marks 带 send_at_ms（指标口径字段）",
+          "send_at_ms" in csrc)
+
     # --------------------------------------------------------
     print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
     print("  模拟 review 描述的窗口：")

@@ -75,8 +75,14 @@ class FakeClient:
         return {"robot_running": 1, "gripper_close": 2, "indicator_light": 3}[name]
 
     def _timed(self, fn, **kw):
-        # 模拟底层 write_coil
-        fn(**kw)
+        """【2026-10-22】H5 加固后 _timed 收的是**方法名**而不是 bound method。
+
+        两种都支持，桩才不会被实现细节绑死。
+        """
+        if isinstance(fn, str):
+            getattr(self._client, fn)(**kw)
+        else:
+            fn(**kw)
 
     def write_coil(self, address=None, value=None, device_id=None):
         coil_by_addr = {1: "robot_running", 2: "gripper_close", 3: "indicator_light"}

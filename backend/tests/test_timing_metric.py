@@ -70,7 +70,16 @@ class SlowClient:
         return {"robot_running": 1, "gripper_close": 2}[name]
 
     def _timed(self, fn, **kw):
-        fn(**kw)
+        """【2026-10-22】H5 加固后 _timed 收的是**方法名**而不是 bound method。
+
+        这里两种都支持，桩才不会被实现细节绑死：
+        - 传字符串 → getattr(self._client, name)(**kw)
+        - 传 callable → 直接调用
+        """
+        if isinstance(fn, str):
+            getattr(self._client, fn)(**kw)
+        else:
+            fn(**kw)
 
     def write_coil(self, **kw):
         if self.io_ms:
