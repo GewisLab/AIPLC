@@ -1797,6 +1797,21 @@ function cvSetText(id, text, cls){
   el.innerHTML = cls ? ('<span class="' + cls + '">' + text + '</span>') : text;
 }
 
+/* 设置**已转义**的 HTML 片段。
+   【为什么需要它 —— 传播自 PR #10 的 review 修正 2026-10-21】
+   cvSetText 直接拼 innerHTML，调用方若把用户输入或异常信息塞进去就成了 XSS。
+   典型例子：轨迹优化里 JSON.parse 失败时，V8 的报错会**回显输入原文**：
+       SyntaxError: Unexpected token '<', "<img src=x onerror=alert(1)>" is not valid JSON
+   这个字符串原样进 innerHTML 就会执行。
+
+   用法：凡是内容里可能混入用户输入或异常信息的，**必须**走这个函数，
+   并且在拼接前对动态部分调用 esc()。 */
+function cvSetHtml(id, html, cls){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.innerHTML = cls ? ('<span class="' + cls + '">' + html + '</span>') : html;
+}
+
 /* 执行写后读回一致性验证 */
 async function runConsistencyVerify(){
   const btn = document.getElementById('cvVerifyBtn');
@@ -1812,7 +1827,7 @@ async function runConsistencyVerify(){
     addLog('一致性验证：' + (r && r.passed) + '/' + (r && r.total) + ' 一致'
       + ((r && r.restored) ? '，探测值已恢复' : '，探测值未恢复'), !!(r && r.ok && r.restored));
   }catch(e){
-    cvSetText('cvWarn', '验证失败：' + e.message, 'cv-warn');
+    cvSetHtml('cvWarn', '验证失败：' + esc(e.message), 'cv-warn');
     addLog('一致性验证失败：' + e.message, false);
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '执行一致性验证'; }
@@ -1922,7 +1937,7 @@ async function loadConsistencyMethods(){
       }
     }
   }catch(e){
-    cvSetText('cvMethods', '<div class="cv-warn">加载失败：' + e.message + '</div>');
+    cvSetHtml('cvMethods', '<div class="cv-warn">加载失败：' + esc(e.message) + '</div>');
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '查看方法与安装位置'; }
   }
@@ -2066,7 +2081,7 @@ async function runTrajectoryOptimize(){
       + '，限位夹紧 ' + (s.limit_clamped ?? 0)
       + '，共线点移除 ' + (s.points_removed ?? 0), r.ok !== false);
   }catch(e){
-    cvSetText('tjError', '<div class="cv-warn">优化失败：' + e.message + '</div>');
+    cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
     addLog('轨迹优化失败：' + e.message, false);
   }finally{
     if(btn){ btn.disabled = false; btn.textContent = '执行优化'; }
@@ -2077,8 +2092,8 @@ async function runTrajectoryOptimize(){
 function renderTrajectoryResult(r){
   if(!r) return;
   if(r.ok === false){
-    cvSetText('tjError', '<div class="cv-warn">'
-      + ((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
+    cvSetHtml('tjError', '<div class="cv-warn">'
+      + esc((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
     return;
   }
   const s = r.stats || {};
