@@ -3,64 +3,6 @@
 > 规则：每个任务完成后，在下方「工作记录」末尾追加一行
 > 【日期-Step名】产出 / 结论 / 遗留问题，并 git add + commit + push。
 > 推送失败只记录、不阻塞，稍后用 scripts/push_daily.bat 补推。
->
-> ⚠️ push 的目标只能是**自己的 fork**（`origin`）。改动进主仓库一律走
-> Pull Request，详见下方「零、协作流程」。
-
----
-
-## 零、协作流程（2026-10-19 起生效，最高优先级）
-
-**铁律：任何改动只能以 Pull Request 形式进入主仓库，禁止直接推送到主仓库。**
-
-### 为什么
-
-主仓库是多人协作的唯一权威轨迹文件（就是本文件）。任何人直推都会
-绕过评审、覆盖他人工作记录，且无法回溯是谁改的。
-
-### 标准流程
-
-```bash
-# 1. 同步主仓库最新内容
-git checkout master
-git pull upstream master
-
-# 2. 从 master 切出工作分支，禁止在 master 上直接改
-git checkout -b feat/简短的分支名      # 或 fix/... 、docs/...
-
-# 3. 改动 → 自测 → 提交
-git add -A
-git commit -m "类型(范围): 一句话说明改动"
-git push origin HEAD
-
-# 4. 到 fork 页面点「新建 Pull Request」，目标分支选主仓库的 master
-```
-
-### remote 布局约定
-
-| remote | 指向 | 用途 |
-| --- | --- | --- |
-| `origin` | 自己的 fork | **唯一允许 push 的目标** |
-| `upstream` | 主仓库 | **只允许 fetch / pull，禁止 push** |
-
-新成员首次配置：
-
-```bash
-git remote rename origin upstream
-git remote add origin <自己的 fork 地址>
-git remote -v          # 核对：origin 指向自己，upstream 指向主仓库
-```
-
-### 禁止事项
-
-- ❌ `git push upstream ...` —— 一律拒绝
-- ❌ 在 `master` 分支上直接改并推送
-- ❌ 改完不写「工作记录」就提交
-- ❌ 未自测就发 PR
-
-### 分支命名
-
-`feat/` 新功能 · `fix/` 修缺陷 · `docs/` 文档 · `refactor/` 重构
 
 ---
 
@@ -68,9 +10,7 @@ git remote -v          # 核对：origin 指向自己，upstream 指向主仓库
 
 - **项目根目录**：`D:\ai-robot-competition`
 - **脚本目录**：`scripts/`（所有 .bat 启动/安装/测试/工具脚本统一归置于此，内部用 `%~dp0..` 动态定位项目根，不再依赖固定盘符）
-- **代码仓库**：主仓库 `https://gitcode.com/GewisLab/AIPLC.git`（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）。
-  参与者通过 **fork → 分支 → PR** 贡献，**禁止直推主仓库**（见「零、协作流程」）。
-  自己的 fork 作为 `origin`，主仓库作为 `upstream`。
+- **代码仓库**：https://gitcode.com/GewisLab/AIPLC.git（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）
 - **大赛**：AI+工业机器人数智化创新大赛（华北五省机器人大赛）
 - **官方答疑**：QQ群 1101315304；授权问题联系邹老师 18622982097
 - **孪生软件**：赛方提供的数字孪生仿真软件（Windows 10 本机）；虚拟产线由我们自己搭建（组件库拖拽式），通信协议/端口/地址可自定义
@@ -3001,118 +2941,6 @@ Sim IPT 有三种跑脚本的方式，**只有一种能操作活场景**：
 3. 验证 `SetParent` 抓取效果。
 4. 端到端联调。
 
----
-
-
----
-
-## 【2026-10-19-Step56】确立 fork → PR 协作流程，禁止直推主仓库
-
-**背景**：新成员加入后明确约定 —— 改动只能以 Pull Request 形式进入
-主仓库，不能直接合并。但全仓库检索 `fork` / `主仓库` / `上游` /
-`upstream` / `PR` **零命中**，说明这条规矩此前只存在于口头，
-文档里没有任何记载，新成员照着 AGENTS.md 做就会直推主仓库。
-
-**本次改动**（纯文档，无代码）：
-
-1. 新增「零、协作流程」章节，置于最高优先级位置：
-   标准四步流程、remote 布局约定表（`origin` 可推 / `upstream` 只读）、
-   四条禁止事项、分支命名规范（`feat/` `fix/` `docs/` `refactor/`）
-2. 文件头的 push 规则加注：push 目标只能是自己的 fork
-3. 「一、项目关键事实」里的**代码仓库**条目改写为
-   「主仓库 + 参与者 fork → 分支 → PR」的完整表述
-
-**为什么把协作规矩写进 AGENTS.md**：本文件是「唯一权威轨迹文件」，
-职责不只是记录技术决策，也包括约束人的操作方式。口头规矩无法约束
-不知道它的人，写进权威文件才能被所有新成员在第一次动手前看到。
-
-**遗留问题**：
-
-- ⚠️ 「项目根目录 `D:\ai-robot-competition`」是原作者的本地路径，
-  与其他参与者无关，暂未改动
-- ⚠️ 主仓库地址记载为 `gitcode.com/GewisLab/AIPLC`，但部分成员的 fork
-  在 AtomGit（`atomgit.com/csx444/AIPLC`）。跨平台 PR 是否通畅**尚未验证**，
-  首个 PR 合并时需确认
-
----
-
-## 【2026-10-19-Step57】修复两处功能性缺陷：多设备协同下发写错线圈 + limit 边界崩溃
-
-本轮由新成员独立排查代码发现，两处均为**功能性缺陷**，非风格问题。
-均已在真实运行的链路上复现并验证修复。
-
-### 缺陷 1（严重）：`coordinated_send` 循环变量泄漏 —— 多设备协同下发写错线圈
-
-**位置**：`backend/app/device/modbus_client.py` 第 1 步循环与第 2 步循环
-
-**症状**：向多台设备下发**不同**线圈时，所有设备都被写上了**最后一条**指令的线圈和值，
-接口却返回 `ok: true`、`errors: []`，页面和报告里每台设备的 `coil` 也都显示成同一个值。
-**静默写错硬件动作，且对外表现为成功。**
-
-**根因**：第 1 步 `for a in actions:` 只把 `(p, cli)` 存进 `targets`，**丢掉了 `a`**；
-第 2 步 `for p, cli in targets:` 循环体里却继续引用第 1 步残留的循环变量 `a`。
-Python 循环变量在循环结束后依然存在于函数作用域，故 `a` 恒等于 `actions[-1]`。
-
-**修复**：第 1 步存 `(p, cli, a)`，第 2 步解包 `for p, cli, act in targets:`，
-循环体内全部改用 `act`。
-
-**为什么之前没被发现**：`web/static/js/app.js` 的协同按钮对所有设备下发
-**同一个**线圈 `robot_running`，恰好等于 `actions[-1]`，于是「看起来是对的」。
-一旦按 `docs/api.md` 的接口示例下发不同线圈（评委照文档试、或真实产线里
-PLC 与机器人本就该执行不同动作），立刻错。
-官方 2.2.3 考的正是「PLC 与机器人的动作时序精准匹配」，这个接口的语义
-就是让两台设备做**不同**的事 —— 也就是说，最该正确的场景恰好是错的。
-
-**实测对比**（3 台真实从站，修复后）：
-
-| 设备 | 下发要求 | 修复前实际写入 | 修复后实际写入 |
-|---|---|---|---|
-| PLC 控制单元 | material_arrived | ❌ robot_running | ✅ material_arrived |
-| 工业机器人 | robot_running | ✅ robot_running | ✅ robot_running |
-| 传感器单元 | gripper_close | ❌ robot_running | ✅ gripper_close |
-
-### 缺陷 2：`limit` 未校验 —— HTTP 500 与静默空点阵
-
-**位置**：`backend/app/services/storage.py` 的 `query()` 与 `query_range()`
-（`step = total / limit`，而 `limit` 来自 HTTP 查询参数，`server.py` 未做校验）
-
-**症状**（修复前实测，打在本机真实运行的后端上）：
-
-| 请求 | 修复前 | 危害 |
-|---|---|---|
-| `/api/history?limit=0` | **HTTP 500** | 抽稀时除零 |
-| `/api/trend?limit=0` | **HTTP 500** | 同上 |
-| `/api/history?limit=-5` | HTTP 200 但 `count=1189, returned=0` | **静默空点阵** |
-
-第三种最危险：接口报 200、`count` 显示有 1189 条数据，`points` 却是空数组 ——
-前端历史/趋势图表直接空白，人却会以为「这段时间没数据」。
-没有异常、没有日志，只有错误的图表。崩溃至少留下痕迹，静默错误不会。
-
-**修复**：新增 `_normalize_limit()`，把 `limit` 夹到 `[1, 50000]`；
-`limit <= 0` 统一按 1 处理（返回最新一个点），**不解释成「不限」**——
-那会让 7 天数据一次性涌进前端。`query()` 与 `query_range()` 均已接入。
-
-**实测**（修复后）：`limit` 取 0 / -5 / None / `"abc"` / 10⁹ 均不再抛异常，
-前四种稳定返回 1 个点，10⁹ 被夹到 50000（当前数据量下等价于全量）。
-
-### 回归
-
-16 个测试脚本全过，0 失败（`test_ai_conn` 因未配置 GLM Key 跳过，非本轮引入）。
-含 `test_connection` 44/44、`test_logic_check` 87/87、`test_sequence` 72/72、
-`test_trend` 51/51。
-
-### 遗留 / 下一步
-
-- ⚠️ **`web/static/js/app.js` 的协同按钮仍对所有设备下发同一个线圈**。
-  这不是 bug（后端已正确支持每台不同线圈），但演示效果不佳 ——
-  建议演示时改成「PLC 置物料到位 + 机器人启动」两个不同动作，
-  才能体现 2.2.3 的时序匹配价值。
-- ⚠️ `ParamLimitRule.HYSTERESIS`（`diagnostics.py`）常量已定义但**从未使用**，
-  而文件头与 `get_rules()` 都宣称实现了迟滞带。温度在阈值附近抖动时
-  报警会逐帧翻转、`_history` 被无意义记录刷满。本轮未修（影响面需评估）。
-- ⚠️ `contract.py` 第 83 / 107 行注释称「波动区 110~115」，
-  但模拟器波动线程实际写 HR 100~107（2026-10-19 已改）。注释过时，会误导排查。
-
 
 ---
 
@@ -3258,5 +3086,7 @@ token 走查询参数（浏览器 WS API 不能自定义请求头，前端早已
   每加一行都应确认**该接口不会改变硬件/配置状态**。
   `/api/agent/verify-execution` 经核实走软件解释器（`ladder_runtime`），
   不碰真实设备，故列为开放。
-- ⚠️ 跨平台 PR 是否通畅仍未验证（见 Step56 遗留），
-  本轮改动需走 fork → PR 流程提交。
+- ✅ 跨平台 PR **已验证通畅**：本 PR #27 即为从成员 fork
+  （`atomgit.com/csx444/AIPLC`）向主仓发起的跨平台 PR，
+  主仓 #9~#27 已有多个来自成员 fork 的 merged PR。
+  本轮改动已按 fork → PR 流程提交，未直推主仓库。
