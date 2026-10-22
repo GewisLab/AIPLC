@@ -714,15 +714,69 @@ def main() -> int:
     # 真实实现的 resolve 是 keyword-only 回调，不 pop 掉的话
     # 它会被当成底层 write_coil 的实参传下去（TypeError），
     # 或者更糟：静默不生效，让测试以为走通了新路径。
+    # 【2026-10-22 review 加固 —— 必须按「函数粒度」校验，不能按文件粒度】
+    #
+    # 原来这里是**文件级**检查：只要文件里任意位置出现过 "resolve" 就算通过。
+    # 这在「一个文件只有一个 _timed 桩」时碰巧管用，
+    # 但一旦某个文件定义了**多个** _timed 桩，
+    # 其中一个同步了、另一个没同步，文件级检查就完全无感 ——
+    # 而没同步的那个桩一旦收到 resolve=，
+    # 会把它当普通关键字参数**透传给底层 write_coil(...)** → TypeError。
+    #
+    # 也就是说：文件级检查给出的「所有桩都已同步」这个绿色结论，
+    # **强于它实际校验的内容** —— 名字声称的保证 > 实际校验。
+    # 这与本批反复强调的「断言空跑通过」是同一类问题。
+    #
+    # 修法：用 ast 解析每个文件，**逐个**取出所有 def _timed 的函数体，
+    # 对每个函数单独断言它 pop 了 resolve / on_send、且支持 isinstance(fn, str)。
+    import ast as _ast
+
+    def _collect_timed_stubs(path):
+        """用 ast 取出该文件里所有 def _timed 的函数体源码。
+
+        返回 [(行号, 源码), ...]；不是函数定义（如字符串里出现的
+        "def _timed("）不会被误判为桩。
+        """
+        try:
+            tree = _ast.parse(io.open(path, encoding="utf-8").read())
+        except SyntaxError:
+            return []
+        out = []
+        for node in _ast.walk(tree):
+            if not isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                continue
+            if node.name != "_timed":
+                continue
+            body_src = _ast.get_source_segment(
+                io.open(path, encoding="utf-8").read(), node) or ""
+            out.append((node.lineno, body_src))
+        return out
+
     stale_resolve = []
+    stale_onsend = []
+    stale_isinstance = []
+    stub_total = 0
     for f in sorted(glob.glob(_os.path.join(tests_dir, "test_*.py"))):
-        src2 = io.open(f, encoding="utf-8").read()
-        if "def _timed(" not in src2:
-            continue
-        if "resolve" not in src2:
-            stale_resolve.append(_os.path.basename(f))
-    check("所有测试桩都已同步 resolve 回调契约",
+        base = _os.path.basename(f)
+        for lineno, body in _collect_timed_stubs(f):
+            stub_total += 1
+            tag = f"{base}:{lineno}"
+            # 每个桩都必须自己 pop resolve —— 不能靠同文件别的桩
+            if "pop('resolve'" not in body and 'pop("resolve"' not in body:
+                stale_resolve.append(tag)
+            if "pop('on_send'" not in body and 'pop("on_send"' not in body:
+                stale_onsend.append(tag)
+            if "isinstance(fn, str)" not in body:
+                stale_isinstance.append(tag)
+    check(f"所有测试桩都已同步 resolve 回调契约（逐个桩检查，共 {stub_total} 个）",
           not stale_resolve, "未同步: " + ", ".join(stale_resolve))
+    check(f"所有测试桩都已同步 on_send 回调契约（逐个桩检查，共 {stub_total} 个）",
+          not stale_onsend, "未同步: " + ", ".join(stale_onsend))
+    check(f"所有测试桩都支持「按方法名分发」（逐个桩检查，共 {stub_total} 个）",
+          not stale_isinstance, "未同步: " + ", ".join(stale_isinstance))
+    # 反向对照：确实扫到了桩（否则上面三条全是空跑通过）
+    check(f"确实扫到了测试桩（否则逐桩检查是空跑）",
+          stub_total > 0, f"扫到 {stub_total} 个 _timed 桩")
 
     # --------------------------------------------------------
     print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
