@@ -80,15 +80,23 @@ class FakeClient:
         两种都支持，桩才不会被实现细节绑死。
         """
 
+        # 【2026-10-22 H4 修正】还要 pop掉 on_send 回调 ——
+        # 真实实现里 on_send 是**可选回调**，在**锁内、紧邻实际调用之前**触发。
+        # 桩不 pop 的话，write_coil 会收到意料外的 on_send 关键字参数
+        # → TypeError: write_coil() got an unexpected keyword argument 'on_send'
+        #
         # 【2026-10-22 review 加固】resolve 也要支持 ——
         # 真实实现里它是 keyword-only 的「锁内参数解析」回调：
         # 调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
         # 桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+        on_send = kw.pop('on_send', None)
         resolve = kw.pop('resolve', None)
         if resolve is not None:
             extra = resolve()
             if extra:
                 kw.update(extra)
+        if on_send is not None:
+            on_send()
         if isinstance(fn, str):
             getattr(self._client, fn)(**kw)
         else:
