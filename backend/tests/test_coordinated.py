@@ -87,6 +87,9 @@ def build_manager(actions, profiles):
     """构造一个只保留 coordinated_send 所需部分的 DeviceManager。"""
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)   # 绕过 __init__ 的真实连接
     mgr._lock = __import__("threading").Lock()
+    # 【2026-10-22】L2 加固引入的独立 _stats_lock，
+    # 手工构造 DeviceManager 的桩必须补上。
+    mgr._stats_lock = __import__("threading").Lock()
     mgr._stats = {
         "connect_ok": 0, "connect_fail": 0,
         "coordinated_total": 0, "timing_errors": [],

@@ -87,6 +87,10 @@ def run_coordinated(actions, profiles, clients):
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)
     import threading
     mgr._lock = threading.Lock()
+    # 【2026-10-22】L2 加固引入了独立的 _stats_lock，
+    # 手工构造 DeviceManager 的桩必须补上，否则 coordinated_send
+    # 在更新统计时会 AttributeError。
+    mgr._stats_lock = threading.Lock()
     mgr._stats = {"connect_ok": 0, "connect_fail": 0,
                   "coordinated_total": 0, "timing_errors": []}
     mgr._clients = {}
@@ -182,6 +186,8 @@ def main() -> int:
     st = mc.DeviceManager.__new__(mc.DeviceManager)
     import threading
     st._lock = threading.Lock()
+    # 【2026-10-22】L2 加固引入的独立 _stats_lock
+    st._stats_lock = threading.Lock()
     st._stats = {"connect_ok": 1, "connect_fail": 0,
                  "coordinated_total": 1, "timing_errors": [0.2, 0.3]}
     gs = st.get_stats()

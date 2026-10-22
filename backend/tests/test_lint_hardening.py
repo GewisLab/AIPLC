@@ -115,6 +115,9 @@ console.log(JSON.stringify({
     print("\n--- L2：并发更新统计不丢计数 ---")
     mgr2 = mc.DeviceManager.__new__(mc.DeviceManager)
     mgr2._lock = threading.Lock()
+    # 【2026-10-22】L2 加固引入的独立 _stats_lock，
+    # 手工构造 DeviceManager 的桩必须补上。
+    mgr2._stats_lock = threading.Lock()
     mgr2._stats_lock = threading.Lock()
     mgr2._stats = {"connect_ok": 0, "connect_fail": 0,
                    "coordinated_total": 0, "timing_errors": []}
@@ -153,6 +156,9 @@ console.log(JSON.stringify({
     print("\n--- L2：get_stats 取快照不读到中间态 ---")
     st = mc.DeviceManager.__new__(mc.DeviceManager)
     st._lock = threading.Lock()
+    # 【2026-10-22】L2 加固引入的独立 _stats_lock，
+    # 手工构造 DeviceManager 的桩必须补上。
+    st._stats_lock = threading.Lock()
     st._stats_lock = threading.Lock()
     st._stats = {"connect_ok": 5, "connect_fail": 2,
                  "coordinated_total": 3, "timing_errors": [0.1, 0.2, 0.3]}
