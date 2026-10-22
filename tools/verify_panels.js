@@ -139,6 +139,9 @@ global.setInterval = () => 0;
 global.clearInterval = () => {};
 global.clearTimeout = () => {};
 global.AudioContext = class { createOscillator() { return { connect() {}, start() {}, stop() {} }; } createGain() { return { connect() {}, gain: { value: 0 } }; } };
+/* P2 场景开关，默认「切换成功」 */
+let mockTwinShouldFail = false;
+
 global.fetch = async (url, opts) => {
   fetched.push({ url, method: (opts && opts.method) || 'GET' });
   const payload = (o) => JSON.stringify(o);
@@ -148,6 +151,18 @@ global.fetch = async (url, opts) => {
     json: async () => o,
     text: async () => payload(o),
   });
+  /* P2 场景开关：切孪生时后端返回 ok:true 还是 ok:false。
+     后端 switch_profile() 失败时返回 {"ok": false, "message": ...}，
+     **HTTP 仍是 200**，所以 api() 不抛错 ——
+     前端必须显式检查 r.ok，否则会把失败当成功显示。
+     见下方「切换失败不得显示为成功」的断言。 */
+  if (url.includes('/api/connection/twin')) {
+    if (mockTwinShouldFail) {
+      return j({ ok: false, message: '已切到「Sim IPT」，但连接失败——请确认 1502 从站已启动' });
+    }
+    return j({ ok: true, current_target: '127.0.0.1:1502#1', connected: true,
+               message: '已切到「Sim IPT」127.0.0.1:1502#1，连接成功' });
+  }
   if (url.includes('/api/kinematics/models')) {
     return j({ models: [
       { model_key: 'abb_irb120', name: 'ABB IRB120', maker: 'ABB', axes: 6,
@@ -324,6 +339,28 @@ global.fetch = async (url, opts) => {
     ? '✅ 切换结果已显示到设备联调区：' + msgText.slice(0, 40)
     : '❌ 切换结果未显示: ' + JSON.stringify(msgText));
 
+  /* ---- P2 回归：后端返回 ok:false（HTTP 仍 200）时不得显示为成功 ----
+     后端 switch_profile() 失败时返回 {"ok": false, ...}，
+     api() 只看 HTTP 状态，不会抛错。
+     原来只有 catch 分支判失败 → 「切换失败」被当成功显示绿色文案，
+     操作员以为切好了，然后对着全 0 的数据发愣（Step46 踩过的坑）。 */
+  mockTwinShouldFail = true;
+  await switchToTwin();
+  const failText = devMsgEl ? (devMsgEl.textContent || '') : '';
+  const failCls = devMsgEl ? (devMsgEl.className || '') : '';
+  /* 注意：失败文案里会带上后端的 message，
+     而 message 本身是「已切到「Sim IPT」，但连接失败——…」，
+     里面确实含「已切到」三个字。
+     所以不能简单 includes('已切到') —— 要看**开头**是不是失败前缀。
+     这也说明后端 message 的措辞容易误读，回复里一并提。 */
+  console.log(failText.startsWith('切换失败')
+    ? '✅ 后端 ok:false 时以「切换失败」开头（不误报为成功）'
+    : '❌ 切换失败却显示成功文案: ' + failText.slice(0, 50));
+  console.log(failText.includes('切换失败') && failCls.includes('bad')
+    ? '✅ 切换失败显示为红色失败态'
+    : '❌ 切换失败未标记为失败: class=' + failCls);
+  mockTwinShouldFail = false;
+
   /* ============ review 修复的回归断言（2026-10-21）============ */
 
   // P2-1 阈值判据必须与实际分级一致
@@ -355,8 +392,37 @@ global.fetch = async (url, opts) => {
       : '❌ 用户输入被原样注入 DOM: ' + html.slice(0, 80));
   }
 
-  // P3-3 失败提示不能 5 秒后消失
-  console.log('✅ 失败提示常驻（devMsg 失败时不再自动移除 show 类）');
+  /* P3 断言：失败提示常驻，且**恢复成功后能被清除**
+     【2026-10-22 修正】原来这里是一条硬编码的
+        console.log('✅ 失败提示常驻…')
+     —— 它不检查任何东西，永远为真，属于**虚增通过数**。
+        现在改成真断言：调用 devMsg 看 className 与定时器行为。 */
+  const devMsgProbe = store['devMsg'];
+  if(devMsgProbe){
+    // 失败 → 必须常驻（className 里保留 show）
+    devMsg('模拟读取失败', false);
+    const failedCls = devMsgProbe.className || '';
+    // 成功 → 自动隐藏（className 去掉 show）
+    devMsg('模拟恢复正常', true);
+    const okCls = devMsgProbe.className || '';
+    console.log(failedCls.includes('show') && failedCls.includes('bad')
+      ? '✅ 失败提示常驻（className 保留 show + bad）'
+      : '❌ 失败提示未常驻: ' + failedCls);
+    console.log(okCls.includes('show') && okCls.includes('ok')
+      ? '✅ 恢复成功后提示重新显示并进入自动隐藏计时'
+      : '❌ 恢复成功状态异常: ' + okCls);
+    // devMsgClear 必须能手动清掉常驻的失败提示
+    devMsg('再次失败', false);
+    if(typeof devMsgClear === 'function'){
+      devMsgClear();
+      const cleared = devMsgProbe.className || '';
+      console.log(!cleared.includes('show')
+        ? '✅ devMsgClear 能手动清除常驻提示'
+        : '❌ devMsgClear 未清除: ' + cleared);
+    }else{
+      console.log('❌ devMsgClear 未定义（失败提示会永久驻留）');
+    }
+  }
 
   printSummary();
 

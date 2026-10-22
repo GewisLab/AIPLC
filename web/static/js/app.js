@@ -569,10 +569,28 @@ function devMsg(text, ok) {
      但**失败消息不能消失** ——
      「设备状态读取失败」这种提示如果 5 秒后就没了，
      操作员根本没看见，却以为设备是正常的。
-     失败消息必须常驻，直到下一次成功或用户重新操作。 */
+
+     【P3 修正 2026-10-22】上一版只做到「失败常驻」，
+     但漏了清除时机：设备恢复后没有任何路径把它换掉，
+     红色告警会**永久驻留** —— 操作员看到的是
+     「设备读取失败」但设备其实已经好了。
+
+     现在把清除时机交给调用方显式处理：
+       - 下一次成功调用 devMsg(..., true) 时会覆盖它并自动隐藏
+         （所有轮询路径 loadDevices 每 5 秒都会调，所以能自愈）
+       - 提供 devMsgClear() 供手动关闭 */
   if(ok){
     devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
   }
+}
+
+/* 手动清除设备联调提示（失败常驻后给用户一个关闭入口） */
+function devMsgClear() {
+  const el = document.getElementById('devMsg');
+  if (!el) return;
+  clearTimeout(devMsg._t);
+  el.className = 'dev-msg';
+  el.textContent = '';
 }
 
 //设备档案 id 可能含中文（历史数据），拼接前要编码
@@ -1881,11 +1899,24 @@ function renderConsistencyResult(r){
 
   /* 全部校验项都读不到值 → 十有八九是「连错从站」。
      这个坑踩过很多次：面板显示全 0，却不是代码问题。
-     明确提示操作员切档案，比让他对着 0 发呆有用得多。 */
+     明确提示操作员切档案，比让他对着 0 发呆有用得多。
+
+     【P3 修正 2026-10-22】原来的判据只认 null/undefined，
+     但注释描述的症状是「读到全 0」—— 这两者对不上：
+       - 连错从站且读失败 → _read_back 返回 None      （原判据能认）
+       - 连上了但寄存器为空 → 读回 0 / False / 0.0   （原判据认不出）
+     Step46 实测现场现象是后者，所以原来这条提示**从来没触发过**。
+
+     现在两种都认：null/undefined 视为「读不到」，
+     0 / false / '' 视为「读到但全空」——
+     因为写后读回的探测值一定不为 0（探测值是特意挑的非零值），
+     读回 0 本身就说明信号没通。*/
   if(total > 0 && passed === 0 && (r.checks || []).length){
-    const allNull = (r.checks || []).every(c => c.expected === null || c.expected === undefined
-      || c.actual === null || c.actual === undefined);
-    if(allNull){
+    const isBlank = (v) => v === null || v === undefined
+                         || v === 0 || v === false || v === '';
+    const allBlank = (r.checks || []).every(c =>
+      isBlank(c.expected) || isBlank(c.actual));
+    if(allBlank){
       cvSetText('cvWarn',
         '所有信号都读不到值 —— 多半是当前激活的设备档案与实际连接的从站不是同一个'
         + '（数字孪生产线走 1502，自研模拟器走 502，连错时读到的就是全 0）。'
@@ -2041,7 +2072,9 @@ async function loadKinematicsModels(){
       }
     }
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】e.message 未转义 ——
+       这是上一轮 XSS 修复的**未覆盖变体**（新增面板时漏掉的两处）。 */
+    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2067,7 +2100,8 @@ async function loadOptimizeMethods(){
     html += '</tbody></table></div><div class="cv-note">' + (m.note ?? '') + '</div>';
     if(box) box.innerHTML = html;
   }catch(e){
-    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + e.message + '</div>';
+    /* 【P3 修正 2026-10-22】同上，未转义的 e.message */
+    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + esc(e.message) + '</div>';
   }
 }
 
@@ -2174,22 +2208,25 @@ function renderTrajectoryResult(r){
 function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
   const el = document.getElementById(id);
   if(!el) return;
-  let cls = '', text = '正常';
+  /* 【P3 修正 2026-10-22】原来这里有个 cls 变量，
+     在三个分支里分别赋值成 'src-tag derived' / 'src-tag modeled'，
+     但**从头到尾没被读过** —— 函数末尾是 el.className = 'src-tag'，
+     直接覆盖掉了。所以它是死代码，还会误导读代码的人以为
+     徽标是靠 class 区分等级的（其实靠的是内联 style）。
+     已删除。 */
+  let text = '正常';
 
   if(critHigh !== null && critHigh !== undefined && value >= critHigh){
-    cls = 'src-tag derived';  // 用暖色底表示紧急
     text = '紧急 ≥' + critHigh + unit;
     el.style.background = 'var(--danger-light)';
     el.style.color = 'var(--danger)';
     el.style.borderColor = '#fca5a5';
   }else if(warnHigh !== null && warnHigh !== undefined && value >= warnHigh){
-    cls = 'src-tag derived';
     text = '警告 ≥' + warnHigh + unit;
     el.style.background = '#fef3c7';
     el.style.color = 'var(--warn)';
     el.style.borderColor = '#fcd34d';
   }else if(hintHigh !== null && hintHigh !== undefined && value >= hintHigh){
-    cls = 'src-tag modeled';
     text = '提示 ≥' + hintHigh + unit;
     el.style.background = 'var(--primary-light)';
     el.style.color = 'var(--primary)';
@@ -2228,12 +2265,18 @@ async function switchToTwin(){
   devMsg('正在切换到数字孪生（1502）…', true);
   try{
     const r = await api('/api/connection/twin', 'POST', {});
-    const target = (r && r.current_target) || '1502';
-    devMsg('已切到数字孪生产线：' + target
-    const r = await api('/api/connection/twin', 'POST', {});
+    /* 【P2 修复 2026-10-22】后端 switch_profile() 失败时返回
+         {"ok": false, "message": "...但连接失败..."}，**HTTP 状态仍是 200**，
+       所以 api() 不会抛错 —— 原来只有 catch 分支判失败，
+       结果「切换失败」被当成成功，显示绿色「已切到」。
+
+       这是最坏的一种错：操作员以为切好了，然后对着全 0 的数据发愣
+       （Step46 踩过的坑）。所以必须显式检查 r.ok。 */
     if(!(r && r.ok)){
-      devMsg('切换失败：' + ((r && r.message) || '未连上 1502，请确认 Sim IPT 已启动'), false);
-      addLog('切换数字孪生失败：' + ((r && r.message) || '未连上 1502'), false);
+      const why = (r && (r.message || r.error))
+               || '未连上 1502，请确认 Sim IPT 已启动';
+      devMsg('切换失败：' + why, false);
+      addLog('切换数字孪生失败：' + why, false);
       return;
     }
     const target = (r && r.current_target) || '1502';
