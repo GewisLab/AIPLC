@@ -104,6 +104,18 @@ class ConcurrencyDetector:
         self.guard = threading.Lock()
         self.calls = 0
         self.violations = 0
+        # 【2026-10-22 review 加固 —— 区分「生命周期操作」与「读取」】
+        #
+        # 原来只有一个 `calls`，统计的是**所有**底层调用
+        # （read_holding_registers / write_coil / connect / close 都算）。
+        # 于是「确实发生了多次切档」这种断言若用 `calls` 计数，
+        # 就会被**读取**推高 —— 场景 2 有 2 个 reader 线程每 2ms 读一次，
+        # 1.2 秒就是几百次，切档一次没发生也照样满足 `calls > 10`。
+        # 这就是「断言空跑通过」。
+        #
+        # 现在分开统计：lifecycle_calls 只记 connect/close/write_coil
+        # （切档必然触发它们），读取不计入。
+        self.lifecycle_calls = 0
         # 【2026-10-22 review 修正 —— 按「客户端实例」分组统计】
         # 原来是一个全局计数器，于是**不同 socket 实例**的并行也算违规。
         # 但 pymodbus 的线程安全约束是「**同一个** socket 不能被两个线程同时碰」，
@@ -122,10 +134,18 @@ class ConcurrencyDetector:
         # 桩在写的时候读它当前的 _profile。
         self.owner = None
 
-    def enter(self, inst=None):
+    def enter(self, inst=None, kind="read"):
+        """kind: "read" | "lifecycle"。
+
+        "lifecycle" 用于 connect / close / write_coil ——
+        这些是**切档**必然触发的动作；
+        "read" 是采集线程的读，不应被算进「切档次数」。
+        """
         with self.guard:
             self.active += 1
             self.calls += 1
+            if kind == "lifecycle":
+                self.lifecycle_calls += 1
             key = id(inst) if inst is not None else 0
             cur = self._per_instance.get(key, 0) + 1
             self._per_instance[key] = cur
@@ -184,13 +204,13 @@ class FakePymodbus:
 
     def connect(self):
         self._check_alive()
-        self.det.enter(self)
+        self.det.enter(self, kind="lifecycle")
         time.sleep(0.002)          # 模拟握手耗时，放大并发窗口
         self.det.leave(self)
         return True
 
     def close(self):
-        self.det.enter(self)
+        self.det.enter(self, kind="lifecycle")
         time.sleep(0.002)          # 模拟关闭耗时
         self.det.leave(self)
         self.closed = True
@@ -209,7 +229,7 @@ class FakePymodbus:
 
     def write_coil(self, **kw):
         self._check_alive()
-        self.det.enter(self)
+        self.det.enter(self, kind="lifecycle")
         time.sleep(0.003)
         self.det.leave(self)
         # 【2026-10-22 review 加固】记录「写到了哪个地址」与
@@ -383,8 +403,23 @@ def main() -> int:
           not errs2, str(errs2[:2]))
     check(f"生命周期操作与读操作互斥（max_concurrent={det2.max_concurrent}）",
           det2.max_concurrent == 1, f"violations={det2.violations}")
+    # 【2026-10-22 review 加固 —— 切档次数不能用 det2.calls 计数】
+    #
+    # 原来用 `det2.calls > 10` 判断「确实发生了多次切档」。
+    # 但 `calls` 统计的是**所有**底层调用，**读取也算** ——
+    # 场景 2 有 2 个 reader 线程每 2ms 读一次，1.2 秒就是几百次。
+    # 于是切档一次没发生，`calls` 也早就 > 10 了 → **空跑通过**。
+    #
+    # 现在改用 `lifecycle_calls`（只统计 connect/close/write_coil，
+    # 这些是切档必然触发的动作，读取不计入）。
     check("确实发生了多次切档（否则这个场景等于没测）",
-          det2.calls > 10, f"底层调用 {det2.calls} 次")
+          det2.lifecycle_calls > 10,
+          f"生命周期操作 {det2.lifecycle_calls} 次（总底层调用 {det2.calls} 次）")
+    # 反向对照：读取次数应当**远多于**生命周期操作 ——
+    # 这两条一起看，才能证明「切档计数没有被读取推高」。
+    check("读取未被计入切档计数（两者确实在分开统计）",
+          det2.calls > det2.lifecycle_calls,
+          f"总调用 {det2.calls} vs 生命周期 {det2.lifecycle_calls}")
 
     # --------------------------------------------------------
     print("\n--- 场景 3：锁必须可重入（switch_profile 内部嵌套调用）---")
@@ -448,14 +483,29 @@ def main() -> int:
     cli3b = make_client(det3b)
     stop3b = threading.Event()
 
+    # 【2026-10-22 review 加固 —— 探针不能把异常全吞了】
+    #
+    # 原来探针是 `except Exception: pass`，
+    # 于是「读取全部失败」与「读取成功」在这个探针里**长得一模一样**。
+    # 如果每次读都抛 SocketClosedError（切档把旧客户端关掉了），
+    # 探针一次底层调用都没成功 → det3b.max_concurrent 恒为 1
+    # → 「切换与读取全程互斥」这条断言**假绿**：
+    # 它证明的只是「没人并发」，而不是「读和切换互斥」。
+    #
+    # 修法：分别统计**成功读取次数**与**异常次数**，
+    # 并断言成功读取 > 0 —— 没有成功的读，互斥就无从谈起。
+    probe_ok3b = [0]
+    probe_err3b: list[str] = []
+
     def probe():
         """在切换进行时反复尝试读，检测是否与生命周期操作重叠。"""
         while not stop3b.is_set():
             try:
                 cli3b._timed('read_holding_registers',
                              address=0, count=8, device_id=1)
-            except Exception:      # noqa: BLE001
-                pass
+                probe_ok3b[0] += 1
+            except Exception as e:      # noqa: BLE001
+                probe_err3b.append(f"{type(e).__name__}: {e}")
 
     # 【2026-10-22 review 修正】原来这里把异常全吞了（except Exception: pass），
     # 却**没有校验切档是否真的发生过** ——
@@ -501,6 +551,14 @@ def main() -> int:
     # 只是因为一次都没调。
     check("确实发生了底层调用（否则互斥断言是空跑）",
           det3b.calls > 0, f"底层调用 {det3b.calls} 次")
+    # 【2026-10-22 review 加固 —— 探针必须真的读到过东西】
+    # 只有「调用发生」还不够：调用可能是**全部抛异常**的。
+    # 没有一次成功的读，「互斥」证明的只是「没人并发」，是假绿。
+    check(f"探针确实成功读取过（成功 {probe_ok3b[0]} 次，"
+          f"异常 {len(probe_err3b)} 次）",
+          probe_ok3b[0] > 0,
+          "探针一次都没读成功 —— 互斥断言无法证明任何事: "
+          + str(probe_err3b[:2]))
 
     # --------------------------------------------------------
     print("\n--- 场景 4：锁是 RLock 而非 Lock ---")
@@ -914,6 +972,123 @@ def main() -> int:
           getattr(cli8._profile, "id", None) == "dev8",
           f"当前档案 {getattr(cli8._profile, 'id', None)}")
     print(f"    切档耗时 {switch_ms8:.0f}ms（含 {SLOW_CONNECT_S * 1000:.0f}ms 慢握手）")
+
+    # --------------------------------------------------------
+    # 【2026-10-22 review 加固 —— 场景 9】
+    # connect() 阶段二必须复核「目标是否已被 switch_profile 换掉」。
+    #
+    # 缺陷分支要求两个条件同时成立：
+    #   ① switch_profile 在 connect() 的阶段一（慢握手）期间完成换装；
+    #   ② 换装后的档案**连接失败**（connected=False）——
+    #      否则 _connected 为 True，connect() 走的是「已有连接，丢弃本次」
+    #      分支，测不到「把旧目标装回去」这个真正的缺陷。
+    #
+    # 于是：T1（旧档案）握手慢，T2（新档案）握手**立刻失败**。
+    # 时序：
+    #   t=0     connect() 阶段一：对 T1 慢握手（0.4 秒）
+    #   t=0.12  switch_profile(T2) → 握手立刻失败 → 换装完成
+    #           → _profile=T2，_client=T2 的坏客户端，_connected=False
+    #   t=0.4   connect() 阶段二：若不复核目标 →
+    #           _install_client(T1 的客户端, T1, ok) →
+    #           **_profile 指向 T2，_client 却是 T1 的** —— 错配！
+    print("\n--- 场景 9：connect() 阶段二必须复核目标 ---")
+    print("  握手期间目标被 switch_profile 换掉时，")
+    print("  旧目标的连接结果不得被装回去（否则档案与连接错配）。")
+    det9 = ConcurrencyDetector()
+    cli9 = make_client(det9)
+
+    SLOW_HANDSHAKE_S = 0.40    # T1 的慢握手（connect 阶段一）
+
+    class SlowHandshakePymodbus(FakePymodbus):
+        """T1 用的慢握手客户端 —— 让 connect() 的阶段一足够长。"""
+
+        def connect(self):
+            self._check_alive()
+            time.sleep(SLOW_HANDSHAKE_S)
+            self.det.enter(self, kind="lifecycle")
+            self.det.leave(self)
+            return True
+
+    class FailingPymodbus(FakePymodbus):
+        """T2 用的「连不上」客户端 —— 握手立刻失败。
+
+        这是关键：**switch_profile 换装后 connected=False**，
+        connect() 阶段二若只查 _connected（为 False）就会误装回 T1。
+        """
+
+        def connect(self):
+            self._check_alive()
+            self.det.enter(self, kind="lifecycle")
+            self.det.leave(self)
+            return False        # ← 立刻失败
+
+    # 按 host 分派：127.0.0.1 = T1（慢），127.0.0.2 = T2（失败）
+    def create9(host, port):
+        if host == "127.0.0.2":
+            return FailingPymodbus(det9)
+        return SlowHandshakePymodbus(det9)
+
+    cli9._create_client = create9
+
+    prof9_old = FakeProfile("dev9-old", "旧档案", "robot")
+    prof9_old.host = "127.0.0.1"
+    prof9_old.port = 502
+    prof9_old.slave_id = 1
+    prof9_new = FakeProfile("dev9-new", "新档案", "robot")
+    prof9_new.host = "127.0.0.2"      # ← 不同的目标
+    prof9_new.port = 503
+    prof9_new.slave_id = 2
+    cli9._profile = prof9_old
+    cli9._connected = False           # 让 connect() 真的走连接流程
+    cli9._connected_target = ""
+
+    connect_result9: list = []
+
+    def do_connect9():
+        try:
+            connect_result9.append(cli9.connect())
+        except Exception as e:      # noqa: BLE001
+            connect_result9.append(f"EXC:{e}")
+
+    t9c = threading.Thread(target=do_connect9, daemon=True)
+    t9c.start()
+    # 等 connect() 进入阶段一（慢握手已经开始）
+    time.sleep(SLOW_HANDSHAKE_S * 0.3)
+    # 在握手期间把目标换掉（且换装失败 → _connected 变 False）
+    cli9.switch_profile(prof9_new)
+    # 等 connect() 走完阶段二
+    t9c.join(timeout=5)
+    alive9 = join_all([t9c], 3, "场景 9 connect 线程")
+
+    check("场景 9 connect 线程正常退出（否则死锁会被统计成 PASS）",
+          alive9, "connect 线程 join 超时后仍存活")
+    check("connect() 返回了结果（没有异常卡住）",
+          bool(connect_result9), "connect 没有返回任何结果")
+
+    # ── 前置条件断言：竞态必须真的发生了，否则下面全是空跑 ──
+    check("前置：档案已被换成 T2（switch_profile 确实执行了）",
+          getattr(cli9._profile, "id", None) == "dev9-new",
+          f"当前档案 {getattr(cli9._profile, 'id', None)}")
+    check("前置：T2 握手失败导致 _connected 为 False"
+          "（否则 connect 走的是「已有连接」分支，测不到缺陷）",
+          cli9._connected is False,
+          f"_connected={cli9._connected}")
+
+    # ── 核心断言：档案与连接必须同源 ──
+    tgt9 = cli9._connected_target
+    expect9 = f"{prof9_new.host}:{prof9_new.port}#{prof9_new.slave_id}"
+    check("连接目标与当前档案一致（档案与连接未错配）",
+          tgt9 == expect9,
+          f"连接目标 {tgt9}，档案期望 {expect9}")
+    check("连接的 host/port/slave_id 与当前档案一致",
+          (cli9._host, cli9._port, cli9._slave_id)
+          == (prof9_new.host, prof9_new.port, prof9_new.slave_id),
+          f"连接为 {cli9._host}:{cli9._port}#{cli9._slave_id}，"
+          f"档案为 {prof9_new.host}:{prof9_new.port}#{prof9_new.slave_id}")
+    # connect() 的返回值应当反映「当前目标没连上」而不是「我连上了」
+    check("connect() 未谎报成功（当前目标 T2 实际没连上）",
+          connect_result9 and connect_result9[0] is False,
+          f"connect() 返回 {connect_result9}")
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)

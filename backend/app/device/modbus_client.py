@@ -363,6 +363,37 @@ class ModbusDeviceClient:
 
         # ---------- 阶段二：锁内原子换装（快，微秒级）----------
         with self._lock:
+            # 【2026-10-22 review 加固 —— 必须复核「目标是否已被换掉」】
+            #
+            # 原来这里只查了 `self._connected`（是否已连上），
+            # 但**没查目标还是不是阶段一解析的那个**。
+            # 于是有这条竞态：
+            #
+            #   线程A: connect() → 锁外对 target=T1 握手（慢，最多 3 秒）
+            #   线程B: switch_profile(T2) → 锁内换装
+            #           → _profile=T2，_client=T2 的客户端
+            #   线程A: 阶段二拿到锁 → _connected 是 False（T2 连失败了）
+            #           → _install_client(T1 的客户端, T1, ok)
+            #
+            # 结果：**_profile 指向 T2，_client 却是 T1 的客户端** ——
+            # 档案与连接不匹配，正是 issue #8 要消灭的那类错配。
+            #
+            # 修法：阶段二在锁内**重新解析一次目标**，
+            # 与阶段一解析出的 target 比对；
+            # 不一致说明期间被 switch_profile 换掉了 → 丢弃本次结果。
+            current = self._resolve_target()
+            if current != target:
+                # 目标已被换掉 —— 丢弃本次连接结果，
+                # 不要把旧目标的客户端装回去。
+                try:
+                    new_client.close()
+                except Exception:
+                    pass
+                logger.info(
+                    "连接目标在握手期间已变为 %s:%s#%s，丢弃本次 %s:%s#%s 的连接结果",
+                    current[0], current[1], current[2],
+                    host, port, slave_id)
+                return self._connected
             if self._connected:
                 # 期间已有别的线程连上了 —— 丢弃本次结果，
                 # 不要把别人刚建好的连接换掉。
