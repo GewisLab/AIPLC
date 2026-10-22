@@ -103,13 +103,15 @@ def build_manager(actions, profiles):
     """构造一个只保留 coordinated_send 所需部分的 DeviceManager。"""
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)   # 绕过 __init__ 的真实连接
     mgr._lock = __import__("threading").Lock()
-    # 【2026-10-22】L2 加固引入的独立 _stats_lock，
-    # 手工构造 DeviceManager 的桩必须补上。
-    mgr._stats_lock = __import__("threading").Lock()
-    mgr._stats = {
-        "connect_ok": 0, "connect_fail": 0,
-        "coordinated_total": 0, "timing_errors": [],
-    }
+    # 【2026-10-22 review 修正 —— 不再手动补 _stats_lock / _stats】
+    # 原来这里必须手写 _stats_lock 与 _stats，
+    # 因为生产代码的 coordinated_send / get_stats 会无条件用到它们，
+    # 桩漏补就 AttributeError 直接崩。
+    #
+    # 但那只是把「现在崩」推迟到「生产代码下次加属性又崩」，
+    # 而且崩在**用例之外**，整个测试文件挂掉、很难定位。
+    # 现在生产代码用 __getattr__ 惰性补齐（见 DeviceManager.__getattr__），
+    # 桩**故意不补** —— 顺带充当这条兜底机制的守护测试。
     mgr._clients = {}
 
     # 打桩 profile_store.get
