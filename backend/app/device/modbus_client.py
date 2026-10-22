@@ -28,6 +28,7 @@ Modbus 设备通信层—— 封装 pymodbus，支持多设备并发
   5. 统计每次操作的耗时，用于验证大赛的三个性能指标
 """
 
+import functools
 import logging
 import threading
 import time
@@ -40,7 +41,7 @@ from backend.app.device.device_profile import (
     ROLE_ROBOT,
     DeviceProfile,
     describe_profiles,
-    profile_store,
+    profile_store
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,33 @@ logger = logging.getLogger(__name__)
 
 class ModbusError(Exception):
     """Modbus 通信异常（连接失败、从站返回异常等）。"""
+
+
+def _profile_atomic(fn):
+    """让「档案派生」的读/写整体原子化。
+
+    【为什么需要 —— 2026-10-22 review 修正】
+    switch_profile 会**同时**换掉三样东西：
+        self._profile（地址表 / 字节序）
+        self._slave_id（站号）
+        self._client（底层连接）
+
+    而 _timed 是在**锁内**解析 self._client 的。
+    如果地址、字节序这些**档案派生的值**在锁外算好再传进去，
+    就可能出现「拿着**旧地址**去访问**新连接**」：
+    读回来的寄存器是按新地址表的语义解释的，
+    而解码用的偏移量是按旧地址表算的 —— **静默读到错数据**。
+
+    所以这类方法必须**整体持锁**：从算地址到解出数据，
+    用的都是同一时刻的同一套档案值。
+
+    锁是 RLock，内部再调 _timed / connect 不会自死锁。
+    """
+    @functools.wraps(fn)
+    def _wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return _wrapper
 
 
 class ModbusDeviceClient:
@@ -393,19 +421,41 @@ class ModbusDeviceClient:
 
         keyword-only 参数（放在 `*args` 之后）——
         不会混进 **kwargs，不会被透传给底层 write_coil。
+
+        【issue #8 · 修正 2026-10-22 —— 计时与站号都在锁内】
+        ① **t0 移进锁内**：原来 t0 在锁外采样，
+           等锁的时间被算进 _latencies —— 那是**排队耗时**不是 I/O 耗时。
+           现在 t0 在锁内、紧邻实际调用前采样，与 on_send 同一口径。
+        ② **device_id 锁内自动填**：原来调用点写 `device_id=self._slave_id`，
+           而**实参在调用前求值** —— 那是锁外读的 _slave_id。
+           切档案时 _slave_id / _client / _profile 会一起变，
+           于是可能拿着**旧站号**去访问**新连接**。
+           现在调用点传 device_id=None（或干脆不传），
+           由 _timed 在锁内取当前的 self._slave_id。
         """
-        t0 = time.perf_counter()
+        t0 = None
         try:
             # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
             # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
             with self._lock:
                 # ⚠️ 必须在锁内解析：self._client 可能刚被 _rebuild_client 换掉
                 func = getattr(self._client, method_name)
+                # ⚠️ 站号也要在锁内取：调用方若写 device_id=self._slave_id，
+                # 那个实参是在**锁外**求值的 —— 切档瞬间会拿到旧站号。
+                # 传 None（或不传）时，这里用**当前**的 _slave_id。
+                if kwargs.get("device_id") is None:
+                    kwargs["device_id"] = self._slave_id
                 # 锁内、紧邻实际调用前 —— 这才是「报文真正发出」的时刻
                 if on_send is not None:
                     on_send()
+                # t0 同样在锁内采样：等锁的时间是**排队耗时**，
+                # 不该混进 I/O 耗时指标。
+                t0 = time.perf_counter()
                 result = func(*args, **kwargs)
         finally:
+            if t0 is None:
+                # 进锁前就出错了（getattr 失败等），没有有效的计时起点
+                t0 = time.perf_counter()
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self._latencies.append(elapsed_ms)
             # 只保留最近 200 条，防止内存无限增长
@@ -419,6 +469,7 @@ class ModbusDeviceClient:
 
     # ================= 读传感器 =================
 
+    @_profile_atomic
     def read_sensors(self) -> dict:
         """
         一次读取传感器与负载状态值（温度/电压/电流/负载率）。
@@ -468,7 +519,7 @@ class ModbusDeviceClient:
 
             rr = self._timed(
                 'read_holding_registers',
-                address=base_addr, count=span, device_id=self._slave_id)
+                address=base_addr, count=span)
             regs = rr.registers
             bo = self._byte_order()
             # ⚠️ 切片必须用**相对偏移**，不能直接用绝对地址。
@@ -493,13 +544,14 @@ class ModbusDeviceClient:
             try:
                 rr = self._timed(
                     'read_holding_registers',
-                    address=addr, count=2, device_id=self._slave_id)
+                    address=addr, count=2)
                 out[key] = round(
                     decode_real(rr.registers[:2], self._byte_order()), 2)
             except KeyError:
                 continue
         return out
 
+    @_profile_atomic
     def read_joints(self) -> dict:
         """
         读取机械臂六关节角度（HR 0~11）。
@@ -527,7 +579,7 @@ class ModbusDeviceClient:
         count = config.JOINT_COUNT * 2          # 6 关节 × 2 寄存器
         rr = self._timed(
             'read_holding_registers',
-            address=base, count=count, device_id=self._slave_id)
+            address=base, count=count)
         bo = self._byte_order()
 
         out: dict = {}
@@ -540,6 +592,7 @@ class ModbusDeviceClient:
         out["joints"] = angles
         return out
 
+    @_profile_atomic
     def read_motion(self) -> dict:
         """
         读取机械臂**原生**速度与加速度信号（HR 12~15）。
@@ -569,7 +622,7 @@ class ModbusDeviceClient:
         if addr_a == addr_v + 2:
             rr = self._timed(
                 'read_holding_registers',
-                address=addr_v, count=4, device_id=self._slave_id)
+                address=addr_v, count=4)
             regs = rr.registers
             bo = self._byte_order()
             vel = round(decode_real(regs[0:2], bo), 2)
@@ -577,10 +630,10 @@ class ModbusDeviceClient:
         else:
             rv = self._timed(
                 'read_holding_registers',
-                address=addr_v, count=2, device_id=self._slave_id)
+                address=addr_v, count=2)
             ra = self._timed(
                 'read_holding_registers',
-                address=addr_a, count=2, device_id=self._slave_id)
+                address=addr_a, count=2)
             bo = self._byte_order()
             vel = round(decode_real(rv.registers[:2], bo), 2)
             acc = round(decode_real(ra.registers[:2], bo), 2)
@@ -594,6 +647,7 @@ class ModbusDeviceClient:
 
     # ================= 读物料信号 =================
 
+    @_profile_atomic
     def read_material_arrived(self) -> bool:
         """
         读 Coil 0 物料到位信号。
@@ -605,8 +659,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
-            address=self._map("coils", "material_arrived"), count=1,
-            device_id=self._slave_id)
+            address=self._map("coils", "material_arrived"), count=1)
         return bool(rr.bits[0])
 
     # ================= 读寄存器 =================
@@ -629,9 +682,10 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_holding_registers',
-            address=address, count=1, device_id=self._slave_id)
+            address=address, count=1)
         return int(rr.registers[0])
 
+    @_profile_atomic
     def read_register_named(self, key: str) -> int:
         """
         按业务名读寄存器（走该设备的地址映射）。
@@ -657,9 +711,10 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
-            address=address, count=1, device_id=self._slave_id)
+            address=address, count=1)
         return bool(rr.bits[0])
 
+    @_profile_atomic
     def read_coil_named(self, key: str) -> bool:
         """
         按业务名读线圈（走该设备的地址映射）。
@@ -672,8 +727,7 @@ class ModbusDeviceClient:
 
         rr = self._timed(
             'read_coils',
-            address=self._map("coils", key), count=1,
-            device_id=self._slave_id)
+            address=self._map("coils", key), count=1)
         return bool(rr.bits[0])
 
     # ================= 写控制 =================
@@ -692,11 +746,12 @@ class ModbusDeviceClient:
 
         self._timed(
             'write_coil',
-            address=address, value=value, device_id=self._slave_id)
+            address=address, value=value)
         logger.info("设备「%s」写线圈 address=%s -> %s",
                     self.name, address, value)
         return True
 
+    @_profile_atomic
     def write_coil_named(self, key: str, value: bool) -> bool:
         """
         按业务名写线圈（走该设备的地址映射）。
@@ -725,7 +780,7 @@ class ModbusDeviceClient:
 
         self._timed(
             'write_register',
-            address=address, value=int(value), device_id=self._slave_id)
+            address=address, value=int(value))
         logger.info("设备「%s」写寄存器 address=%s -> %s",
                     self.name, address, value)
         return True
@@ -749,11 +804,12 @@ class ModbusDeviceClient:
         payload = [int(v) for v in values]
         self._timed(
             'write_registers',
-            address=address, values=payload, device_id=self._slave_id)
+            address=address, values=payload)
         logger.info("设备「%s」写寄存器段 address=%s -> %s",
                     self.name, address, payload)
         return True
 
+    @_profile_atomic
     def write_register_named(self, key: str, value: int) -> bool:
         """
         按业务名写寄存器（走该设备的地址映射）。
@@ -1006,8 +1062,7 @@ class DeviceManager:
                 # 这里跨客户端调用（cli 不是 self），所以要在 cli 自己的锁内
                 # 解析它当前的客户端引用，否则切档案时可能用到已关闭的旧客户端。
                 cli._timed('write_coil',
-                           address=addr, value=bool(act["value"]),
-                           device_id=cli._slave_id)
+                           address=addr, value=bool(act["value"]))
                 marks.append({
                     "id": p.id,
                     "name": p.name,
