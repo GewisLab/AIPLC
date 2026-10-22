@@ -95,6 +95,10 @@ def make_service():
     # 【2026-10-22】H2 修正引入的实例级在途任务计数
     svc._pending_sends = 0
     svc._pending_lock = threading.Lock()
+    # 【2026-10-22 review 修正】广播轮转游标 ——
+    # 不初始化的话 _broadcast 里 getattr 取默认值 0，
+    # 场景 8e 的「游标在推进」断言就会误判。
+    svc._rr_cursor = 0
     return svc
 
 
@@ -457,6 +461,109 @@ def main() -> int:
     check("背压生效后不再无限增长（在途数有上限）",
           svc8c._pending_sends <= svc8c._MAX_PENDING_SENDS,
           str(svc8c._pending_sends))
+    time.sleep(0.2)
+
+    # ---- 8d：背压跳过时，skipped 计数必须反映**真实**跳过数 ----
+    # 【2026-10-22 review 修正】
+    # 原来超限时用的是 `break`：
+    #     skipped += 1
+    #     break
+    # 于是 skipped **恒为 1** —— 哪怕实际有 60 个订阅者没收到帧，
+    # 日志也只说「跳过 1 个订阅者」。运营看日志会以为只有 1 个客户端受影响。
+    #
+    # 这里让在途数直接顶到上限，然后广播一次，
+    # 检查 skipped 是否等于「订阅者总数」。
+    svc8d = make_service()
+    svc8d._loop = runner.loop
+    n8d = 10
+    subs8d = [StuckWS() for _ in range(n8d)]
+    for w in subs8d:
+        svc8d._subscribers.add(w)
+    # 人为把在途数顶到上限 → 本帧一个都发不出去
+    svc8d._pending_sends = svc8d._MAX_PENDING_SENDS
+    svc8d._rr_cursor = 0
+    # 直接调 _broadcast 拿返回值不方便（它不返回 skipped），
+    # 所以用日志捕获：把 logger.warning 挂个钩子。
+    import logging as _logging
+    captured = []
+    orig_warn = ds.logger.warning
+
+    def _spy(msg, *a, **kw):
+        captured.append(msg % a if a else msg)
+        return orig_warn(msg, *a, **kw)
+    ds.logger.warning = _spy
+    try:
+        run_broadcast(svc8d, {"connected": True, "n": 9})
+    finally:
+        ds.logger.warning = orig_warn
+    log_text = " ".join(captured)
+    check(f"skipped 计数反映真实跳过数（应为 {n8d}，不是恒 1）",
+          f"跳过 {n8d} 个订阅者" in log_text,
+          log_text[-90:] or "（没有捕获到限流日志）")
+    check("限流日志如实报告跳过数（不再是恒定的 1）",
+          "跳过 1 个订阅者" not in log_text,
+          log_text[-90:] or "（没有捕获到限流日志）")
+
+    # ---- 8e：尾部队列不能被长期饿死（轮转生效）----
+    # 【2026-10-22 review 修正】
+    # `_subscribers` 是 set，`list(set)` 顺序稳定 →
+    # 每次广播都是靠前的那批先发、靠后的永远发不到。
+    # 前 64 个畅通无阻，第 65 个之后**永远收不到帧**。
+    #
+    # 关键设计：订阅者要**慢但会完成**（sleep 后正常返回）。
+    #   - 慢：在途数不会立刻归零，每帧只发得下一部分 → 制造「发不完」；
+    #   - 会完成：不然在途数永久顶死，所有人永远发不到，测不出轮转。
+    # 真实场景里慢客户端会被 _SEND_TIMEOUT_S 超时摘掉，
+    # 所以「永远堵死」不是生产行为，用它测轮转会误判。
+    svc8e = make_service()
+    svc8e._loop = runner.loop
+    svc8e._MAX_PENDING_SENDS = 3        # 每帧最多发 3 个
+    n8e = 6
+
+    class SlowFinishingWS(AliveWS):
+        """慢但会完成：发一帧要 0.1 秒。"""
+
+        async def send_json(self, data):
+            self.sent += 1
+            await asyncio.sleep(0.1)
+
+    subs8e = [SlowFinishingWS() for _ in range(n8e)]
+    for w in subs8e:
+        svc8e._subscribers.add(w)
+    # 广播足够多帧，让轮转转完一整圈
+    for i in range(4):
+        run_broadcast(svc8e, {"connected": True, "n": i})
+        time.sleep(0.25)
+    time.sleep(0.3)
+    never = [w for w in subs8e if w.sent == 0]
+    check(f"背压下尾部队列没有被饿死（{n8e - len(never)}/{n8e} 收到过帧）",
+          not never,
+          f"{len(never)} 个从未收到帧")
+    check("轮转后靠后的订阅者也收到了帧（不是只有靠前的）",
+          all(w.sent >= 1 for w in subs8e),
+          str([w.sent for w in subs8e]))
+    check("轮转不会让同一个订阅者独占帧（发送次数分布均衡）",
+          max(w.sent for w in subs8e) - min(w.sent for w in subs8e) <= 1,
+          str([w.sent for w in subs8e]))
+
+    # ---- 8f：轮转不能牺牲「在途数有上限」这个硬约束 ----
+    # 轮转只是换了个发帧顺序，不能导致在途任务数失控。
+    svc8f = make_service()
+    svc8f._loop = runner.loop
+    svc8f._MAX_PENDING_SENDS = 3
+    subs8f = [StuckWS() for _ in range(10)]
+    for w in subs8f:
+        svc8f._subscribers.add(w)
+    for i in range(5):
+        run_broadcast(svc8f, {"connected": True, "n": i})
+        time.sleep(0.05)
+    time.sleep(0.2)
+    check(f"轮转后在途数仍受上限约束（{svc8f._pending_sends} ≤ {svc8f._MAX_PENDING_SENDS}）",
+          svc8f._pending_sends <= svc8f._MAX_PENDING_SENDS,
+          str(svc8f._pending_sends))
+    check("轮转不误伤订阅者（全部保留）",
+          all(w in svc8f._subscribers for w in subs8f),
+          f"剩余 {len(svc8f._subscribers)}/{n8d}")
     time.sleep(0.2)
 
     # --------------------------------------------------------
