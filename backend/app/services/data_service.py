@@ -194,6 +194,11 @@ class DataService:
         self._pending_sends = 0
         self._pending_lock = threading.Lock()
 
+        # 【2026-10-22 review 修正】广播轮转游标。
+        # 背压触发时本帧发不出去的订阅者，下一帧**优先**发 ——
+        # 详见 _broadcast 里「轮转，避免尾部队列被饿死」的说明。
+        self._rr_cursor = 0
+
         # 关节角采集状态（限频读取，见 _collect_loop 里的说明）
         self._last_joint_ts = 0.0
         self._last_joints: dict | None = None
@@ -511,16 +516,55 @@ class DataService:
         #   投递 +1、任务完成（成功/失败/取消）-1，是**真实在途数**。
         # 超过上限时**跳过本帧**，而不是下线订阅者 ——
         # 「系统忙」不等于「客户端坏了」，不能因为忙就把人踢下线。
+        #
+        # 【2026-10-22 review 修正 —— 轮转，避免尾部队列被饿死】
+        # 原来超限时用的是 `break`：
+        #
+        #     if self._pending_sends >= self._MAX_PENDING_SENDS:
+        #         skipped += 1
+        #         break                      # ← 直接跳出整个循环
+        #
+        # 两个问题：
+        #   ① **skipped 计数恒为 1** —— break 之后循环就结束了，
+        #      后面还有多少订阅者没收到帧，一个都没统计。
+        #      日志说「跳过 1 个订阅者」，实际可能跳过了几十个。
+        #   ② **尾部队列被长期饿死** —— `_subscribers` 是 set，
+        #      同一进程内 `list(set)` 的顺序是**稳定的**。
+        #      于是每次广播都是「靠前的那批拿到帧、靠后的那批永远拿不到」。
+        #      前 64 个订阅者畅通无阻，第 65 个之后**永远收不到任何帧** ——
+        #      这不是「忙时降级」，是「这些客户端被静默抛弃」。
+        #
+        # 修法：**轮转（round-robin）**。
+        # 每次广播从上次结束的位置继续，让每个订阅者轮到。
+        # 配合 `continue` 把真正没收到帧的订阅者**逐个计数**。
+        #
+        # ⚠️ 为什么要先排序 —— `_subscribers` 是 set，
+        # `list(set)` 的顺序虽然在同一进程内稳定，
+        # 但**增删元素后会漂移**，游标指向的位置就不可靠了。
+        # 按 id 排序给出一个确定的全序：
+        # 只要订阅者还在集合里，它的位置就不会莫名变动。
+        # （id 只在本次排序内用于定序，不承载任何业务含义）
+        subs = sorted(self._subscribers, key=id)
+        start = 0
+        if subs:
+            # 从上次停下的位置开始 → 尾部队列下一帧就能轮到
+            start = getattr(self, "_rr_cursor", 0) % len(subs)
+            subs = subs[start:] + subs[:start]
         skipped = 0
-        for ws in list(self._subscribers):
+        sent = 0
+        for ws in subs:
             # ---- 背压：投递**之前**检查在途任务数 ----
             # 必须在投递前判断：run_coroutine_threadsafe 一旦调用，
             # 协程就已经进事件循环了，那时再「跳过」也停不下来。
             with self._pending_lock:
                 if self._pending_sends >= self._MAX_PENDING_SENDS:
+                    # ⚠️ 用 continue 而不是 break ——
+                    # 继续遍历，把后面**所有**没拿到帧的订阅者都统计进去。
+                    # break 会让 skipped 永远停在 1。
                     skipped += 1
-                    break
+                    continue
                 self._pending_sends += 1
+            sent += 1
             try:
                 # 包一层 wait_for：慢客户端不会让这个协程永远挂着。
                 # 超时算失败，走下面的 _cleanup 把订阅者摘掉。
@@ -560,10 +604,20 @@ class DataService:
             # 而投递成功的每一个 future 都注册了 _cleanup。
             fut.add_done_callback(_cleanup)
 
+        # 【2026-10-22 review 修正】推进轮转游标 ——
+        # 下一帧从「本帧第一个没拿到帧的订阅者」之后开始，
+        # 这样被跳过的订阅者下一帧就排到前面，**不会有人被永久饿死**。
+        #
+        # sent = 本帧为多少个订阅者预留了在途名额（即成功投递的个数）。
+        # 投递失败的订阅者已被移出集合，不会在下一帧出现，
+        # 游标越过它无害。
+        if subs:
+            self._rr_cursor = (start + sent) % len(subs)
+
         if skipped:
             logger.warning(
                 "在途发送任务已达上限 %d，本次广播跳过 %d 个订阅者"
-                "（订阅者保留，下一帧重试）",
+                "（订阅者保留，下一帧轮转重试）",
                 self._MAX_PENDING_SENDS, skipped)
 
     # ================= 对外查询接口 =================

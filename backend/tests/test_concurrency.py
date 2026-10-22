@@ -104,6 +104,16 @@ class ConcurrencyDetector:
         self.guard = threading.Lock()
         self.calls = 0
         self.violations = 0
+        # 【2026-10-22 review 修正 —— 按「客户端实例」分组统计】
+        # 原来是一个全局计数器，于是**不同 socket 实例**的并行也算违规。
+        # 但 pymodbus 的线程安全约束是「**同一个** socket 不能被两个线程同时碰」，
+        # 不同 socket 之间并行是完全正常的。
+        # 具体场景：switch_profile 改成两阶段后，
+        # 「新客户端在锁外做 TCP 握手」与「采集线程读旧客户端」是并行的 ——
+        # 这恰恰是修复的目的（不让慢握手卡住采集），
+        # 但全局计数器会把它误判成「并发重入」。
+        # 现在按实例分组，max_concurrent 取各实例的最大值。
+        self._per_instance: dict[int, int] = {}
         # 【2026-10-22 review 加固】记录每次写线圈时的
         # （地址, 当时客户端所属档案 id），用来检测
         # 「旧地址写新连接」这种错配。
@@ -112,18 +122,23 @@ class ConcurrencyDetector:
         # 桩在写的时候读它当前的 _profile。
         self.owner = None
 
-    def enter(self):
+    def enter(self, inst=None):
         with self.guard:
             self.active += 1
             self.calls += 1
-            if self.active > self.max_concurrent:
-                self.max_concurrent = self.active
-            if self.active > 1:
+            key = id(inst) if inst is not None else 0
+            cur = self._per_instance.get(key, 0) + 1
+            self._per_instance[key] = cur
+            if cur > self.max_concurrent:
+                self.max_concurrent = cur
+            if cur > 1:
                 self.violations += 1
 
-    def leave(self):
+    def leave(self, inst=None):
         with self.guard:
             self.active -= 1
+            key = id(inst) if inst is not None else 0
+            self._per_instance[key] = max(0, self._per_instance.get(key, 0) - 1)
 
 
 class SocketClosedError(Exception):
@@ -169,22 +184,22 @@ class FakePymodbus:
 
     def connect(self):
         self._check_alive()
-        self.det.enter()
+        self.det.enter(self)
         time.sleep(0.002)          # 模拟握手耗时，放大并发窗口
-        self.det.leave()
+        self.det.leave(self)
         return True
 
     def close(self):
-        self.det.enter()
+        self.det.enter(self)
         time.sleep(0.002)          # 模拟关闭耗时
-        self.det.leave()
+        self.det.leave(self)
         self.closed = True
 
     def read_holding_registers(self, **kw):
         self._check_alive()
-        self.det.enter()
+        self.det.enter(self)
         time.sleep(0.003)          # 模拟从站响应耗时
-        self.det.leave()
+        self.det.leave(self)
         # 按调用方要的 count 返回对应长度的寄存器 ——
         # read_joints() 要 12 个（6 关节 × REAL 2 个），
         # 少给会触发 decode_real 报「REAL 需要 2 个寄存器，收到 0 个」，
@@ -194,9 +209,9 @@ class FakePymodbus:
 
     def write_coil(self, **kw):
         self._check_alive()
-        self.det.enter()
+        self.det.enter(self)
         time.sleep(0.003)
-        self.det.leave()
+        self.det.leave(self)
         # 【2026-10-22 review 加固】记录「写到了哪个地址」与
         # 「写的时候客户端属于哪个档案」——
         # 两者不一致就是「旧地址写新连接」。
@@ -232,13 +247,22 @@ def make_client(detector):
     # 写线圈时要记录「写的时候属于哪个档案」，
     # 才能检测「旧地址写新连接」。
     detector.owner = c
-    # 【2026-10-22 加固】_rebuild_client() 内部会真的
+    # 【2026-10-22 加固】生产代码的 _create_client() 内部会真的
     # `from pymodbus.client import ModbusTcpClient` 建一个真客户端 ——
     # 那样会真的去连 127.0.0.1:502（连不上），
     # 场景 2 的「切档案」就变成了「连接失败」，根本测不到竞态。
     # 这里把它打桩成假客户端，让切换能真正完成
     # （旧客户端 close + 换成新客户端）。
-    c._rebuild_client = lambda target=None: _fake_rebuild(c, detector)
+    #
+    # 【2026-10-22 review 修正 —— 打桩点从 _rebuild_client 迁到 _create_client】
+    # 生产实现改成了两阶段：
+    #   阶段一（锁外）_create_client() → client.connect()   ← 慢
+    #   阶段二（锁内）_install_client()                     ← 快
+    # _create_client 是「造一个新客户端」的唯一入口，
+    # 打在这里才能让**连接握手**也走假实现（否则会去真连网）。
+    # _rebuild_client / _install_client 保持真实实现，
+    # 这样「原子换装」这段生产逻辑是被真正测到的。
+    c._create_client = lambda host, port: FakePymodbus(detector)
     c._host = "127.0.0.1"
     c._port = 502
     c._slave_id = 1
@@ -679,13 +703,32 @@ def main() -> int:
                 other_errors6.append(f"{type(e).__name__}: {e}")
             time.sleep(0.001)
 
+    # 【2026-10-22 review 修正 —— 切档必须统计成功次数】
+    # 原来这里是：
+    #     try:
+    #         cli6.switch_profile(p6)
+    #     except Exception:
+    #         pass                       # ← 异常全吞
+    #
+    # 两个问题：
+    #   ① 切档异常被**静默吞掉** —— 切档全失败时，测试毫无察觉；
+    #   ② **不校验切档是否真的成功** —— 如果 100 次 switch_profile
+    #      全部失败（比如桩坏了），那就根本没有切换发生，
+    #      「读取零异常」断言自然测不到并发 → **空跑通过**。
+    #      （场景 3b 上一轮已经修过同样的问题，场景 6 漏了。）
+    switch_ok6 = [0]
+    switch_err6: list[str] = []
+
     def switcher6():
         p6 = FakeProfile("dev6", "第六台", "robot")
         while not stop6.is_set():
             try:
-                cli6.switch_profile(p6)
-            except Exception:      # noqa: BLE001
-                pass
+                if cli6.switch_profile(p6):
+                    switch_ok6[0] += 1
+                else:
+                    switch_err6.append("switch_profile 返回 False")
+            except Exception as e:      # noqa: BLE001
+                switch_err6.append(f"{type(e).__name__}: {e}")
             time.sleep(0.008)
 
     t6 = [threading.Thread(target=reader6, daemon=True) for _ in range(2)]
@@ -709,6 +752,15 @@ def main() -> int:
           reads6[0] > 0, f"成功读取 {reads6[0]} 次")
     check("确实发生了大量切档（否则等于没测）",
           det6.calls > 50, f"底层调用 {det6.calls} 次")
+    # 【2026-10-22 review 修正】必须先确认「切档确实发生过」——
+    # 否则「读取零异常」是空跑通过（切档全失败时压根没并发）。
+    check(f"切档确实成功了（成功 {switch_ok6[0]} 次，否则零异常是空跑）",
+          switch_ok6[0] > 0, f"成功切档 {switch_ok6[0]} 次")
+    check(f"切档确实发生了大量次数（{switch_ok6[0]} 次，否则等于没测）",
+          switch_ok6[0] > 50, f"成功切档 {switch_ok6[0]} 次")
+    # 切档本身的异常也要断言 —— 原来被 except Exception: pass 吞掉了。
+    check("切档过程中没有异常（原来被静默吞掉）",
+          not switch_err6, str(switch_err6[:3]))
 
 
     # --------------------------------------------------------
@@ -790,6 +842,74 @@ def main() -> int:
     check("resolve 在锁内解析地址：切档后拿到的是新档案的地址",
           w7b[0] == 22 and w7b[1] == "devB",
           f"写入 address={w7b[0]}，当时档案={w7b[1]}（期望 22 / devB）")
+
+    # --------------------------------------------------------
+    print("\n--- 场景 8：切档到「建连很慢」的档案不得卡住采集 ---")
+    print("  【2026-10-22 review 修正】switch_profile 原来全程持锁，")
+    print("  而 TCP 握手最长要等 config.TIMEOUT = 3 秒 →")
+    print("  切到离线档案时，采集线程的每一次读都被卡住 3 秒。")
+    print("  现在改成两阶段：锁外建连 + 锁内原子换装。")
+    det8 = ConcurrencyDetector()
+    cli8 = make_client(det8)
+
+    SLOW_CONNECT_S = 0.5      # 模拟慢速握手（离线设备握手要等满超时）
+    LATENCY_LIMIT_S = 0.2     # 采集读耗时的上限
+
+    class SlowConnectPymodbus(FakePymodbus):
+        """握手很慢的假客户端 —— 模拟「切到离线档案，握手等满超时」。"""
+
+        def connect(self):
+            self._check_alive()
+            time.sleep(SLOW_CONNECT_S)
+            return True
+
+    cli8._create_client = lambda host, port: SlowConnectPymodbus(det8)
+
+    stop8 = threading.Event()
+    read_latency8: list[float] = []
+    errs8: list[str] = []
+
+    def reader8():
+        while not stop8.is_set():
+            t0 = time.perf_counter()
+            try:
+                cli8.read_joints()
+            except Exception as e:      # noqa: BLE001
+                errs8.append(f"reader: {e}")
+            read_latency8.append(time.perf_counter() - t0)
+            time.sleep(0.005)
+
+    t8 = threading.Thread(target=reader8, daemon=True)
+    t8.start()
+    time.sleep(0.1)   # 让 reader 先跑起来
+
+    prof8 = FakeProfile("dev8", "慢速档案", "robot")
+    t0_switch = time.perf_counter()
+    cli8.switch_profile(prof8)
+    switch_ms8 = (time.perf_counter() - t0_switch) * 1000
+
+    time.sleep(0.1)
+    stop8.set()
+    alive8 = join_all([t8], 3, "场景 8 工作线程")
+
+    check("场景 8 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive8, "有线程 join 超时后仍存活")
+    check("场景 8 读取无异常", not errs8, str(errs8[:2]))
+    check(f"确实测到了读耗时（{len(read_latency8)} 次读）",
+          len(read_latency8) > 3, f"只读了 {len(read_latency8)} 次")
+    # 核心断言：切档耗时里含 0.5 秒的慢握手，
+    # 但采集线程的读**不能**被这 0.5 秒卡住。
+    max_lat8 = max(read_latency8) if read_latency8 else 0.0
+    check(f"切档期间的采集读未被慢握手卡住"
+          f"（最大单次读耗时 {max_lat8 * 1000:.0f}ms，"
+          f"上限 {LATENCY_LIMIT_S * 1000:.0f}ms，慢握手 {SLOW_CONNECT_S * 1000:.0f}ms）",
+          max_lat8 < LATENCY_LIMIT_S,
+          f"最大读耗时 {max_lat8 * 1000:.0f}ms 超过上限")
+    # 切档本身仍然要完成（不能为了不卡采集而不切）
+    check("切档确实完成了（档案已换）",
+          getattr(cli8._profile, "id", None) == "dev8",
+          f"当前档案 {getattr(cli8._profile, 'id', None)}")
+    print(f"    切档耗时 {switch_ms8:.0f}ms（含 {SLOW_CONNECT_S * 1000:.0f}ms 慢握手）")
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)
