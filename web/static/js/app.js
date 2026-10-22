@@ -740,7 +740,12 @@ async function loadDevices() {
     const box = document.getElementById('devList');
     if(box && !box.dataset.loaded){
       /* 首次就失败（还没有过成功的列表）—— 这时才显示占位错误 */
-      box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + esc(e.message) + '</div>';
+      /* 【2026-10-22 review 修正】必须带 show 类 ——
+         .dev-msg 的默认样式是 display:none，只有 .show 才 display:block。
+         原来只写了 class="dev-msg bad"，缺 show →
+         这个占位错误**实际不可见**，等于「首次就失败时面板空白」，
+         操作员仍会以为在加载。 */
+      box.innerHTML = '<div class="dev-msg bad show">设备状态读取失败：' + esc(e.message) + '</div>';
     }
     devMsg('设备状态读取失败：' + e.message, false, true);  // auto=轮询类
     addLog('设备状态读取失败：' + e.message, false);
