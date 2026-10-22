@@ -141,6 +141,12 @@ global.clearTimeout = () => {};
 global.AudioContext = class { createOscillator() { return { connect() {}, start() {}, stop() {} }; } createGain() { return { connect() {}, gain: { value: 0 } }; } };
 /* P2 场景开关，默认「切换成功」 */
 let mockTwinShouldFail = false;
+/* 【review 修正 2026-10-22】新增：设备状态接口失败的场景开关。
+   用来验证「首次就失败」时写入 devList 的占位错误**真的可见**。
+   —— .dev-msg 的默认样式是 display:none，只有 .show 才 display:block；
+   占位错误如果漏了 show 类，DOM 里虽然有内容，但页面上看不见，
+   操作员仍会以为在「加载中…」。 */
+let mockStatusShouldFail = false;
 
 global.fetch = async (url, opts) => {
   fetched.push({ url, method: (opts && opts.method) || 'GET' });
@@ -195,6 +201,18 @@ global.fetch = async (url, opts) => {
   }
   if (url.includes('/api/integration/install')) {
     return j({ found: true, root: 'D:\\机器人大赛\\Sim IPT\\Sim IPT', version: 'V3.3', source: 'env', executable: 'Sim IPT.exe' });
+  }
+  /* 【review 修正 2026-10-22】设备状态接口失败场景 ——
+     非 2xx，让 api() 抛错，走 loadDevices 的 catch 分支。 */
+  if (url.includes('/api/connection/status')) {
+    if (mockStatusShouldFail) {
+      return {
+        ok: false, status: 503,
+        json: async () => ({ error: '从站不可达' }),
+        text: async () => JSON.stringify({ error: '从站不可达' }),
+      };
+    }
+    return j({ devices: [], connected: 0, meets_min: false, current_target: '' });
   }
   return j({});
 };
@@ -473,6 +491,46 @@ global.fetch = async (url, opts) => {
     console.log(btnVisibleBefore && !btnVisibleAfter
       ? '✅ 成功提示自动隐藏时，「关闭提示」按钮同步隐藏'
       : '❌ 按钮显隐未跟随提示条: 前=' + btnVisibleBefore + ' 后=' + btnVisibleAfter);
+
+    /* ---- ⑥ 首次失败时的占位错误必须真的「看得见」 ----
+       【review 修正 2026-10-22】app.js 的 loadDevices() 在「首次就失败」
+       （还没成功渲染过列表）时，会往 devList 写一条占位错误。
+
+       原来写的是 class="dev-msg bad" —— 而 .dev-msg 的默认样式是
+       display:none，**只有 .show 才 display:block**。
+       于是这个占位错误虽然写进了 DOM，但页面上完全看不见，
+       操作员看到的仍然是「加载中…」的空面板 —— 等于失败被吞掉。
+
+       这里真的把 status 接口打成失败，然后调 loadDevices()，
+       检查 devList.innerHTML 里的占位元素带不带 show 类。 */
+    const devListBox = store['devList'];
+    if(devListBox){
+      /* 复位：清掉「已成功渲染过」标记，走首次失败的占位分支 */
+      devListBox.dataset = {};
+      devListBox.innerHTML = '';
+      mockStatusShouldFail = true;
+      await loadDevices();
+      mockStatusShouldFail = false;
+      const ph = devListBox.innerHTML || '';
+      const hasMsg = ph.includes('dev-msg');
+      const hasShow = ph.includes('show');
+      console.log(hasMsg && hasShow
+        ? '✅ 首次失败的占位错误带 show 类（页面上真的可见）'
+        : '❌ 占位错误不可见（缺 show 类 → .dev-msg 是 display:none）: ' + ph);
+
+      /* 反向对照：CSS 契约本身不能被改坏 ——
+         .dev-msg 必须是 display:none，.dev-msg.show 必须是 display:block。
+         如果哪天有人把 .dev-msg 改成默认显示，那 show 类就没意义了。 */
+      const appCss = fs.readFileSync(
+        path.join(ROOT, 'web/static/css/app.css'), 'utf8');
+      const hiddenByDefault = /\.dev-msg\s*\{[^}]*display\s*:\s*none/.test(appCss);
+      const shownByClass = /\.dev-msg\.show\s*\{[^}]*display\s*:\s*block/.test(appCss);
+      console.log(hiddenByDefault && shownByClass
+        ? '✅ CSS 契约完好：.dev-msg 默认隐藏，.dev-msg.show 才显示'
+        : '❌ CSS 契约被破坏: 默认隐藏=' + hiddenByDefault + ' show显示=' + shownByClass);
+    }else{
+      console.log('❌ 未找到 devList 元素，无法验证占位错误');
+    }
 
     // 引用检查：防止它再次变成死代码
     const appJs = fs.readFileSync(APP, 'utf8');
