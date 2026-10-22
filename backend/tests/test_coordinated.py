@@ -79,6 +79,16 @@ class FakeClient:
 
         两种都支持，桩才不会被实现细节绑死。
         """
+
+        # 【2026-10-22 review 加固】resolve 也要支持 ——
+        # 真实实现里它是 keyword-only 的「锁内参数解析」回调：
+        # 调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
+        # 桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+        resolve = kw.pop('resolve', None)
+        if resolve is not None:
+            extra = resolve()
+            if extra:
+                kw.update(extra)
         if isinstance(fn, str):
             getattr(self._client, fn)(**kw)
         else:
@@ -93,6 +103,9 @@ def build_manager(actions, profiles):
     """构造一个只保留 coordinated_send 所需部分的 DeviceManager。"""
     mgr = mc.DeviceManager.__new__(mc.DeviceManager)   # 绕过 __init__ 的真实连接
     mgr._lock = __import__("threading").Lock()
+    # 【2026-10-22】L2 加固引入的独立 _stats_lock，
+    # 手工构造 DeviceManager 的桩必须补上。
+    mgr._stats_lock = __import__("threading").Lock()
     mgr._stats = {
         "connect_ok": 0, "connect_fail": 0,
         "coordinated_total": 0, "timing_errors": [],
