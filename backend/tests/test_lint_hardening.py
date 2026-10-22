@@ -201,6 +201,62 @@ def main() -> int:
           "coordinated_send 方法体内没找到 with self._stats_lock:")
 
     # --------------------------------------------------------
+    # --------------------------------------------------------
+    print("\n--- L2-b：手工构造的 DeviceManager 桩不应崩溃 ---")
+    # 【2026-10-22 review 修正 —— 阻塞项】
+    # L2 加固给 DeviceManager 引入了独立的 `_stats_lock`，
+    # 而 coordinated_send / get_stats 会**无条件**用到它。
+    # 于是任何**手工构造**（绕过 __init__）的 DeviceManager 桩
+    # 一调这两个方法就崩：
+    #     AttributeError: 'DeviceManager' object has no attribute '_stats_lock'
+    #
+    # 上一轮的修法是「在每个桩里手动补 `mgr._stats_lock = ...`」——
+    # 那只是把问题从「现在崩」推迟到「下次加属性又崩」，
+    # 而且崩在**用例之外**，整个测试文件直接挂掉，很难定位。
+    #
+    # 现在生产代码用 __getattr__ 惰性补齐，
+    # 所以这里的桩**故意不补** _stats_lock / _stats ——
+    # 如果哪天惰性兜底被删掉，这里立刻会崩（而不是别的用例崩）。
+    mgr2b = mc.DeviceManager.__new__(mc.DeviceManager)
+    mgr2b._lock = threading.Lock()
+    mgr2b._clients = {}
+    # 故意**不设** _stats_lock 与 _stats —— 验证惰性兜底生效
+    try:
+        gs2b = mgr2b.get_stats()
+        get_stats_ok = True
+        gs2b_err = ""
+    except Exception as e:      # noqa: BLE001
+        get_stats_ok = False
+        gs2b_err = f"{type(e).__name__}: {e}"
+    check("缺 _stats_lock 的桩调 get_stats 不崩（惰性兜底生效）",
+          get_stats_ok, gs2b_err)
+    check("惰性补齐后统计字段齐全",
+          get_stats_ok and gs2b.get("coordinated_total") == 0
+          and gs2b.get("timing_errors") is None,
+          str(gs2b) if get_stats_ok else gs2b_err)
+    # 其它属性缺失仍然必须抛 AttributeError ——
+    # 惰性兜底不能变成「什么都悄悄补」的黑洞。
+    try:
+        mgr2b._definitely_not_exist
+        other_raises = False
+        other_err = "没有抛 AttributeError"
+    except AttributeError:
+        other_raises = True
+        other_err = ""
+    except Exception as e:      # noqa: BLE001
+        other_raises = False
+        other_err = f"抛的是 {type(e).__name__} 而非 AttributeError"
+    check("非白名单属性缺失仍抛 AttributeError（兜底不掩盖真 bug）",
+          other_raises, other_err)
+    # 生产代码的 __getattr__ 必须在源码里明确列出白名单，
+    # 避免以后有人写成「缺啥补啥」。
+    _ga = _insp.getsource(mc.DeviceManager.__getattr__)
+    check("__getattr__ 只兜底 _stats_lock 与 _stats 两个白名单属性",
+          "_stats_lock" in _ga and "_stats" in _ga
+          and "raise AttributeError" in _ga,
+          "__getattr__ 源码里没看到白名单或 raise AttributeError")
+
+    # --------------------------------------------------------
     print("\n--- L2：并发更新统计不丢计数（走生产代码路径）---")
     # 【2026-10-22 加固】原来测试自己 `with mgr2._stats_lock:` 加锁，
     # 测的是**测试自己的锁**，不是生产代码的锁 ——

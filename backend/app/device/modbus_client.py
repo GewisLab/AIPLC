@@ -1058,6 +1058,56 @@ class DeviceManager:
             "timing_errors": [],
         }
 
+    # ----------------------------------------------------------------
+    # 【2026-10-22 review 修正 —— 惰性兜底属性】
+    #
+    # 背景：L2 加固给 DeviceManager 引入了独立的 `_stats_lock`，
+    # 而 `coordinated_send()` / `get_stats()` 会**无条件**用到它。
+    # 只要有人**手工构造** DeviceManager（绕过 __init__），
+    # 这两个方法就会直接崩：
+    #
+    #     mgr = DeviceManager.__new__(DeviceManager)   # 绕过 __init__
+    #     mgr.coordinated_send(actions)
+    #     -> AttributeError: 'DeviceManager' object has no attribute '_stats_lock'
+    #
+    # 测试里为了绕过「__init__ 会真连设备」而用 `__new__` 造桩，
+    # 于是每加一个 __init__ 里建的属性，桩就得跟着补一次 ——
+    # 这次补了 `_stats_lock`，下次加 `_xxx_lock` 又要再补一遍，
+    # 漏补就是**整个测试文件崩掉**（而且崩在用例之外，很难定位）。
+    #
+    # 修法：把「__init__ 里建、但方法无条件依赖」的属性，
+    # 统一用 __getattr__ 惰性补齐 ——
+    # 正常路径（走 __init__）完全不受影响，
+    # 手工构造的桩第一次用到时才补上，**不会崩**。
+    #
+    # 为什么要用 __getattr__ 而不是「在每个方法里写 getattr 默认值」：
+    #   - 后者要在**每个**使用点写一遍，漏一个就崩；
+    #   - __getattr__ 只在属性**确实不存在**时触发，
+    #     正常实例早已在 __init__ 里建好，压根不会进这里。
+    def __getattr__(self, name):
+        """惰性补齐「__init__ 里建、但方法无条件依赖」的属性。
+
+        只处理这两个 —— 其它属性缺失仍然是真 bug，
+        应该照常抛 AttributeError，不能被这里悄悄掩盖。
+        """
+        # 注意：__getattr__ 只在**正常查找失败**时调用，
+        # 所以这里不能访问 self 的其它属性（会递归）。
+        if name == "_stats_lock":
+            lock = threading.Lock()
+            self.__dict__["_stats_lock"] = lock
+            return lock
+        if name == "_stats":
+            stats = {
+                "connect_ok": 0,
+                "connect_fail": 0,
+                "coordinated_total": 0,
+                "timing_errors": [],
+            }
+            self.__dict__["_stats"] = stats
+            return stats
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}")
+
     # ---------- 连接管理 ----------
 
     def client_for(self, profile: DeviceProfile) -> ModbusDeviceClient:
