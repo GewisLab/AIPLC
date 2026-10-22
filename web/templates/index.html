@@ -159,6 +159,14 @@
     <div class="dev-list" id="devList">加载中…</div>
     <div class="dev-stat" id="devStat"></div>
     <div class="dev-msg" id="devMsg"></div>
+    <!-- 【review 修正 2026-10-22】真正的「关闭」入口 ——
+         上一版加了 devMsgClear() 但**整个页面没有任何地方调用它**，
+         属于不可达的死代码：失败提示一旦常驻，操作员没有任何关闭途径。
+         这个按钮让手动类失败提示（切换档案失败、控制失败）也能手动关掉。
+         默认隐藏，只在有内容时显示（见 app.js 的 devMsg/_syncDevMsgClose）。 -->
+    <button type="button" class="dev-msg-close" id="devMsgClose"
+            style="display:none" onclick="devMsgClear()"
+            title="关闭此提示">✕ 关闭提示</button>
 
     <div id="devAddBox" style="display:none;margin-top:11px;padding-top:11px;border-top:1px dashed var(--border)">
       <div class="dev-grid">
@@ -235,11 +243,13 @@
     <div class="cv-sub">轨迹优化</div>
     <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
       <div class="tj-field" style="width:210px">
-        <label>机器人型号</label>
+        <!-- 【P3 修正 2026-10-22】label 加 for，与控件关联。
+             否则点击标签不会聚焦控件，读屏软件也读不出关联关系。 -->
+        <label for="tjModel">机器人型号</label>
         <select id="tjModel" onchange="tjModelChanged()"></select>
       </div>
       <div class="tj-field" style="flex:1;min-width:280px">
-        <label>关节轨迹点（JSON，每点 [a1..a6]）</label>
+        <label for="tjPoints">关节轨迹点（JSON，每点 [a1..a6]）</label>
         <textarea id="tjPoints" rows="4" spellcheck="false"></textarea>
       </div>
       <button class="btn" id="tjRunBtn" onclick="runTrajectoryOptimize()">执行优化</button>
