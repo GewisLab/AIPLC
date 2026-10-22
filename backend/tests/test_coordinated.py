@@ -83,6 +83,16 @@ class FakeClient:
         真实实现里它是 keyword-only 参数，不会透传给底层 write_coil；
         桩不 pop 的话，write_coil 会收到意料外的 on_send 关键字参数。
         """
+
+        # 【2026-10-22 review 加固】resolve 也要支持 ——
+        # 真实实现里它是 keyword-only 的「锁内参数解析」回调：
+        # 调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
+        # 桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+        resolve = kw.pop('resolve', None)
+        if resolve is not None:
+            extra = resolve()
+            if extra:
+                kw.update(extra)
         on_send = kw.pop('on_send', None)
         if on_send is not None:
             on_send()

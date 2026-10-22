@@ -238,6 +238,16 @@ def main() -> int:
             return {"robot_running": 1, "gripper_close": 2}[name]
 
         def _timed(self, fn, **kw):
+
+            # 【2026-10-22 review 加固】resolve 也要支持 ——
+            # 真实实现里它是 keyword-only 的「锁内参数解析」回调：
+            # 调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
+            # 桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+            resolve = kw.pop('resolve', None)
+            if resolve is not None:
+                extra = resolve()
+                if extra:
+                    kw.update(extra)
             on_send = kw.pop('on_send', None)
             if on_send is not None:
                 on_send()
@@ -298,11 +308,18 @@ def main() -> int:
         except Exception as e:      # noqa: BLE001
             errs2.append(str(e))
 
-    ts = [threading.Thread(target=bump) for _ in range(N_THREADS)]
+    # 【2026-10-22 review 修正】工作线程必须 daemon=True ——
+    # 否则真死锁时进程会**永久挂住**而不是报 FAIL。
+    ts = [threading.Thread(target=bump, daemon=True)
+          for _ in range(N_THREADS)]
     for t in ts:
         t.start()
     for t in ts:
         t.join(timeout=30)
+    # join 超时不会抛异常，线程还活着就是死锁 —— 必须查 is_alive。
+    alive = [t for t in ts if t.is_alive()]
+    check("并发统计工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          not alive, f"{len(alive)} 个线程 join 超时后仍存活")
 
     try:
         mc.profile_store.get = orig_get2

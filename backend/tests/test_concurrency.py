@@ -65,6 +65,30 @@ def check(name: str, cond: bool, extra: str = "") -> None:
     print(f"[{PASS if cond else FAIL}] {name}" + (f"  {extra}" if extra else ""))
 
 
+def join_all(threads, timeout: float, label: str) -> bool:
+    """join 所有线程并检查它们**真的结束了**。
+
+    【2026-10-22 review 修正 —— join(timeout) 后必须查 is_alive】
+    原来只写 `t.join(timeout=5)`：
+      - join 超时**不会抛异常**，也不改变返回值；
+      - 线程如果死锁（真死锁时 RLock 变回 Lock 就会发生），
+        join 到期后线程仍活着，**测试却照样往下走、照样报 PASS**。
+
+    也就是说：**死锁会被统计成 PASS** —— 这是最坏的失败模式，
+    因为它让整个套件在出问题时依然显示全绿。
+
+    现在 join 完逐个查 `is_alive()`，还有活着的就是死锁 → 报 FAIL。
+    """
+    for t in threads:
+        t.join(timeout=timeout)
+    alive = [t for t in threads if t.is_alive()]
+    if alive:
+        print(f"[{FAIL}] {label}：{len(alive)} 个线程在 join 超时后仍存活"
+              f"（死锁！）")
+        return False
+    return True
+
+
 # ============================================================
 # 桩：能检测「并发进入」的假客户端
 # ============================================================
@@ -80,6 +104,13 @@ class ConcurrencyDetector:
         self.guard = threading.Lock()
         self.calls = 0
         self.violations = 0
+        # 【2026-10-22 review 加固】记录每次写线圈时的
+        # （地址, 当时客户端所属档案 id），用来检测
+        # 「旧地址写新连接」这种错配。
+        self.writes: list[tuple] = []
+        # 指向被测的 ModbusDeviceClient（由 make_client 填），
+        # 桩在写的时候读它当前的 _profile。
+        self.owner = None
 
     def enter(self):
         with self.guard:
@@ -100,7 +131,8 @@ class SocketClosedError(Exception):
 
 
 class FakeProfile:
-    def __init__(self, pid="dev1", name="测试设备", role="plc"):
+    def __init__(self, pid="dev1", name="测试设备", role="plc",
+                 address_map=None):
         self.id = pid
         self.name = name
         self.role = role
@@ -110,7 +142,9 @@ class FakeProfile:
         # 【2026-10-22 加固】走真实公开方法后，客户端会读档案的
         # address_map / byte_order 等属性，缺哪个都会抛 AttributeError，
         # 导致场景 2 根本没跑到真正的并发点上。
-        self.address_map = {}
+        # 【2026-10-22 review 加固】address_map 可传 ——
+        # 不同档案给不同的线圈地址，用来检测「旧地址写新连接」。
+        self.address_map = address_map if address_map is not None else {}
         self.byte_order = "ABCD"
         self.model = "test"
 
@@ -163,6 +197,12 @@ class FakePymodbus:
         self.det.enter()
         time.sleep(0.003)
         self.det.leave()
+        # 【2026-10-22 review 加固】记录「写到了哪个地址」与
+        # 「写的时候客户端属于哪个档案」——
+        # 两者不一致就是「旧地址写新连接」。
+        owner = getattr(self.det, "owner", None)
+        pid = getattr(getattr(owner, "_profile", None), "id", None)
+        self.det.writes.append((kw.get("address"), pid))
         return _FakeRR([0])
 
 
@@ -188,6 +228,10 @@ def make_client(detector):
     c._lock = threading.RLock()
     c._profile = FakeProfile()
     c._client = FakePymodbus(detector)
+    # 【2026-10-22 review 加固】让桩知道被测客户端是谁 ——
+    # 写线圈时要记录「写的时候属于哪个档案」，
+    # 才能检测「旧地址写新连接」。
+    detector.owner = c
     # 【2026-10-22 加固】_rebuild_client() 内部会真的
     # `from pymodbus.client import ModbusTcpClient` 建一个真客户端 ——
     # 那样会真的去连 127.0.0.1:502（连不上），
@@ -260,9 +304,10 @@ def main() -> int:
         t.start()
     time.sleep(1.0)
     stop.set()
-    for t in threads:
-        t.join(timeout=3)
+    alive1 = join_all(threads, 3, "场景 1 工作线程")
 
+    check("场景 1 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive1, "有线程 join 超时后仍存活")
     check("并发读写无异常", not errors, str(errors[:2]))
     check(f"底层调用无并发重入（max_concurrent=1，实际 {det.max_concurrent}）",
           det.max_concurrent == 1, f"violations={det.violations}")
@@ -306,9 +351,10 @@ def main() -> int:
         t.start()
     time.sleep(1.2)
     stop2.set()
-    for t in ths:
-        t.join(timeout=5)
+    alive2 = join_all(ths, 5, "场景 2 工作线程")
 
+    check("场景 2 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive2, "有线程 join 超时后仍存活")
     check(f"切档案期间读取未撞上已关闭的 socket（{reads_ok[0]} 次成功读取）",
           not errs2, str(errs2[:2]))
     check(f"生命周期操作与读操作互斥（max_concurrent={det2.max_concurrent}）",
@@ -414,8 +460,12 @@ def main() -> int:
         t.start()
     ts3b.join(timeout=10)
     stop3b.set()
-    for t in tp:
-        t.join(timeout=3)
+    alive3b = join_all(tp, 3, "场景 3b 探针线程")
+
+    check("场景 3b 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive3b, "有线程 join 超时后仍存活")
+    check("场景 3b 切档线程正常退出（否则死锁会被统计成 PASS）",
+          not ts3b.is_alive(), "切档线程 join 超时后仍存活")
 
     # 【2026-10-22 review 修正】必须先确认「切档确实发生过」——
     # 否则切档全失败时压根没有并发，「互斥」断言会**空跑通过**。
@@ -449,6 +499,61 @@ def main() -> int:
     leftovers = re.findall(r"_timed\(\s*(?:\n\s*)?self\._client\.\w+", mod_src)
     check("调用点已无「锁外传 bound method」的写法",
           not leftovers, str(leftovers[:2]))
+
+    # ----------------------------------------------------------------
+    # 【2026-10-22 review 加固】守护「地址也在锁内解析」。
+    #
+    # 上一轮只把 device_id 搬进了锁内，但**线圈地址**仍然是
+    # 调用方在锁外算好的：
+    #     addr = cli._map("coils", act["coil"])     ← 锁外
+    #     cli._timed('write_coil', address=addr, ...)
+    # `_map()` 读的是档案的 address_map，切档案时地址表会被换掉，
+    # 于是出现「旧地址写新连接」—— 写到了错误的线圈，且不报错。
+    #
+    # 现在地址通过 resolve 回调交给 _timed 在**锁内**解析。
+    csrc = inspect.getsource(mc.DeviceManager.coordinated_send)
+    # 注释里保留了「旧写法」的示例，所以要**剥掉注释**再查，
+    # 否则会把说明文字当成残留代码。
+    csrc_code = "\n".join(
+        ln for ln in csrc.splitlines()
+        if not ln.strip().startswith("#"))
+    check("coordinated_send 不再在锁外解析线圈地址",
+          "addr = cli._map" not in csrc_code
+          and "address=addr" not in csrc_code
+          and "address=cli._map" not in csrc_code
+          and 'cli._map("coils"' in csrc_code,
+          "仍存在锁外的地址解析")
+    check("coordinated_send 通过 resolve 回调在锁内解析地址",
+          "resolve=" in csrc, "没看到 resolve=")
+    check("_timed 支持 resolve 回调（keyword-only）",
+          "resolve=None" in src, "签名里没有 resolve")
+    res_at = src.find("resolve()")
+    lock_at7 = src.find("with self._lock:")
+    check("resolve 回调在锁内被调用",
+          lock_at7 >= 0 and res_at > lock_at7,
+          f"lock@{lock_at7} resolve@{res_at}")
+    # resolve 必须在**解析客户端引用之前**执行 ——
+    # 否则 resolve 里触发切档时，拿到的还是已被换掉的旧客户端。
+    getattr_at = src.find("func = getattr(self._client, method_name)")
+    check("resolve 在解析客户端引用之前执行（避免用到旧连接）",
+          res_at >= 0 and getattr_at >= 0 and res_at < getattr_at,
+          f"resolve@{res_at} getattr@{getattr_at}")
+
+    # 【行为断言】resolve 必须在**持有锁**的时候执行 ——
+    # 否则「锁内解析」只是源码上的位置关系，实际仍可能错配。
+    det7 = ConcurrencyDetector()
+    cli7 = make_client(det7)
+    lock_owned = [None]
+
+    def _resolve7():
+        # threading.RLock 有 _is_owned()：返回 True 表示**当前线程**持有锁。
+        owned = getattr(cli7._lock, "_is_owned", None)
+        lock_owned[0] = bool(owned()) if owned is not None else None
+        return {"address": 1}
+
+    cli7._timed('write_coil', resolve=_resolve7, value=True, device_id=None)
+    check("resolve 回调执行时确实持有客户端的锁",
+          lock_owned[0] is True, f"_is_owned={lock_owned[0]}")
 
     # 【2026-10-22】防「合并冲突残留把别的功能覆盖掉」
     # 合并 H4（并行下发）与 H5（锁内解析）时，旧的串行块被留在
@@ -527,6 +632,20 @@ def main() -> int:
     check("所有测试桩都已同步「按方法名分发」的新 _timed 契约",
           not stale_stubs, "未同步: " + ", ".join(stale_stubs))
 
+    # 【2026-10-22 review 加固】resolve 契约也要同步 ——
+    # 真实实现的 resolve 是 keyword-only 回调，不 pop 掉的话
+    # 它会被当成底层 write_coil 的实参传下去（TypeError），
+    # 或者更糟：静默不生效，让测试以为走通了新路径。
+    stale_resolve = []
+    for f in sorted(glob.glob(_os.path.join(tests_dir, "test_*.py"))):
+        src2 = io.open(f, encoding="utf-8").read()
+        if "def _timed(" not in src2:
+            continue
+        if "resolve" not in src2:
+            stale_resolve.append(_os.path.basename(f))
+    check("所有测试桩都已同步 resolve 回调契约",
+          not stale_resolve, "未同步: " + ", ".join(stale_resolve))
+
     # --------------------------------------------------------
     print("\n--- 场景 6：竞态的直接检测（不依赖 _timed 的签名）---")
     print("  模拟 review 描述的窗口：")
@@ -584,9 +703,10 @@ def main() -> int:
         t.start()
     time.sleep(1.5)
     stop6.set()
-    for t in t6:
-        t.join(timeout=5)
+    alive6 = join_all(t6, 5, "场景 6 工作线程")
 
+    check("场景 6 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive6, "有线程 join 超时后仍存活")
     check(f"高强度切档下读取零异常（{reads6[0]} 次成功）",
           not race_errors, str(race_errors[:2]))
     # 【2026-10-22 review 修正】非 SocketClosedError 的异常也要断言 ——
@@ -598,6 +718,87 @@ def main() -> int:
           reads6[0] > 0, f"成功读取 {reads6[0]} 次")
     check("确实发生了大量切档（否则等于没测）",
           det6.calls > 50, f"底层调用 {det6.calls} 次")
+
+
+    # --------------------------------------------------------
+    print("\n--- 场景 7：切档时不能「旧地址写新连接」---")
+    print("  两个档案给同一条线圈不同的地址：")
+    print("    档案A → address 11，档案B → address 22")
+    print("  写线圈时记录的地址必须与**写那一刻的档案**一致。")
+    print("  若地址在锁外解析，就会出现「档案已是 B，地址却还是 A 的 11」。")
+    det7 = ConcurrencyDetector()
+    cli7 = make_client(det7)
+    profA = FakeProfile("devA", "档案A",
+                         address_map={"coils": {"robot_running": 11}})
+    profB = FakeProfile("devB", "档案B",
+                         address_map={"coils": {"robot_running": 22}})
+    cli7._profile = profA
+    stop7 = threading.Event()
+    errs7: list[str] = []
+    expected_addr = {"devA": 11, "devB": 22}
+
+    def writer7():
+        while not stop7.is_set():
+            try:
+                # 地址通过 resolve 回调在**锁内**解析 ——
+                # 与真实 coordinated_send 的调用方式一致。
+                cli7._timed('write_coil',
+                            resolve=lambda: {
+                                "address": cli7._map("coils", "robot_running")},
+                            value=True, device_id=None)
+            except Exception as e:      # noqa: BLE001
+                errs7.append(f"writer: {e}")
+            time.sleep(0.001)
+
+    def switcher7():
+        while not stop7.is_set():
+            for p in (profA, profB):
+                if stop7.is_set():
+                    break
+                try:
+                    cli7.switch_profile(p)
+                except Exception as e:      # noqa: BLE001
+                    errs7.append(f"switcher: {e}")
+                time.sleep(0.002)
+
+    t7 = [threading.Thread(target=writer7, daemon=True),
+          threading.Thread(target=switcher7, daemon=True)]
+    for t in t7:
+        t.start()
+    time.sleep(1.2)
+    stop7.set()
+    alive7 = join_all(t7, 5, "场景 7 工作线程")
+
+    check("场景 7 工作线程全部正常退出（否则死锁会被统计成 PASS）",
+          alive7, "有线程 join 超时后仍存活")
+    check("场景 7 写线圈无异常", not errs7, str(errs7[:2]))
+    check(f"确实发生了写线圈（{len(det7.writes)} 次，否则等于没测）",
+          len(det7.writes) > 0, "一次都没写")
+    # 核心断言：地址与当时档案必须匹配。
+    mismatched = [(a, p) for a, p in det7.writes
+                  if expected_addr.get(p) != a]
+    check("写线圈的地址始终与当时的档案一致（没有旧地址写新连接）",
+          not mismatched, str(mismatched[:3]))
+
+    # 【确定性断言】比并发更可靠：让切档**恰好发生在解析地址的那一刻**。
+    # resolve 回调里直接切档（RLock 可重入，同线程不死锁），
+    # 于是「解析地址」与「切档」被强制排成同一时刻 ——
+    # 如果地址是在锁外解析的，这里就会拿到**旧档案**的地址。
+    det7b = ConcurrencyDetector()
+    cli7b = make_client(det7b)
+    cli7b._profile = profA
+    det7b.writes.clear()
+
+    def _resolve7b():
+        # 在解析地址的过程中切档 —— 制造最恶劣的错配窗口
+        cli7b.switch_profile(profB)
+        return {"address": cli7b._map("coils", "robot_running")}
+
+    cli7b._timed('write_coil', resolve=_resolve7b, value=True, device_id=None)
+    w7b = det7b.writes[-1] if det7b.writes else (None, None)
+    check("resolve 在锁内解析地址：切档后拿到的是新档案的地址",
+          w7b[0] == 22 and w7b[1] == "devB",
+          f"写入 address={w7b[0]}，当时档案={w7b[1]}（期望 22 / devB）")
 
     # --------------------------------------------------------
     print("\n" + "=" * 70)

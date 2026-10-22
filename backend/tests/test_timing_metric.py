@@ -80,6 +80,16 @@ class SlowClient:
         真实实现的 on_send 在**锁内、紧邻实际调用之前**触发，
         桩也要照做，否则测不出「send_at 是不是在锁内采的」。
         """
+
+        # 【2026-10-22 review 加固】resolve 也要支持 ——
+        # 真实实现里它是 keyword-only 的「锁内参数解析」回调：
+        # 调它拿到一个 dict，合并进 kwargs（用于把地址解析搬进锁内）。
+        # 桩不 pop 的话，resolve 会被当成 write_coil 的实参传下去。
+        resolve = kw.pop('resolve', None)
+        if resolve is not None:
+            extra = resolve()
+            if extra:
+                kw.update(extra)
         on_send = kw.pop('on_send', None)
         if isinstance(fn, str):
             if on_send is not None:
