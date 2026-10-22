@@ -1183,7 +1183,11 @@ async def set_scene_ranges(req: SceneRangesRequest):
 class TrajectoryRequest(BaseModel):
     """轨迹优化请求体。"""
     points: list[list[float]]   # [[a1..a6], ...] 路径点序列
-    model_key: str = "abb_irb120"
+    # 默认用 IRB 2600-12/1.85 —— 这是我们虚拟产线里实际运行的那台机器人
+    # （Sim IPT 场景 产线搭建2.hemz 里 36 个节点都是这个前缀）。
+    # 用 IRB 120 的限位去判它的轨迹会出错：A3 范围方向都相反
+    # （IRB120 是 -70~200°，IRB2600 是 -180~+75°）。
+    model_key: str = "abb_irb2600_12_185"
     interval_s: float = 1.0     # 相邻点间隔（秒），用于速度估算
 
 

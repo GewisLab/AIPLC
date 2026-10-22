@@ -230,6 +230,31 @@ ROBOT_MODELS = {
         ],
         "notes": "ABB RAPID 编程，MoveJ/MoveL 区分关节与直线，DO 用 SetDO",
     },
+    # 我们虚拟产线实际使用的机型（Sim IPT 场景里的 IRB 2600-12/1.85）。
+    # 官方规则点名的四款是 ABB IRB120/库卡/发那科/埃夫特 —— 那四款**一个都不能删**。
+    # 这一款是额外补的：产线里那台机器人就是它，指令生成与轨迹优化要对准真机。
+    "abb_irb2600_12_185": {
+        "name": "ABB IRB 2600-12/1.85",
+        "maker": "ABB",
+        "axes": 6,
+        "payload_kg": 12.0,
+        "repeatability_mm": 0.04,
+        "max_reach_mm": 1850,
+        "command_style": "RAPID",
+        "lang_name": "RAPID",
+        "move_joint": "MoveJ",
+        "move_linear": "MoveL",
+        "speed_cmd": "Speed",
+        "zone": "Fine",
+        "do_cmd": "SetDO",
+        "supported_commands": [
+            "MoveJ", "MoveL", "MoveC", "Speed", "AccSet", "SetDO",
+            "ResetDO", "WaitTime", "Grip", "Home",
+        ],
+        "notes": "ABB RAPID 编程（与 IRB120 同系）；"
+                 "本机型即虚拟产线中实际运行的 IRB 2600-12/1.85，"
+                 "参数取自 ABB 官方数据表",
+    },
     "kuka_kr_agilus": {
         "name": "库卡 KR AGILUS",
         "maker": "KUKA",

@@ -1,3 +1,42 @@
+/* ================= 全局异常兜底 =================
+   【为什么加这个】
+   app.js 里有 6 个函数（connectAllDevs / switchDev / delProfile / saveProfile /
+   sendCoordinated / togglePeripheral）**完全没有 try/catch**，
+   而 api() 现在会抛异常 —— 用户点了没反应，控制台也只有一条红字。
+   现场答辩时这就是「看起来功能坏了」。
+
+   还有一个更隐蔽的坑：单文件版原来有 12 处空 catch 块，
+   错误被完全吞掉。比如设备面板接口失败，页面永远停在「加载中…」，
+   而操作员以为设备没连上 —— 实际是代码报错了。
+
+   这里加全局监听，把所有漏网的异常都显示到日志区，
+   一行代码兜住所有情况，不用逐个函数改 try/catch。 */
+(function setupGlobalErrorGuard(){
+  function report(kind, detail){
+    try{
+      const el = document.getElementById('log');
+      if(el){
+        const line = document.createElement('div');
+        line.className = 'err';
+        line.textContent = '[' + kind + '] ' + detail;
+        el.insertBefore(line, el.firstChild);
+      }
+      console.error('[' + kind + ']', detail);
+    }catch(e){ addLog('连日志都写不进去就只能靠 console 了：' + e.message, false); }
+  }
+
+  /* 未捕获的 Promise 异常（api() 抛出来的就是这类） */
+  window.addEventListener('unhandledrejection', function(ev){
+    const reason = ev.reason;
+    report('操作失败', (reason && reason.message) ? reason.message : String(reason));
+  });
+
+  /* 同步异常 */
+  window.addEventListener('error', function(ev){
+    report('脚本错误', ev.message || '未知错误');
+  });
+})();
+
 /* ================= 鉴权 fetch 拦截（Step53）=================
    后端在 </head> 前注入了 window.__AUTH_TOKEN__。
    这里统一劫持 fetch，让所有写操作自动带上 token——
@@ -483,7 +522,7 @@ async function loadRules(){
     html += `<div style="margin-top:8px;padding-top:6px;border-top:1px dashed #e5e7eb;color:#6b7280">`
       + `抗误报机制：${r.design.debounce}；${r.design.hysteresis}</div>`;
     box.innerHTML = html;
-  }catch(e){ /* 规则加载失败不阻塞页面 */ }
+  }catch(e){ addLog('规则加载失败不阻塞页面：' + e.message, false); }
 }
 
 async function loadAlarmHistory(){
@@ -505,7 +544,7 @@ async function loadAlarmHistory(){
         + `<td>${h.detail}</td>`;
       body.appendChild(tr);
     });
-  }catch(e){ /* 历史加载失败不阻塞页面 */ }
+  }catch(e){ addLog('历史加载失败不阻塞页面：' + e.message, false); }
 }
 
 async function resetAlarms(){
@@ -520,13 +559,85 @@ async function resetAlarms(){
 // 外设开关状态（与服务端不同步，每次刷新时重新读）
 const periState = { indicator_light: false, fan: false };
 
-function devMsg(text, ok) {
+/* auto=true 表示这是**轮询类**失败（后台自动发的），
+   可以在下次轮询成功时自动消除；
+   默认 false 表示**手动类**（用户刚点的操作），需要他自己看到，
+   只能通过「关闭提示」按钮清除。 */
+function devMsg(text, ok, auto) {
   const el = document.getElementById('devMsg');
   if (!el) return;
   el.textContent = text;
   el.className = 'dev-msg show ' + (ok ? 'ok' : 'bad');
   clearTimeout(devMsg._t);
-  devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  /* 【review 修正 2026-10-22】显示/隐藏「关闭」按钮，
+     让失败常驻提示真的有手动关闭途径（见 index.html 的 devMsgClose）。 */
+  _syncDevMsgClose();
+  /* 【review 修正 2026-10-21】成功消息 5 秒后自动消失没问题，
+     但**失败消息不能消失** ——
+     「设备状态读取失败」这种提示如果 5 秒后就没了，
+     操作员根本没看见，却以为设备是正常的。
+
+     【P3 修正 2026-10-22】上一版只做到「失败常驻」，
+     但漏了清除时机：设备恢复后没有任何路径把它换掉，
+     红色告警会**永久驻留** —— 操作员看到的是
+     「设备读取失败」但设备其实已经好了。
+
+     【review 三轮 2026-10-22 —— 上一版的注释与实现不符】
+     上一版注释声称「下一次成功调用 devMsg(..., true) 会覆盖它
+     并自动隐藏（loadDevices 每 5 秒都会调，所以能自愈）」——
+     但**这条自愈路径根本不存在**：
+       - loadDevices() 的成功分支只调 renderDevices(d)，
+         从不调 devMsg(..., true)
+       - setInterval(loadDevices, 5000) 里也没有任何 devMsg 调用
+
+     结果：一次瞬时失败 → 红色「设备状态读取失败」**永久驻留**，
+     此后设备恢复、列表正常刷新，那条告警还在 ——
+     操作员被一条永不消失的**假告警**持续误导。
+     实测复现：失败 1 次 + 成功轮询 20 次，className 仍是 dev-msg show bad。
+
+     所以「失败常驻」不能无限制，得有明确退出路径：
+       - devMsg(text, ok, **auto**) 的 auto=true 标记「**自动清除类**」
+         （只有轮询失败 loadDevices 会这样标），靠下次成功自愈
+       - 默认的（**手动操作类**：切换失败、控制失败）保持常驻 ——
+         那是用户刚点的操作，需要他看见，只能用「关闭提示」按钮清除
+
+     devMsgClear(true) 只清自动类，手动类留着。 */
+  devMsg._autoFlag = (auto === true);
+  if(ok){
+    devMsg._t = setTimeout(() => { el.className = 'dev-msg'; }, 5000);
+  }
+}
+
+/* 提示条「关闭」按钮的显隐跟随提示条。
+   没有这个同步，按钮就一直是隐藏的死元素。 */
+function _syncDevMsgClose() {
+  const btn = document.getElementById('devMsgClose');
+  const el = document.getElementById('devMsg');
+  if (!btn || !el) return;
+  btn.style.display = (el.className.indexOf('show') >= 0) ? '' : 'none';
+}
+
+/* 清除设备联调提示。
+   autoOnly=true 时**只清自动类**（轮询失败），
+   手动操作类（切换/控制失败）保持常驻 —— 那是用户刚点的操作。
+
+   【review 修正 2026-10-22】上一版这个函数在整个 web/ 里**零引用**
+   （无按钮、无 onclick），属于不可达的死代码 —— 用户没有任何关闭途径。
+   现在有两个真实调用点：
+     1. loadDevices() 成功分支自愈调用（见上）
+     2. 提示条右侧的「关闭」按钮（见 devMsg 的 innerHTML）
+   verify_panels.js 里有断言防止它再次变成死代码。 */
+function devMsgClear(autoOnly) {
+  const el = document.getElementById('devMsg');
+  if (!el) return false;
+  // 手动类提示（未标记 _autoFlag）不清，除非显式传 autoOnly=false
+  if(autoOnly === true && !devMsg._autoFlag) return false;
+  clearTimeout(devMsg._t);
+  el.className = 'dev-msg';
+  el.textContent = '';
+  devMsg._autoFlag = false;
+  _syncDevMsgClose();
+  return true;
 }
 
 //设备档案 id 可能含中文（历史数据），拼接前要编码
@@ -581,13 +692,44 @@ function renderDevices(d) {
     + (meets ? 'dev-ok' : 'dev-bad') + '">'
     + (meets ? '已达标' : '未达标') + '</b></span>'
     + '<span>当前目标 <b>' + esc(d.current_target || '') + '</b></span>';
+
+  /* 标记「已经成功渲染过」——
+     loadDevices 失败时据此判断能不能覆盖列表：
+     成功过一次就别清空（清空会让操作员误以为设备全没了）。 */
+  list.dataset.loaded = '1';
 }
 
 async function loadDevices() {
   try {
     const d = await api('/api/connection/status');
     renderDevices(d);
-  } catch (e) { /* 状态刷新失败不阻塞主流程 */ }
+    /* 【review 修正 2026-10-22】自愈：读到了就说明上次失败是瞬时的，
+       把自动类的失败提示清掉。
+
+       为什么必须在这里显式清：loadDevices 的成功分支原本只调 renderDevices，
+       从不碰 devMsg —— 而 devMsg 的失败态又会永久常驻。
+       两者叠加的结果是「一次瞬时失败 → 假告警永不消失」。
+
+       传 true = 只清自动类。手动操作类（切换档案失败、控制失败）
+       仍然常驻 —— 那是用户刚点的操作，需要他自己看到。 */
+    devMsgClear(true);
+  } catch (e) {
+    /* 这里原来完全吞掉异常，设备面板会永远停在「加载中…」，
+       操作员会以为设备没连上，实际是接口报错。
+       现在明确写出来 —— 失败要说人话。
+
+       【review 修正 2026-10-21】原来失败时直接把 devList.innerHTML
+       整个替换成错误消息 —— 这会把**已经渲染出来的设备列表清空**，
+       操作员看到的不是"读取失败"而是"设备全没了"，更容易误判。
+       改成：保留原列表，错误信息单独显示在提示条里。 */
+    const box = document.getElementById('devList');
+    if(box && !box.dataset.loaded){
+      /* 首次就失败（还没有过成功的列表）—— 这时才显示占位错误 */
+      box.innerHTML = '<div class="dev-msg bad">设备状态读取失败：' + esc(e.message) + '</div>';
+    }
+    devMsg('设备状态读取失败：' + e.message, false, true);  // auto=轮询类
+    addLog('设备状态读取失败：' + e.message, false);
+  }
 }
 
 async function connectAllDevs() {
@@ -898,7 +1040,7 @@ function pollAgentParse(text){
           + `<div class="ag-params">${chips}</div>`;
         loadAgStat();
       }
-    }catch(e){ /* 轮询失败忽略 */ }
+    }catch(e){ addLog('轮询失败忽略：' + e.message, false); }
   }, 500);
 }
 
@@ -940,7 +1082,7 @@ async function loadAgentCaps(){
       acts += `</div>`;
     });
     document.getElementById('agActions').innerHTML = acts;
-  }catch(e){ /* 加载失败不阻塞 */ }
+  }catch(e){ addLog('加载失败不阻塞：' + e.message, false); }
 }
 
 async function loadAgStat(){
@@ -950,7 +1092,7 @@ async function loadAgStat(){
       `已生成程序 <b>${s.generate_total}</b> 个　`
       + `安全拦截 <b>${s.blocked_total}</b> 次　`
       + `语法校验通过率 <b>${s.validate_pass_rate}%</b>`;
-  }catch(e){ /* 统计失败不阻塞 */ }
+  }catch(e){ addLog('统计失败不阻塞：' + e.message, false); }
 }
 
 /* ================= 知识库问答 ================= */
@@ -1058,7 +1200,7 @@ function pollAiResult(question){
         }
         loadKbStat();
       }
-    }catch(e){ /* 轮询失败忽略 */ }
+    }catch(e){ addLog('轮询失败忽略：' + e.message, false); }
   }, 500);
 }
 
@@ -1090,7 +1232,7 @@ async function loadKnowledge(){
         box.appendChild(d2);
       });
     });
-  }catch(e){ /* 加载失败不阻塞 */ }
+  }catch(e){ addLog('加载失败不阻塞：' + e.message, false); }
 }
 
 function showKbDetail(e){
@@ -1116,7 +1258,7 @@ async function loadKbStat(){
       + `　提问 <b>${s.queries}</b> 次`
       + `　检索命中率 <b>${s.hit_rate}%</b>`
       + `　AI 润色 <b>${s.llm_answers}</b> 次`;
-  }catch(e){ /* 统计失败不阻塞 */ }
+  }catch(e){ addLog('统计失败不阻塞：' + e.message, false); }
 }
 
 /* ================= 趋势分析 ================= */
@@ -1362,7 +1504,7 @@ async function loadHistory(hours){
     document.getElementById('hPoints').textContent = d.count;
     document.getElementById('hMs').textContent = d.elapsed_ms + ' ms';
     loadStorageStats();
-  }catch(e){ /* 查询失败不阻塞页面 */ }
+  }catch(e){ addLog('查询失败不阻塞页面：' + e.message, false); }
 }
 
 async function loadStorageStats(){
@@ -1385,7 +1527,7 @@ async function loadStorageStats(){
       .map(([k,v]) => `${k} ${v} 条`);
     document.getElementById('stAlarms').textContent =
       abnormal.length ? abnormal.join('，') : '无异常时段';
-  }catch(e){ /* 统计失败不阻塞页面 */ }
+  }catch(e){ addLog('统计失败不阻塞页面：' + e.message, false); }
 }
 
 function exportCsv(){
@@ -1423,7 +1565,13 @@ async function refreshStatus(){
       document.getElementById('diagMs').textContent =
         (st.diagnosis_ms_last || 0) + ' ms';
     }
-  }catch(e){ /* 状态刷新失败不阻塞主流程 */ }
+  }catch(e){
+    /* 这里原来完全吞掉异常，顶部那排指标（采集频率 / 时延 / 报警计数）
+       会**静默冻结在旧值** —— 评委看到的是一个还在跳动的正常页面，
+       实际后台早就断了。冻结比报错更危险，因为它骗人。
+       现在至少在日志区留一条，页面其他部分照常刷新。 */
+    addLog('状态刷新失败（顶部指标可能显示旧值）：' + e.message, false);
+  }
 }
 
 /* ================= 接收实时数据 ================= */
@@ -1461,6 +1609,14 @@ function connectWS(){
     if(s.temp_1  !== undefined) document.getElementById('temp').textContent = s.temp_1.toFixed(2);
     if(s.voltage_1 !== undefined) document.getElementById('volt').textContent = s.voltage_1.toFixed(1);
     if(s.current_1 !== undefined) document.getElementById('curr').textContent = s.current_1.toFixed(2);
+
+    /* 传感器阈值分级徽标
+       移植自 React 版 SensorPanel.jsx 的 warn/crit 判定（那边是唯一有这个功能的）。
+       阈值取自后端 backend/app/services/diagnostics.py 的同一套判据，
+       与诊断算法保持一致 —— 前端显示的等级和真报警等级不会打架。 */
+    if(s.temp_1  !== undefined) setSensorLevel('lvTemp', s.temp_1, 70, 80, 90, '℃');
+    if(s.voltage_1 !== undefined) setSensorLevel('lvVolt', s.voltage_1, 240, 245, 250, 'V');
+    if(s.current_1 !== undefined) setSensorLevel('lvCurr', s.current_1, null, 10, 15, 'A');
 
     // 负载率（赛题三类核心数据之三，动力学推算值）
     // 读帧顶层字段——后端已在采集循环里从 sensors 提升上来了。
@@ -1698,3 +1854,495 @@ setInterval(loadAiStatus, 5000);    // AI 状态每 5 秒刷新一次
 setInterval(loadAlarmHistory, 10000); // 报警历史每 10 秒刷新一次
 setInterval(loadKbStat, 15000);    // 知识库统计每 15 秒刷新一次
 setInterval(loadDevices, 5000);    // 设备在线状态每 5 秒刷新
+
+/* ================= 一致性验证面板 =================
+   【为什么要有这个面板】
+   决赛要求原文：「验证虚拟仿真与实体控制逻辑的一致性」。
+   后端 /api/consistency/* 三个端点早就实现好了（提交 3e0d226），
+   但原来只有 React 版 web/src/components/ConsistencyPanel.jsx 有界面 ——
+   而现场跑的是这份单文件版，导致这个决赛硬指标在页面上没有任何入口。
+   本段就是把它移植过来（原生 JS，不用 React 语法）。
+
+   【验证方法：写后读回 round-trip】
+   被动只读只能证明「有数据」，写后读回才能证明「字节序与地址映射没有错位」。
+   每个可写信号写入已知探测值 → 立即读回 → 比对 → 恢复原值。
+   恢复失败会明确标红，不会静默留下探测值。 */
+
+/* 后端返回的信号名是拼音（契约里的名字），这里给出中文标签，
+   答辩时评委看中文更直观。 */
+const CV_SIGNAL_LABEL = {
+  robot_running:    '机器人启停',
+  gripper_close:    '夹爪闭合',
+  minglingma:       '指令码',
+  minglingfujiazhi: '指令附加值',
+  minglingzhixing:  '指令执行',
+};
+
+function cvLabel(name){
+  return CV_SIGNAL_LABEL[name] || name;
+}
+
+function cvSetText(id, text, cls){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.innerHTML = cls ? ('<span class="' + cls + '">' + text + '</span>') : text;
+}
+
+/* 设置**已转义**的 HTML 片段。
+   【为什么需要它 —— review 修正 2026-10-21】
+   cvSetText 直接拼 innerHTML，调用方若把用户输入或异常信息塞进去就成了 XSS。
+   典型例子：轨迹优化里 JSON.parse 失败时，V8 的报错会**回显输入原文**：
+       SyntaxError: Unexpected token '<', "<img src=x onerror=alert(1)>" is not valid JSON
+   这个字符串原样进 innerHTML 就会执行。
+
+   用法：凡是内容里可能混入用户输入或异常信息的，**必须**走这个函数，
+   并且在拼接前对动态部分调用 esc()。 */
+function cvSetHtml(id, html, cls){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.innerHTML = cls ? ('<span class="' + cls + '">' + html + '</span>') : html;
+}
+
+/* 执行写后读回一致性验证 */
+async function runConsistencyVerify(){
+  const btn = document.getElementById('cvVerifyBtn');
+  const badge = document.getElementById('cvBadge');
+  if(btn){ btn.disabled = true; btn.textContent = '验证中…'; }
+  if(badge) badge.innerHTML = '';
+  cvSetText('cvWarn', '');
+  cvSetText('cvChecks', '');
+
+  try{
+    const r = await api('/api/consistency/verify', 'POST');
+    renderConsistencyResult(r);
+    addLog('一致性验证：' + (r && r.passed) + '/' + (r && r.total) + ' 一致'
+      + ((r && r.restored) ? '，探测值已恢复' : '，探测值未恢复'), !!(r && r.ok && r.restored));
+  }catch(e){
+    cvSetHtml('cvWarn', '验证失败：' + esc(e.message), 'cv-warn');
+    addLog('一致性验证失败：' + e.message, false);
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '执行一致性验证'; }
+  }
+}
+
+/* 渲染验证结果：一致项统计 + 探测值恢复状态 + 逐项明细表 */
+function renderConsistencyResult(r){
+  if(!r) return;
+
+  const badge = document.getElementById('cvBadge');
+  if(badge){
+    const good = r.ok && r.restored;
+    badge.innerHTML = '<span class="tag ' + (good ? 'write' : 'read') + '">'
+      + (good ? '全部一致' : '存在不一致') + '</span>';
+  }
+
+  const total = r.total ?? 0;
+  const passed = r.passed ?? 0;
+  const allOk = (total > 0 && passed === total);
+  const metrics = document.getElementById('cvMetrics');
+  if(metrics){
+    metrics.innerHTML =
+      '<div class="cv-metric"><span class="v ' + (allOk ? 'ok' : 'bad') + '">'
+        + passed + '/' + total + '</span><span class="l">一致项</span></div>'
+      + '<div class="cv-metric"><span class="v ' + (r.restored ? 'ok' : 'bad') + '">'
+        + (r.restored ? '已恢复' : '未恢复') + '</span><span class="l">探测值状态</span></div>';
+  }
+
+  /* 探测值没恢复 = 现场设备状态被改坏了，必须明确告警，不能静默 */
+  if(!r.restored){
+    cvSetText('cvWarn',
+      '验证过程未能恢复全部探测值，请检查设备状态后重试。留下探测值比不验证更危险。', 'cv-warn');
+  }
+
+  /* 全部校验项都读不到值 → 十有八九是「连错从站」。
+     这个坑踩过很多次：面板显示全 0，却不是代码问题。
+     明确提示操作员切档案，比让他对着 0 发呆有用得多。
+
+     【P3 修正 2026-10-22】原来的判据只认 null/undefined，
+     但注释描述的症状是「读到全 0」—— 这两者对不上：
+       - 连错从站且读失败 → _read_back 返回 None      （原判据能认）
+       - 连上了但寄存器为空 → 读回 0 / False / 0.0   （原判据认不出）
+     Step46 实测现场现象是后者，所以原来这条提示**从来没触发过**。
+
+     现在两种都认：null/undefined 视为「读不到」，
+     0 / false / '' 视为「读到但全空」——
+     因为写后读回的探测值一定不为 0（探测值是特意挑的非零值），
+     读回 0 本身就说明信号没通。*/
+  if(total > 0 && passed === 0 && (r.checks || []).length){
+    const isBlank = (v) => v === null || v === undefined
+                         || v === 0 || v === false || v === '';
+    const allBlank = (r.checks || []).every(c =>
+      isBlank(c.expected) || isBlank(c.actual));
+    if(allBlank){
+      cvSetText('cvWarn',
+        '所有信号都读不到值 —— 多半是当前激活的设备档案与实际连接的从站不是同一个'
+        + '（数字孪生产线走 1502，自研模拟器走 502，连错时读到的就是全 0）。'
+        + '请在「设备联调」里切换到正确档案后重试。', 'cv-warn');
+    }
+  }
+
+  const checks = r.checks || [];
+  const box = document.getElementById('cvChecks');
+  if(box){
+    if(!checks.length){
+      box.innerHTML = '<div class="cv-empty">没有可验证的信号（从站未连接时无法执行写后读回）。</div>';
+      return;
+    }
+    let html = '<div class="cv-sub">逐项结果</div><div class="cv-tbl-wrap"><table class="cv-tbl">'
+      + '<thead><tr><th>信号</th><th>类型</th><th class="num">写入</th>'
+      + '<th class="num">读回</th><th>结论</th></tr></thead><tbody>';
+    for(const c of checks){
+      html += '<tr>'
+        + '<td>' + cvLabel(c.name) + '</td>'
+        + '<td>' + (c.kind ?? '—') + '</td>'
+        + '<td class="num">' + (c.expected ?? '—') + '</td>'
+        + '<td class="num">' + (c.actual ?? '—') + '</td>'
+        + '<td><span class="tag ' + (c.ok ? 'write' : 'read') + '">'
+        + (c.ok ? '一致' : '不一致') + '</span></td>'
+        + '</tr>';
+    }
+    box.innerHTML = html + '</tbody></table></div>';
+  }
+}
+
+/* 加载验证方法说明 + 孪生软件安装位置 */
+async function loadConsistencyMethods(){
+  const btn = document.getElementById('cvMethodsBtn');
+  if(btn){ btn.disabled = true; btn.textContent = '加载中…'; }
+  try{
+    const m = await api('/api/consistency/methods');
+    const inst = await api('/api/integration/install').catch(() => null);
+
+    let html = '<div class="cv-sub">验证方法与安全约束</div>'
+      + '<div class="cv-note" style="margin-bottom:6px">方法：' + (m.method ?? '—') + '</div>'
+      + '<ol class="cv-ol">';
+    for(const s of (m.steps || [])) html += '<li>' + s + '</li>';
+    html += '</ol><div class="cv-note" style="margin-bottom:4px">安全约束</div><ul class="cv-ol">';
+    for(const s of (m.safety || [])) html += '<li>' + s + '</li>';
+    html += '</ul><div class="cv-note">本次将验证的信号：'
+      + (m.writable_signals || []).map(cvLabel).join('、') + '</div>';
+    cvSetText('cvMethods', html);
+
+    /* 孪生软件安装位置：证明「自备运行环境」这条合规要求已落实 */
+    const ib = document.getElementById('cvInstall');
+    if(ib){
+      if(!inst){
+        ib.innerHTML = '';
+      }else if(inst.found){
+        ib.innerHTML = '<div class="cv-sub">孪生软件安装位置</div><div class="cv-tbl-wrap"><table class="cv-tbl"><tbody>'
+          + '<tr><td>安装目录</td><td>' + (inst.root ?? '—') + '</td></tr>'
+          + '<tr><td>版本</td><td>' + (inst.version || '—') + '</td></tr>'
+          + '<tr><td>发现策略</td><td>' + (inst.source ?? '—') + '</td></tr>'
+          + '<tr><td>主程序</td><td>' + (inst.executable ?? '—') + '</td></tr>'
+          + '</tbody></table></div>';
+      }else{
+        ib.innerHTML = '<div class="cv-sub">孪生软件安装位置</div>'
+          + '<div class="cv-empty">未找到安装（' + (inst.reason ?? '未知原因') + '）</div>';
+      }
+    }
+  }catch(e){
+    cvSetHtml('cvMethods', '<div class="cv-warn">加载失败：' + esc(e.message) + '</div>');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '查看方法与安装位置'; }
+  }
+}
+
+/* ================= 运动学参数库与轨迹优化面板 =================
+   【为什么要有这个面板】
+   赛题 2.2.1 第②条：「运动轨迹优化，自动规避奇异点与碰撞风险，缩短无效运动路径」。
+   后端 services/trajectory.py + services/kinematics.py 早就实现好了（提交 3e0d226），
+   原来也只有 React 版有界面，现场的单文件版没有入口 —— 这里移植过来。
+
+   【注意】写的是原生 JS，不是 React。现场加载的是这一份。 */
+
+/* 示例轨迹：故意包含三类问题，便于现场演示优化效果
+   —— 按默认型号 IRB 2600-12/1.85 的限位设计：
+      第 5 点 A5=0        → 奇异点（Cross456 构型看 A5，腕心退化）
+      第 7 点 A2=170      → 超 IRB 2600 的 A2 上限（+155°）
+      第 6 点 A3=120      → 超 IRB 2600 的 A3 上限（+75°）
+      若干共线中间点      → 无效路径可缩短
+
+   ⚠️ 这组数值是照着 IRB 2600 的限位挑的。
+   切到 IRB 120 时限位完全不同（A2 -100~130、A3 -70~200），
+   同一组点会呈现不同的优化结果 —— 这本身就是很好的演示素材。 */
+const TJ_SAMPLE_POINTS = [
+  [0, 0, 0, 0, 0, 0],
+  [10, 20, 30, 40, 50, 60],
+  [20, 40, 60, 80, 100, 120],
+  [30, 60, 90, 120, 150, 180],
+  [40, 80, 120, 160, 200, 0],
+  [50, 100, 150, 200, 60, 300],
+  [60, 170, 120, 240, 120, 350],
+];
+
+const TJ_KIND_LABEL = {
+  singularity: '奇异点',
+  limit: '关节限位',
+  velocity: '超速',
+  accel: '跳变',
+  jump: '跳变',
+  path: '路径',
+};
+
+/* 运动学参数库：展示各型号的约束，作为轨迹优化的依据 */
+async function loadKinematicsModels(){
+  const box = document.getElementById('tjModels');
+  const sel = document.getElementById('tjModel');
+  try{
+    const d = await api('/api/kinematics/models');
+    const list = d.models || [];
+    if(box){
+      if(!list.length){
+        box.innerHTML = '<div class="cv-empty">未加载到运动学参数库。</div>';
+      }else{
+        let html = '';
+        for(const m of list){
+          html += '<div class="tj-model">'
+            + '<div class="tj-model-top"><span class="tj-model-name">' + m.name + '</span>'
+            + '<span class="tj-kind' + (m.config === 'cross456' ? '' : ' warn') + '">'
+            + m.config_name + '</span></div>'
+            + '<div class="tj-model-metrics">'
+            + '<span class="metric">负载 <b>' + m.payload_kg + '</b> kg</span>'
+            + '<span class="metric">臂展 <b>' + m.max_reach_mm + '</b> mm</span>'
+            + '<span class="metric">重复精度 <b>' + m.repeatability_mm + '</b> mm</span>'
+            + '<span class="metric">轴数 <b>' + m.axes + '</b></span>'
+            + '</div>'
+            + (m.scene_override ? '<div class="cv-note ok">已注入场景级关节范围（当前生效）</div>' : '')
+            + '</div>';
+        }
+        box.innerHTML = html;
+      }
+    }
+    if(sel){
+      const cur = sel.value;
+      let opts = '';
+      for(const m of list) opts += '<option value="' + m.model_key + '">' + m.name + '</option>';
+      sel.innerHTML = opts;
+      /* 保留用户已选的型号；没有就默认选产线实际用的 IRB 2600-12/1.85。
+         注意：IRB 2600 的 A3 限位方向与 IRB 120 相反（-180~+75 vs -70~+200），
+         用错型号会把合法姿态判成超限，然后往错方向"夹"。 */
+      const preferred = 'abb_irb2600_12_185';
+      if(cur && list.some(m => m.model_key === cur)){
+        sel.value = cur;
+      }else if(list.some(m => m.model_key === preferred)){
+        sel.value = preferred;
+      }
+    }
+  }catch(e){
+    /* 【P3 修正 2026-10-22】e.message 未转义 ——
+       这是上一轮 XSS 修复的**未覆盖变体**（新增面板时漏掉的两处）。 */
+    if(box) box.innerHTML = '<div class="cv-warn">运动学参数库加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+/* 型号下拉变化时同步更新示例轨迹（换型号意味着限位不同） */
+function tjModelChanged(){
+  const sel = document.getElementById('tjModel');
+  if(!sel) return;
+  const ta = document.getElementById('tjPoints');
+  if(ta && !ta.value.trim()) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+}
+
+/* 加载优化项与阈值说明 */
+async function loadOptimizeMethods(){
+  const box = document.getElementById('tjMethods');
+  try{
+    const m = await api('/api/agent/optimize-methods');
+    let html = '<div class="cv-sub">优化项与阈值</div>'
+      + '<div class="cv-tbl-wrap"><table class="cv-tbl">'
+      + '<thead><tr><th>优化项</th><th>判据</th></tr></thead><tbody>';
+    for(const c of (m.checks || [])){
+      html += '<tr><td>' + c.name + '</td><td>' + c.desc + '</td></tr>';
+    }
+    html += '</tbody></table></div><div class="cv-note">' + (m.note ?? '') + '</div>';
+    if(box) box.innerHTML = html;
+  }catch(e){
+    /* 【P3 修正 2026-10-22】同上，未转义的 e.message */
+    if(box) box.innerHTML = '<div class="cv-warn">优化项加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+/* 执行轨迹优化 */
+async function runTrajectoryOptimize(){
+  const btn = document.getElementById('tjRunBtn');
+  const ta = document.getElementById('tjPoints');
+  const sel = document.getElementById('tjModel');
+  cvSetText('tjError', '');
+  cvSetText('tjResult', '');
+  cvSetText('tjMetrics', '');
+
+  if(btn){ btn.disabled = true; btn.textContent = '优化中…'; }
+  try{
+    const points = JSON.parse(ta.value);
+    if(!Array.isArray(points) || !points.length){
+      throw new Error('轨迹点须为非空数组，形如 [[a1..a6], ...]');
+    }
+    const r = await api('/api/agent/optimize-trajectory', 'POST', {
+      points: points,
+      model_key: sel ? sel.value : 'abb_irb2600_12_185',
+      interval_s: 1.0,
+    });
+    renderTrajectoryResult(r);
+    const s = r.stats || {};
+    addLog('轨迹优化：奇异点修复 ' + (s.singularity_fixed ?? 0)
+      + '，限位夹紧 ' + (s.limit_clamped ?? 0)
+      + '，共线点移除 ' + (s.points_removed ?? 0), r.ok !== false);
+  }catch(e){
+    /* e.message 会回显用户输入原文（JSON.parse 的报错带输入片段），
+       必须转义后再进 DOM —— 见 cvSetHtml 的说明。 */
+    cvSetHtml('tjError', '<div class="cv-warn">优化失败：' + esc(e.message) + '</div>');
+    addLog('轨迹优化失败：' + e.message, false);
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '执行优化'; }
+  }
+}
+
+/* 渲染优化结果：6 项统计 + 问题记录表 + 优化后轨迹 */
+function renderTrajectoryResult(r){
+  if(!r) return;
+  if(r.ok === false){
+    /* r.stats.error 来自后端响应，同样不能裸进 innerHTML */
+    cvSetHtml('tjError', '<div class="cv-warn">'
+      + esc((r.stats && r.stats.error) ? r.stats.error : '优化失败') + '</div>');
+    return;
+  }
+  const s = r.stats || {};
+  const saved = s.travel_saved_deg ?? 0;
+  const metrics = document.getElementById('tjMetrics');
+  if(metrics){
+    metrics.innerHTML =
+      '<div class="cv-metric"><span class="v">' + (r.point_count_before ?? 0) + '</span><span class="l">点数</span></div>'
+      + '<div class="cv-metric"><span class="v ok">' + (r.point_count_after ?? 0) + '</span><span class="l">优化后</span></div>'
+      + '<div class="cv-metric"><span class="v ' + (saved > 0 ? 'ok' : '') + '">' + saved + '</span><span class="l">行程节省 °</span></div>'
+      + '<div class="cv-metric"><span class="v">' + (s.singularity_fixed ?? 0) + '</span><span class="l">奇异点修复</span></div>'
+      + '<div class="cv-metric"><span class="v">' + (s.limit_clamped ?? 0) + '</span><span class="l">限位夹紧</span></div>'
+      + '<div class="cv-metric"><span class="v">' + (s.points_removed ?? 0) + '</span><span class="l">共线点移除</span></div>';
+  }
+
+  const issues = r.issues || [];
+  let html = '';
+  if(issues.length){
+    html += '<div class="cv-sub">问题记录（' + issues.length + ' 项）</div>'
+      + '<div class="cv-tbl-wrap"><table class="cv-tbl">'
+      + '<thead><tr><th>点</th><th>关节</th><th>类型</th><th>处理</th><th>说明</th></tr></thead><tbody>';
+    for(const iss of issues){
+      const kind = TJ_KIND_LABEL[iss.kind] || iss.kind;
+      const corrected = iss.severity === 'corrected';
+      html += '<tr>'
+        + '<td class="num">' + (iss.point_index ?? '—') + '</td>'
+        + '<td class="num">' + (iss.joint_index ?? '—') + '</td>'
+        + '<td><span class="tj-kind' + (corrected ? '' : ' warn') + '">' + kind + '</span></td>'
+        + '<td><span class="tag ' + (corrected ? 'write' : 'read') + '">'
+        + (corrected ? '已修正' : '告警') + '</span></td>'
+        + '<td>' + (iss.detail ?? '') + '</td>'
+        + '</tr>';
+    }
+    html += '</tbody></table></div>';
+  }else{
+    html += '<div class="cv-empty">未发现问题，轨迹合法。</div>';
+  }
+  html += '<div class="cv-sub">优化后轨迹</div>'
+    + '<div class="code-box">' + JSON.stringify(r.optimized ?? []) + '</div>';
+  cvSetText('tjResult', html);
+}
+
+/* 页面加载时初始化这两个面板 */
+(function initVerifyPanels(){
+  const ta = document.getElementById('tjPoints');
+  if(ta) ta.value = JSON.stringify(TJ_SAMPLE_POINTS);
+  loadKinematicsModels();
+  loadOptimizeMethods();
+})();
+
+/* ================= 传感器阈值分级徽标 =================
+   移植自 React 版 web/src/components/SensorPanel.jsx（那边唯一有这个功能）。
+   阈值与后端 backend/app/services/diagnostics.py 的诊断判据保持一致，
+   所以前端徽标的等级和真报警等级不会打架。
+
+   等级：
+     正常 → hint 达到 → warn 达到 → crit 达到
+   徽标显示具体判据值，评委能直接看到"为什么这一格变色"。 */
+function setSensorLevel(id, value, hintHigh, warnHigh, critHigh, unit){
+  const el = document.getElementById(id);
+  if(!el) return;
+  /* 【P3 修正 2026-10-22】原来这里有个 cls 变量，
+     在三个分支里分别赋值成 'src-tag derived' / 'src-tag modeled'，
+     但**从头到尾没被读过** —— 函数末尾是 el.className = 'src-tag'，
+     直接覆盖掉了。所以它是死代码，还会误导读代码的人以为
+     徽标是靠 class 区分等级的（其实靠的是内联 style）。
+     已删除。 */
+  let text = '正常';
+
+  if(critHigh !== null && critHigh !== undefined && value >= critHigh){
+    text = '紧急 ≥' + critHigh + unit;
+    el.style.background = 'var(--danger-light)';
+    el.style.color = 'var(--danger)';
+    el.style.borderColor = '#fca5a5';
+  }else if(warnHigh !== null && warnHigh !== undefined && value >= warnHigh){
+    text = '警告 ≥' + warnHigh + unit;
+    el.style.background = '#fef3c7';
+    el.style.color = 'var(--warn)';
+    el.style.borderColor = '#fcd34d';
+  }else if(hintHigh !== null && hintHigh !== undefined && value >= hintHigh){
+    text = '提示 ≥' + hintHigh + unit;
+    el.style.background = 'var(--primary-light)';
+    el.style.color = 'var(--primary)';
+    el.style.borderColor = '#93c5fd';
+  }else{
+    el.style.background = 'var(--success-light)';
+    el.style.color = 'var(--success)';
+    el.style.borderColor = '#86efac';
+    /* 正常级的上界是「提示阈值」而不是「警告阈值」。
+       【review 修正 2026-10-21】原来这里写的是 warnHigh，
+       导致温度 65℃ 时徽标显示「正常 <80℃」，
+       可 70℃ 就已经进「提示 ≥70℃」了 —— 同一块面板上两个判据自相矛盾。
+       判据应该与实际分级严格一致：
+         正常 < hint  →  提示 ≥ hint  →  警告 ≥ warn  →  紧急 ≥ crit
+       没有提示级的量（如电流 hint=null），
+       正常级上界就退到警告阈值。 */
+    const normalBound = (hintHigh !== null && hintHigh !== undefined) ? hintHigh : warnHigh;
+    text = '正常 <' + normalBound + unit;
+  }
+  el.className = 'src-tag';
+  el.textContent = text;
+}
+
+/* ================= 一键切到数字孪生（1502）=================
+   移植自 React 版 web/src/components/DevicePanel.jsx 的 switchToTwin。
+
+   【为什么必须有这个按钮 —— Step46 实测】
+   现场现象：页面关节位置与速度永远 0.00。
+   实测根因：后端激活的是 502 的 PLC 档案，而 Sim IPT 的数据在 1502。
+   **不是同步机制坏了，是连错了从站。**
+   模拟器 HR 0~11 按设计为空，页面读到真值 0，显示 0.00 而非 --。
+
+   原来要解这个问题得先在页面新建档案再点连接，步骤多；
+   这个按钮把「新建 + 连接 + 切换」压成一次点击。 */
+async function switchToTwin(){
+  devMsg('正在切换到数字孪生（1502）…', true);
+  try{
+    const r = await api('/api/connection/twin', 'POST', {});
+    /* 【P2 修复 2026-10-22】后端 switch_profile() 失败时返回
+         {"ok": false, "message": "...但连接失败..."}，**HTTP 状态仍是 200**，
+       所以 api() 不会抛错 —— 原来只有 catch 分支判失败，
+       结果「切换失败」被当成成功，显示绿色「已切到」。
+
+       这是最坏的一种错：操作员以为切好了，然后对着全 0 的数据发愣
+       （Step46 踩过的坑）。所以必须显式检查 r.ok。 */
+    if(!(r && r.ok)){
+      const why = (r && (r.message || r.error))
+               || '未连上 1502，请确认 Sim IPT 已启动';
+      devMsg('切换失败：' + why, false);
+      addLog('切换数字孪生失败：' + why, false);
+      return;
+    }
+    const target = (r && r.current_target) || '1502';
+    devMsg('已切到数字孪生产线：' + target
+      + '。若关节角仍显示 0.00，请确认 Sim IPT 已启动并连上 1502。', true);
+    addLog('设备已切换到数字孪生：' + target, true);
+    await loadDevices();
+  }catch(e){
+    devMsg('切换失败：' + e.message, false);
+    addLog('切换数字孪生失败：' + e.message, false);
+  }
+}
