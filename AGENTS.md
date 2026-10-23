@@ -400,7 +400,7 @@ D:\ai-robot-competition\
 | pypdf 6.20.1 | ✅ | 用于提取官方规则 PDF |
 | **智谱 GLM-4** | ✅ **已接入** | 模型 `glm-4-flash`，Key 在 `.env`（已 gitignore 排除）。实测意图识别 9/9，响应 1.6s |
 | 数字孪生仿真软件 | ✅ **已对接**（Step57 更新）| **Sim IPT V3.3**，装在 `D:\机器人大赛\Sim IPT\Sim IPT\`。**Modbus 已启用**：Sim IPT 作**主站**连我们的从站 1502，把六关节角写到 HR 0~11 |
-| 工业 AI 智能体 | ✅ **已接入** | `industrial_agent.py`，2 款 PLC（FX5U/S7-1200）+ 2 款机器人，程序生成 0.08~2.8ms，语法校验 100% |
+| 工业 AI 智能体 | ✅ **已接入** | `industrial_agent.py`，**4 款 PLC**（FX5U / S7-1200 / S7-1500 / 汇川 H3U）+ **5 款机器人**（IRB 120 / IRB 2600-12/1.85 / KR AGILUS / LR MATE 200iD / ESTAR），程序生成 0.08~2.8ms，语法校验 100% |
 | MES 数智云系统 | ❌ 未下载 | 百度网盘 `pan.baidu.com/s/1nu2vRDhBnUShvsN800DrlQ` 提取码 `2jwi` |
 | 本机配置 | ✅ 达标 | Win11 26200 / R7 7745HX 8核16线程 / 内存 15.2GB / RTX5060 4GB / D盘可用580GB |
 
@@ -2747,9 +2747,37 @@ page.py 内联 JS、13 个测试文件），要求「把该修的修了」。
 | M12 落库 | ⏸ 已在计划 | 下一项做 |
 
 ### 回归
-xss 22 / auth 39 / broadcast 14 / motion_calc 39 / integration 14 /
-diagnostics 22 / storage 20 / knowledge 24 / logic_check 87
-= **281 项全绿，无回归**
+
+<!-- 2026-10-23 修订：原来这里写「281 项全绿」，只列了 9 个套件。
+     同一批全绿的还有 test_agent(29) / test_trajectory(42) / test_trend(51) /
+     test_sequence(72) / test_consistency(38) / test_ladder_exec(38) /
+     test_concurrency(96) 等——**选一个恰好排除了其它同样全绿脚本的子集，
+     这个口径选择本身在评委面前是负资产**。
+     现在改为给出完整清单与总数，宁可数字大也不藏。 -->
+
+完整回归（离线套件，2026-10-23 实测）：
+
+| 套件 | 项数 | 套件 | 项数 |
+| --- | --- | --- | --- |
+| test_logic_check | 87 | test_concurrency | 96 |
+| test_sequence | 72 | test_knowledge | 24 |
+| test_trend | 51 | test_diagnostics | 22 |
+| test_ws_lifecycle | 42 | test_storage | 20 |
+| test_trajectory | 42 | test_timing_metric | 19 |
+| test_ladder_exec | 38 | test_lint_hardening | 32 |
+| test_coordinated | 27 | test_multi_device | 24 |
+| test_xss | 22 | test_broadcast | 14 |
+| test_auth | 39 | test_motion_calc | 39 |
+| test_agent | 29 | test_motion_integration | 14 |
+| test_connection | 44 | test_consistency | 38 |
+
+另有需外部依赖的套件：`test_ai_conn`（需GLM-4 Key）、
+`test_modbus_conn` / `test_connection`（需从站在线）、`soak_test`（长稳，需显式启动）。
+
+**答辩口径**：全部离线套件 100% 通过，**不挑子集**。
+若需引用单一数字，请现场跑
+`for f in backend/tests/test_*.py; do python $f; done`
+取实时总数，而不是引用文档里的历史值。
 
 ### ⚠️ 本步踩的坑（都是自己写的测试代码）
 

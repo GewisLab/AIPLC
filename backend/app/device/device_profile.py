@@ -71,8 +71,18 @@ def _default_address_map() -> dict:
             "robot_running": config.ADDR_ROBOT_RUNNING,
             "gripper_close": config.ADDR_GRIPPER_CLOSE,
             # 外设控制（任务H）：官方 2.2.2 要求控制指示灯与风扇
-            "indicator_light": 3,
-            "fan": 4,
+            #
+            # 【为什么这两个地址不在 config.py 也不在 contract.py】
+            # 它们是赛题要求的外围设备**仿真对象**，属于从站侧私有地址，
+            # 而非孪生数据契约的一部分——
+            # `contract.SIGNALS` 的 `COIL_CMD_EXECUTING = 5` 跳过了 3、4。
+            #
+            # 所以这不是「抄漏了」也不是「配置漂移」，而是有意的仿真扩展。
+            # 但它们确实是**硬编码**（其他地址都从 config 导入），
+            # 所以在这里显式标注，避免被当成疏漏：
+            # 改这两个地址时只需改这里，config.py 的 ADDR_* 不受影响。
+            "indicator_light": 3,   # 仅仿真从站私有，不在契约内
+            "fan": 4,               # 同上
         },
         "holding_regs": {
             "temp": config.ADDR_TEMP,

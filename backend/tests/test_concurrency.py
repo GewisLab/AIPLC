@@ -289,6 +289,12 @@ def make_client(detector):
     c._connected = True
     c._connected_target = "127.0.0.1:502#1"
     c._latencies = []
+    # 【2026-10-23】同步 P1-4 新增的秒级聚合桶。
+    # 本文件用 __new__ 绕过 __init__，字段必须手工补齐，
+    # 否则 _record_latency 走到桶聚合时会抛
+    #     AttributeError: 'ModbusDeviceClient' object has no attribute '_bucket_lock'
+    c._lat_buckets = {}
+    c._bucket_lock = threading.Lock()
     c._profile_store = None
     # 地址表用最简单的：直接给几项
     c._addr_map = {"coils": {"robot_running": 1, "gripper_close": 2},
