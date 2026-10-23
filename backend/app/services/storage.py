@@ -66,7 +66,15 @@ CLEANUP_INTERVAL = 3600   # 每小时清理一次过期数据
 # ============ 查询 limit 的合法区间 ============
 # limit 最终会进 `step = total / limit` 与 `range(limit)`，
 # 因此 0 会 ZeroDivisionError、负数会静默返回空点阵。
-# 上限 50000 是为了兜住「传 10**9」这类把整库读进内存的请求。
+#
+# ⚠️ 上限 50000 到底防的是什么，说准确：
+# SQL 层的 `fetchall()` 早把时间窗内的**全部行**读进了内存，
+# limit 限制的是**抽稀后返回给调用方的点数**，不是 SQL 读了多少行。
+# 所以 limit=10**9 的真实危害是：
+#   sampled = [rows[int(i * step)] for i in range(limit)]
+# 这一行会按 limit 的规模去构造列表（10 亿元素）→ 内存耗尽；
+# 夹到 50000 正是为了把这个构造规模限制住。
+# （顺带也限制了返回给前端/JSON 序列化的点数。）
 QUERY_LIMIT_MIN = 1
 QUERY_LIMIT_MAX = 50000
 

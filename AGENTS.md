@@ -3026,7 +3026,7 @@ FastAPI 只保证它是 int，**不保证它是正数**，于是：
 | `0` | `ZeroDivisionError` | **接口 HTTP 500**，监控页曲线整块白屏 |
 | `-5` | 200 + `count=50, returned=0` | **静默空点阵**，看不出是参数错还是没数据 |
 | `None` / `"abc"` | `TypeError` | 500 |
-| `10**9` | 200 | 把整库读进内存（7天约 60 万点） |
+| `10**9` | 200 | 抽稀结果列表按 limit 规模膨胀（10 亿元素）→ 内存耗尽 |
 
 对答辩现场来说，这等价于「URL 里手滑改个数字，监控页整页白屏」。
 
@@ -3056,16 +3056,47 @@ def _normalize_limit(limit: Any) -> int:
 | `/api/history?limit=-5` | 200 但 `returned=0` | 200，返回 1 点 |
 | `/api/trend?limit=0` | HTTP **500** | 200 + `ok:false`「数据不足」友好提示 |
 | `limit=None` / `"abc"` | `TypeError` | 200，返回 1 点 |
-| `limit=10**9` | 全库读入内存 | 夹到 50000 |
+| `limit=10**9` | 抽稀结果列表膨胀 | 夹到 50000 |
 
 ### 回归
 
-- 新增 `backend/tests/test_limit_guard.py`（21 项，含夹取行为/边界不崩/
-  正常 limit 无回归/抽稀仍保留最新点四组）—— **21/21 通过**
+- 新增 `backend/tests/test_limit_guard.py`（24 项，含夹取行为/边界不崩/
+  正常 limit 无回归/抽稀仍保留最新点/浮点特殊值五组）—— **24/24 通过**
 - 原有测试脚本全量：test_storage、test_auth、test_trend、test_consistency、
   test_coordinated、test_lint_hardening、test_connection（44/44）、
   test_modbus_conn（字节序 ABCD 确认，采集 1212.7Hz）等**均通过**
 - 端到端：首页 200、58 条接口路径、真实 Modbus 采集 10.1Hz / 764 样本 / 0 错误
+
+### PR #29 的 AI 审查意见与处理（2026-10-23 22:32）
+
+审查结论：P0/P1 = 0，可合入；提出 P2（测试文件约定）与 P3（注释表述）各 1 条。**两条都成立，已全部修掉。**
+
+**P2（测试文件与仓库约定不一致）** —— 原 `test_limit_guard.py` 在模块顶层
+直接执行（设环境变量、写库、跑 24 条断言、`sys.exit(1)`），
+而同目录 22 个测试文件全部是 `if __name__ == "__main__": sys.exit(main())`。
+审查点出的三个失败模式都已实测确认并消除：
+
+| 风险 | 原行为 | 现行为 |
+| --- | --- | --- |
+| import 即跑用例，失败时 import 阶段抛 SystemExit 中断收集器 | 是 | **否**（实测 import 后 `results` 长度为 0） |
+| `os.environ["AIPLC_DATA_DIR"]` 永久改写且不恢复，`device_profile.py:46` 也读同一变量 | 是 | **否**（改为直接改 `storage` 模块的 `DB_DIR`/`DB_PATH`，finally 精确还原） |
+| storage 若已被 import，改环境变量**无效** → 50 条伪造样本写进真实 `data/samples.db` | 是 | **否**（改模块属性无论何时都生效；实测真实库 size/mtime 均未变） |
+| `mkdtemp()` 从不清理，每次运行残留 samples.db + WAL | 是 | **否**（`finally` 里 `shutil.rmtree`；实测运行后残留 0 个） |
+
+改为直接改写 `storage_mod.DB_DIR` / `DB_PATH` 而非环境变量，
+是因为 `storage.py:59` 的 `DB_PATH` 在 **import 时绑定一次** ——
+环境变量只在「storage 尚未被导入」时有效，这是原写法最危险的点。
+
+**P3（注释声称的内存防护与实际 SQL 不符）** —— 原注释写
+「上限 50000 是为了兜住把整库读进内存的请求」，但 SQL 的 `fetchall()`
+**早把时间窗内全部行读进内存了**，limit 限制的是**抽稀后返回给调用方的点数**，
+不是 SQL 读了多少行。真实危害是
+`sampled = [rows[int(i * step)] for i in range(limit)]`
+会按 limit 的规模构造列表（10 亿元素）→ 内存耗尽。
+注释已改为如实表述，AGENTS.md 里的两处同样表述也一并更正。
+
+> 教训：**给不出具体代码路径支撑的"防护"表述不要写进注释**。
+> 写"防 XX"之前先确认 XX 的真实触发机制是什么。
 
 ### 顺带核实（未改动，仅记录）
 
