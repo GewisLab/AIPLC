@@ -99,7 +99,7 @@ export function KnowledgePanel() {
       title="工业知识智能服务"
       right={
         <Pill tone={kb?.meets_requirement ? "ok" : "warn"}>
-          {kb?.total ?? 0} 条
+          {kb?.total ?? 0} 条 · 官方 ≥{kb?.requirement ?? 20}
         </Pill>
       }
     >

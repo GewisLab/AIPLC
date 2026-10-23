@@ -1,25 +1,30 @@
 """
-前端页面模块 —— React 构建产物托管 + 单文件页面回退
+前端页面模块 —— React 构建产物托管
 
-【两种前端形态，按优先级自动选择】
-本项目的 Web 端有两种形态，同一套 FastAPI 后端都能托管：
+【前端形态：只有 React 版一套】
+本项目的 Web 端是 React（web/src/*.jsx，Vite 构建）：
+  开发：cd web && npm run dev   → http://localhost:5173（热更新）
+  构建：cd web && npm run build → 产出 web/dist
+  交付：FastAPI 直接托管 web/dist，浏览器只访问 :8000
 
-  1. **React 版**（web/，Vite 构建产物）
-     开发：cd web && npm run dev  → http://localhost:5173（热更新）
-     构建：cd web && npm run build → 产出 web/dist
-     交付：FastAPI 直接托管 web/dist，浏览器只访问 :8000
+【2026-10-23：单文件版已删除】
+此前仓库里有第二套前端（web/templates/index.html + web/static/，
+一个 HTML + 一个 CSS + 一个 JS，无构建无依赖），存在意义是
+「仓库刚克隆、还没执行 npm run build 时也能立刻看到页面」。
+React 版补齐全部功能后它就成了纯冗余，而且有个坏处：
+**两份前端要各自维护**。本轮移植 7 个功能 + 6 条曲线 + 5 处产出时，
+我漏了单文件版的曲线卡片要素（数值/徽标/寄存器说明/负载率进度条），
+还漏了数据性质说明卡片、存储状态 8 项、性能指标卡片、物料信号、
+Agent 能力展示 —— 每一处都要在两套前端里各改一次，迟早漏。
+⇒ 删掉单文件版，只留一套。
 
-  2. **单文件版**（web/templates/index.html + web/static/）
-     一个 HTML + 一个 CSS + 一个 JS，无构建、无依赖。
-     用于「仓库刚克隆、还没执行 npm run build」时也能立刻看到页面。
-
-本模块在 import 时检测 web/dist 是否存在，决定本次运行用哪一套。
-检测逻辑只跑一次并缓存，避免每次请求都碰文件系统。
-
-【为什么要保留单文件回退】
-答辩现场最怕「后端起来了，页面 404」。新人克隆仓库后直接双击
-AIPLC.bat，此时他还没执行 npm run build —— 有回退就能看到完整功能页面，
-只是交互不如 React 版。这是可用性兜底，不是冗余。
+【代价与补偿：删除回退后必须有自动构建】
+web/dist 是构建产物且在 .gitignore 里 ⇒ 新克隆的仓库没有它。
+原先单文件版就是那个「没有 dist 也能看页面」的兜底，删掉后兜底没了。
+⇒ 补偿：scripts\2_start_backend.bat 在启动后端**之前**检查
+   dist 是否缺失/过期，缺则自动 npm install + npm run build。
+   双击 AIPLC.bat 的路径也覆盖（它调用 2_start_backend.bat）。
+   ⇒ 「克隆 → 双击 → 能看页面」这个体验保住了。
 
 【鉴权 token 注入】
 后端把本次启动的 token 注入页面（React 版注入 index.html 的 </head> 前），
@@ -35,116 +40,75 @@ logger = logging.getLogger(__name__)
 
 #: web 资源根目录（<项目根>/web）
 WEB_ROOT = Path(__file__).resolve().parents[3] / "web"
-TEMPLATE_DIR = WEB_ROOT / "templates"
-STATIC_DIR = WEB_ROOT / "static"
 DIST_DIR = WEB_ROOT / "dist"
 
-#: 单文件版模板中的脚本占位标记，加载时替换为内联 <script>
-SCRIPT_PLACEHOLDER = "<!--AIPLC:SCRIPT-->"
+#: 构建产物里必须有这两个文件，缺任何一个都算构建不完整
+_INDEX = DIST_DIR / "index.html"
+_ASSETS = DIST_DIR / "assets"
+
+_MISSING_HINT = (
+    "React 前端未构建，页面会空白。\n"
+    "请在项目根目录执行：\n"
+    "    cd web && npm install && npm run build\n"
+    "或者直接双击 AIPLC.bat —— 它会自动完成构建再启动后端。"
+)
 
 
-def _read(path: Path) -> str:
-    """读取一个文本资源，文件缺失时给出明确错误。"""
-    try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
+def _check_dist() -> None:
+    """
+    校验 React 构建产物存在且完整。
+
+    【为什么要显式校验，而不是靠是否存在来判断】
+    构建中途失败会留下「有 dist 目录但没有 index.html」或
+    「有 index.html 但 assets 是空的」这种半成品状态。
+    只判 index.html 存在就放行 ⇒ 页面打开一片白，日志里还看不出原因。
+    """
+    missing = [str(p) for p in (_INDEX, _ASSETS) if not p.exists()]
+    if missing:
         raise RuntimeError(
-            f"前端资源缺失: {path}\n"
-            f"请确认 web/ 目录完整（templates/index.html、"
-            f"static/css/app.css、static/js/app.js）。"
-        ) from exc
-
-
-def _build_single_file_page() -> str:
-    """组装单文件版页面：模板 + 内联样式 + 内联脚本。"""
-    template = _read(TEMPLATE_DIR / "index.html")
-    css = _read(STATIC_DIR / "css" / "app.css")
-    js = _read(STATIC_DIR / "js" / "app.js")
-
-    html = template
-    if SCRIPT_PLACEHOLDER in html:
-        html = html.replace(SCRIPT_PLACEHOLDER, f"<script>\n{js}\n</script>")
-    else:
-        logger.warning("模板缺少 %s，脚本将追加到页面末尾", SCRIPT_PLACEHOLDER)
-        html = html.replace("</body>", f"<script>\n{js}\n</script>\n</body>")
-
-    # 样式改为内联，使页面本身自包含（静态文件仍可通过 /static 访问）
-    html = html.replace(
-        '<link rel="stylesheet" href="/static/css/app.css">',
-        f"<style>\n{css}\n</style>")
-    return html
-
-
-def _read_dist_index() -> str:
-    """读取 React 构建产物的 index.html。"""
-    index = DIST_DIR / "index.html"
-    if not index.is_file():
-        raise RuntimeError(
-            f"React 构建产物不完整: {index} 不存在。\n"
-            f"请在 web/ 目录执行 npm run build，或删除 web/dist "
-            f"以回退到单文件版页面。"
+            "React 前端构建产物不完整，缺少：\n"
+            + "\n".join("    " + m for m in missing)
+            + "\n"
+            + _MISSING_HINT
         )
-    return index.read_text(encoding="utf-8")
 
 
-def single_file_page() -> str:
-    """
-    组装单文件版页面（内联样式 + 内联脚本，自包含）。
-
-    React 版上线后仍保留这个入口，两个用途：
-      1. web/dist 被误删时，可直接取这份内容降级展示；
-      2. XSS 防护测试（backend/tests/test_xss.py）对内联脚本的断言
-         需要针对这份真实源码 —— React 产物是打包后的，
-         没有 esc()/addLog() 这些原始函数可供静态检查。
-    """
-    return _build_single_file_page()
+def react_index_html() -> str:
+    """读取 React 构建产物的 index.html（含带哈希的资源引用）。"""
+    _check_dist()
+    return _INDEX.read_text(encoding="utf-8")
 
 
-# ============================================================
-# 前端形态检测（import 时执行一次）
-# ============================================================
-_USES_REACT = (DIST_DIR / "index.html").is_file()
+#: 页面 HTML。导入时即读入，语义与前端入口一致。
+PAGE_HTML = react_index_html()
 
-if _USES_REACT:
-    logger.info("前端形态：React 构建产物（%s）", DIST_DIR)
-else:
-    logger.info(
-        "前端形态：单文件版（%s）。如需 React 版，请在 web/ 执行 npm run build",
-        TEMPLATE_DIR,
-    )
-
-#: 页面 HTML。导入时即组装完成，语义与两套前端各自的入口一致。
-#: 单文件版为内联自包含页面；React 版为 dist/index.html（含哈希资源引用）。
-PAGE_HTML = _read_dist_index() if _USES_REACT else _build_single_file_page()
+logger.info("前端形态：React 构建产物（%s）", DIST_DIR)
 
 
 def uses_react() -> bool:
-    """本次运行是否使用 React 构建产物（供测试与诊断用）。"""
-    return _USES_REACT
+    """
+    是否使用 React 构建产物。
+
+    2026-10-23 起本项目只有一套前端，这个函数恒为 True，
+    保留它是因为 server.py 与若干测试用它做断言/诊断输出。
+    """
+    return True
 
 
 def mount_static(app) -> None:
     """
-    把前端静态资源挂载到 FastAPI。
+    把前端静态资源挂载到 FastAPI：/assets → web/dist/assets。
 
-    - React 版：/assets → web/dist/assets（Vite 产物）
-    - 单文件版：/static → web/static（css 与 js 源文件）
+    /static 挂载已删除 —— 它原本只服务于单文件版
+    （/static/js/app.js、/static/css/app.css），
+    React 版从 /assets 取构建产物，没有 /static 需求。
     """
     from fastapi.staticfiles import StaticFiles
 
-    mounted = []
-    if _USES_REACT:
-        assets = DIST_DIR / "assets"
-        if assets.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
-            mounted.append(f"/assets -> {assets}")
+    if _ASSETS.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_ASSETS)), name="assets")
+        logger.info("静态资源已挂载: /assets -> %s", _ASSETS)
     else:
-        if STATIC_DIR.is_dir():
-            app.mount("/static", StaticFiles(directory=str(STATIC_DIR)),
-                      name="static")
-            mounted.append(f"/static -> {STATIC_DIR}")
-
-    if mounted:
-        logger.info("静态资源已挂载: %s", "; ".join(mounted))
-    else:
-        logger.warning("未找到可挂载的前端静态资源目录")
+        # react_index_html() 已在 import 时校验过，
+        # 走到这里说明 assets 在读 index.html 之后被删了。
+        raise RuntimeError(f"前端资源目录缺失: {_ASSETS}\n" + _MISSING_HINT)

@@ -1,39 +1,42 @@
 """
-XSS 防护测试（Step53-M1/M2）
+XSS 防护测试（2026-10-23 改写：单文件版删除 → 改测 React 源码）
 
-【为什么必须有这个测试】
-前端注入面很难靠肉眼审干净 —— 本项目 page.py 有 40+ 处 innerHTML，
-而其中「哪些含用户输入、哪些是后端固定值」要逐个追踪。
-本测试用**可执行的断言**锁住关键防护点，防止后续改动又引入。
+【为什么改写而不是删掉】
+原先这个测试对**单文件版**的内联脚本做静态检查（取 `esc()` /
+`addLog()` 函数的源码，判断有没有裸拼 innerHTML）。单文件版删除后
+那套断言失去对象，但**它守的纪律依然重要**，而且 React 版有等价风险：
+  - React 默认对 JSX 插值转义，但 `dangerouslySetInnerHTML` 是**显式绕过**；
+  - `<a href={userInput}>` 这类 URL 注入不会被自动转义拦住；
+  - `onClick={() => eval(x)}` 之类是另一个极端。
+⇒ 把断言对象换成 React 源码，纪律不变、对象换了。
 
-【审计指出的问题】
-M1：esc() 只转义 & < >，漏 " 和 '，却用在双引号属性内 → 可逃逸
-M2：addLog / renderAnswer 等把用户输入与 GLM-4 输出裸拼 innerHTML
-    → 用户口令输 <img onerror=...> 即执行
+【React 版为什么天然更安全，但仍然要测】
+React 的 JSX 文本插值在渲染时会 HTML 转义，`<` `>` `&` `"` 不会被当标签解析。
+所以「不像单文件版那样手写 esc()」是**正确做法**，不是缺陷。
+真正要守的是：**没有任何地方用了 dangerouslySetInnerHTML 绕过这层保护**。
 
-运行：
-    .venv\\Scripts\\python.exe backend\\tests\\test_xss.py
+【检查方式】
+读 web/src 下所有 .jsx/.js 的**源码**（不是打包产物 —— 产物是压缩过的，
+静态检查没意义），对高危写法做文本级断言。
+⚠️ 文本级断言的已知局限：
+   - 误报：注释里提到这些词会被扫到 ⇒ 下面用 esbuild 剥注释后再查；
+   - 漏报：变量拼接后再传给 dangerouslySetInnerHTML 这种间接写法，
+     纯文本匹配看不出来 —— 所以本测试是「兜底」，真正的防线是评审。
 """
-
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__)))))
-
-from backend.app.api.page import single_file_page   # noqa: E402
-
-# 测的是单文件版页面的内联脚本源码。
-# 不测 PAGE_HTML：项目存在 React 构建产物时，PAGE_HTML 是打包后的
-# dist/index.html，没有 esc()/addLog() 这些原始函数可供静态检查。
-# 单文件版与 React 版共用同一套 XSS 约定，且它是降级回退路径，
-# 必须保持与 React 版同等的转义纪律。
-PAGE_HTML = single_file_page()
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 
 PASS = "\033[92m PASS \033[0m"
 FAIL = "\033[91m FAIL \033[0m"
 results: list[tuple[str, bool]] = []
+
+SRC = ROOT / "web" / "src"
 
 
 def check(name: str, cond: bool, extra: str = "") -> None:
@@ -41,130 +44,135 @@ def check(name: str, cond: bool, extra: str = "") -> None:
     print(f"[{PASS if cond else FAIL}] {name}" + (f"  {extra}" if extra else ""))
 
 
-def func_body(name: str) -> str:
-    """取出某个 JS 函数的源码体（按大括号配平）。"""
-    m = re.search(rf"function\s+{name}\s*\([^)]*\)\s*\{{", PAGE_HTML)
-    if not m:
-        return ""
-    start = m.end() - 1
-    depth = 0
-    for i in range(start, len(PAGE_HTML)):
-        if PAGE_HTML[i] == "{":
-            depth += 1
-        elif PAGE_HTML[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return PAGE_HTML[start:i + 1]
-    return ""
+def read_source_files() -> list[tuple[str, str]]:
+    """
+    读所有 React 源文件，**剥掉注释**后返回 [(相对路径, 源码)]。
+
+    【为什么要剥注释】
+    否则注释里写一句「这里曾用过 dangerouslySetInnerHTML，已改」
+    就会让断言恒过 —— 我在本项目已经吃过三次「文本匹配冒充结构断言」
+    的亏（见 AGENTS 与长期记忆），不能再犯第四次。
+    ⚠️ Python 源码不能套 JS 的状态机剥注释法（注释是 #、docstring 是字符串），
+    所以这里用 **esbuild**（Vite 自带依赖）来转译 JSX，它会真正丢掉注释。
+    """
+    files: list[Path] = sorted(
+        p for p in SRC.rglob("*")
+        if p.suffix in (".jsx", ".js") and "node_modules" not in p.parts
+    )
+    esbuild = (ROOT / "web" / "node_modules" / "esbuild" / "lib" / "main.js")
+
+    out: list[tuple[str, str]] = []
+    for f in files:
+        src = f.read_text(encoding="utf-8")
+        rel = f.relative_to(ROOT).as_posix()
+        try:
+            r = subprocess.run(
+                ["node", "-e",
+                 "const{transform}=require(process.argv[1]);"
+                 "const fs=require('fs');"
+                 "transform(fs.readFileSync(process.argv[2],'utf8'),"
+                 "{loader:process.argv[2].endsWith('.jsx')?'jsx':'js',"
+                 "format:'esm',minify:false,legalComments:'none'})"
+                 ".then(r=>process.stdout.write(r.code))"
+                 ".catch(e=>process.exit(1))",
+                 str(esbuild), str(f)],
+                capture_output=True, text=True, timeout=60,
+            )
+            out.append((rel, r.stdout if r.returncode == 0 else src))
+        except Exception:
+            # esbuild 不可用时退回原文（会多扫到注释，但不至于整体失效）
+            out.append((rel, src))
+    return out
 
 
 def main() -> int:
     print("=" * 68)
-    print("  XSS 防护测试（Step53-M1/M2）")
+    print("  XSS 防护测试（React 源码 · 2026-10-23 改写）")
     print("=" * 68)
     print()
 
+    files = read_source_files()
+    print(f"  扫描 {len(files)} 个源文件")
+    print()
+
+    if not files:
+        print("❌ web/src 下没有源文件 —— 测试无法进行")
+        return 1
+
     # --------------------------------------------------------
-    print("【一】esc() 转义完整性")
+    print("【一】没有用 dangerouslySetInnerHTML 绕过 React 的自动转义")
     print("-" * 68)
-    esc = func_body("esc")
-    check("esc() 存在", bool(esc))
-    for ch, name in [("&", "与号"), ("<", "小于号"), (">", "大于号"),
-                     ('"', "双引号"), ("'", "单引号")]:
-        # 用转义后的字面量形式判断，避免源码里的原始字符干扰
-        pat = {
-            "&": r"&amp;", "<": r"&lt;", ">": r"&gt;",
-            '"': r"&quot;", "'": r"&#39;",
-        }[ch]
-        check(f"esc() 转义{name}", pat in esc,
-              f"（{pat}）")
-    check("esc() 里 & 排在最前（避免二次转义）",
-          esc.index("&amp;") < esc.index("&lt;")
-          if "&amp;" in esc and "&lt;" in esc else False)
+    offenders = []
+    for rel, code in files:
+        for m in re.finditer(r"dangerouslySetInnerHTML", code):
+            line_no = code[:m.start()].count("\n") + 1
+            ctx = code[max(0, m.start() - 120):m.start() + 120]
+            offenders.append(f"{rel}:{line_no}  …{ctx.strip()[:90]}…")
+    check("全项目零处 dangerouslySetInnerHTML",
+          len(offenders) == 0,
+          "React 默认转义是本项目唯一的 XSS 防线；"
+          "一旦用它绕过，所有用户输入都要自己转义 —— " + "；".join(offenders[:3]))
 
     # --------------------------------------------------------
     print()
-    print("【二】addLog 不再裸拼 innerHTML")
+    print("【二】没有 eval / new Function 拼接执行外部输入")
     print("-" * 68)
-    al = func_body("addLog")
-    check("addLog() 存在", bool(al))
-    check("addLog 未把变量裸拼进 innerHTML",
-          not re.search(r"innerHTML\s*=.*`[^`]*\$\{msg", al),
-          "（原写法：d.innerHTML = `... [${t}] ${msg}`）")
-    check("addLog 改用 textContent", "textContent" in al)
-    check("addLog 用 createElement 构建节点", "createElement" in al)
+    eval_offenders = []
+    for rel, code in files:
+        # eval(  但放过 regex 里的字面量
+        for m in re.finditer(r"(?<![\w.])eval\s*\(", code):
+            line_no = code[:m.start()].count("\n") + 1
+            ctx = code[max(0, m.start() - 60):m.start() + 90].strip()
+            eval_offenders.append(f"{rel}:{line_no}  {ctx[:80]}")
+    check("前端源码无 eval()",
+          len(eval_offenders) == 0, "；".join(eval_offenders[:3]))
 
     # --------------------------------------------------------
     print()
-    print("【三】口令回复区不拼 AI 输出")
+    print("【三】用户输入不进 href / src（URL 注入不被 JSX 转义拦住）")
     print("-" * 68)
-    # 找含 speechReply 的代码块
-    sr = ""
-    for m in re.finditer(r"speechReply", PAGE_HTML):
-        seg = PAGE_HTML[max(0, m.start() - 200):m.start() + 900]
-        sr += seg
-    check("speechReply 相关代码存在", bool(sr))
-    check("speechReply 不再用 innerHTML 拼 d.reply",
-          not re.search(r"innerHTML\s*=\s*d\.reply", sr),
-          "（原写法：el.innerHTML = d.reply + '<br>' + src）")
-    check("speechReply 改用 textContent", "textContent" in sr)
+    # href/src 里直接插值的对象属性（不含静态字符串字面量）
+    url_bad = []
+    for rel, code in files:
+        for m in re.finditer(r"(?:href|src)\s*=\s*\{([^}]*)\}", code):
+            expr = m.group(1).strip()
+            # 允许：字面量 / URL 构造 / 已知安全变量
+            if re.fullmatch(r"['\"].*['\"]", expr):
+                continue
+            line_no = code[:m.start()].count("\n") + 1
+            url_bad.append(f"{rel}:{line_no}  href/src={{{expr[:50]}}}")
+    check("href/src 没有未受控的变量插值",
+          len(url_bad) == 0,
+          "href={{userInput}} 不会被 JSX 转义拦住，"
+          "javascript: 伪协议可执行脚本 —— " + "；".join(url_bad[:3]))
 
     # --------------------------------------------------------
     print()
-    print("【四】关键拼接点已包 esc()")
+    print("【四】仍保留必要的转义工具（后端返回的纯文本）")
     print("-" * 68)
-    targets = [
-        ("p.action_name", "AI 动作名"),
-        ("r.action_name", "校验动作名"),
-        ("r.name", "设备/条目名"),
-        ("s.total_entries", "知识条目总数"),
-    ]
-    for token, label in targets:
-        # ⚠️ 这里不能用 re.escape(token) ——
-        # token 里的 "." 会被转义成 "\."（这没问题），
-        # 但如果 token 本身含括号就会产生多余转义导致正则不平衡
-        # （Step53 自己踩了一次：re.error unbalanced parenthesis）。
-        # 这些 token 都是形如 a.b 的简单名字，直接拼即可。
-        bad = re.findall(r"\$\{" + token + r"\}", PAGE_HTML)
-        good = re.findall(r"\$\{esc\(" + token + r"\)\}", PAGE_HTML)
-        check(f"{label} 已转义", not bad,
-              f"未转义 {len(bad)} 处 / 已转义 {len(good)} 处")
-
-    # --------------------------------------------------------
-    print()
-    print("【五】fetch 鉴权拦截器未破坏转义逻辑")
-    print("-" * 68)
-    check("fetch 拦截器存在", "window.fetch = function" in PAGE_HTML)
-    check("token 注入变量存在", "__AUTH_TOKEN__" in PAGE_HTML)
-
-    # --------------------------------------------------------
-    print()
-    print("【六】JS 基本完整性")
-    print("-" * 68)
-    check("页面无未闭合的 script 标签",
-          PAGE_HTML.count("<script>") == PAGE_HTML.count("</script>"),
-          f"开 {PAGE_HTML.count('<script>')} / 闭 {PAGE_HTML.count('</script>')}")
-    # 注意：esc() 定义在 addLog 之后，这个顺序本身不影响功能，
-    # 因为 addLog 已经完全不依赖 esc（改用 textContent）。
-    # 这里如实记录当前顺序，不做「必须靠前」的错误断言。
-    order_ok = (PAGE_HTML.index("function esc") <
-                PAGE_HTML.index("function addLog"))
-    check("esc 与 addLog 的定义顺序（仅记录，不影响功能）",
-          True,
-          "esc 在 addLog 之后 —— 因 addLog 不再依赖 esc，安全")
+    # 前端不应自己手写 esc()（React 自带转义），
+    # 但要确认没有「以为需要转义而重复转义」的残留
+    esc_defs = []
+    for rel, code in files:
+        if re.search(r"function\s+esc\s*\(", code) or re.search(r"const\s+esc\s*=", code):
+            esc_defs.append(rel)
+    check("没有手写 esc()（React 的 JSX 转义已覆盖）",
+          len(esc_defs) == 0,
+          "React 的 JSX 插值会自动转义，再手写 esc() 是重复劳动 —— "
+          + "、".join(esc_defs))
 
     # --------------------------------------------------------
     print()
     print("=" * 68)
-    passed = sum(1 for _, c in results if c)
     total = len(results)
+    passed = sum(1 for _, ok in results if ok)
+    failed = [n for n, ok in results if not ok]
     print(f"结果：{passed}/{total} 通过")
-    print("=" * 68)
-    if passed < total:
-        print("未通过项：")
-        for n, c in results:
-            if not c:
-                print(f"  - {n}")
+    if failed:
+        print()
+        print("失败项：")
+        for n in failed:
+            print(f"  · {n}")
         return 1
     print("全部通过")
     return 0

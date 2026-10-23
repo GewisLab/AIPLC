@@ -1,44 +1,39 @@
 """
-前端转义与统计并发保护测试 —— issue #8 · L1 + L2
+统计并发保护测试 —— issue #8 · L2
 
-【为什么需要这个测试】
-### L1：innerHTML 注入
-`app.js` 里多处把后端返回的字符串直接拼进 innerHTML。
-最危险的一处是报警历史：
-    tr.innerHTML = `<td><span class="lvl-tag"
-        style="background:${h.color}">${h.level_name}</span></td>`
-h.color 插进的是**属性值** —— 内容里只要有一个双引号
-就能闭合属性、塞进 onmouseover 之类的事件处理器。
+【2026-10-23：L1 前端转义段已迁走】
+本文件原来还有 L1（前端转义），针对**单文件版** `web/static/js/app.js` 的
+innerHTML 拼接点做静态断言。单文件版删除后那套断言失去对象，已迁移到
+`backend/tests/test_xss.py`，改为检查 React 源码：
+  · 全项目零处 dangerouslySetInnerHTML（React 自动转义是唯一防线）
+  · 无 eval()
+  · href/src 无未受控变量插值（URL 注入不被 JSX 转义拦住）
+  · 无手写 esc()（JSX 插值已覆盖，重复转义是多余劳动）
+⇒ 通用纪律没丢，只是断言对象从「手写转义函数」换成了「别绕过框架转义」。
 
-目前这些字段都来自自家后端的固定文案，**当前不可利用**；
-但这是"当前安全"而非"结构上安全" ——
-一旦接入 LLM 输出或外部接口数据，就会立刻变成可利用的 XSS。
+本文件保留 L2：`DeviceManager._stats` 的并发保护。
+**它测的是后端，与前端无关**，不受单文件版删除影响。
 
 ### L2：统计计数缺并发保护
 `DeviceManager._stats` 的复合读改写（+= / append / 截断）没有锁。
 CPython 里不该依赖 GIL 保证复合操作的原子性。
 
 【2026-10-22 加固 —— 上一版测试有效性不足】
-review 指出五条问题，这里都改了：
+review 指出六条问题，其中与 L1 相关的（node 段、副本 esc）已随 L1 迁走，
+其余 L2 相关的加固全部保留：
 
-1. **硬编码绝对路径** `D:\\new-ai-robot-competition\\...`
-   —— 换机器/换目录直接崩，CI 上不可用。
-   改为**从本文件位置推导**项目根，不依赖任何绝对路径。
-2. **hasattr 恒假** —— `DeviceManager.__new__()` 造的对象
-   本来就没有 `_stats_lock` 属性（那是 `__init__` 里建的），
-   所以 `hasattr(mgr, "_stats_lock")` **永远为 False**，
-   断言实际靠的是后面的字符串搜索，hasattr 那一半形同虚设。
+1. 硬编码绝对路径 → 改为**从本文件位置推导**项目根，不依赖任何绝对路径。
+2. **hasattr 恒假** —— `DeviceManager.__new__()` 造的对象本来就没有
+   `_stats_lock` 属性（那是 `__init__` 里建的），所以 `hasattr(mgr, "_stats_lock")`
+   **永远为 False**，断言实际靠的是后面的字符串搜索，hasattr 那一半形同虚设。
    改为直接检查**生产类的源码**里有没有这个属性。
-3. **node 段跑的是 esc 副本** —— 原来在测试里内嵌了一份 esc 实现，
-   测的是副本，**生产代码改了它也不会被发现**。
-   改为**从 app.js 抽出真实的 esc 函数**再执行。
-4. **node 子进程无失败处理** —— node 没装/脚本报错时
-   `r.stdout` 是空的，`json.loads('')` 抛异常，测试直接崩而不是报 FAIL。
-   改为检查 returncode，失败时给出可读信息。
+3. （随 L1 迁走）node 段跑的是 esc 副本 —— 测的是副本，生产代码改了它不会被发现。
+4. （随 L1 迁走）node 子进程无失败处理 —— node 没装时 `r.stdout` 为空，
+   `json.loads('')` 抛异常，测试直接崩而不是报 FAIL。
 5. **重复赋值** `_stats_lock = threading.Lock()` 写了两遍。
-6. **并发检查自建临界区** —— 原来测试自己
-   `with mgr2._stats_lock:` 加锁再断言，测的是**测试自己的锁**，
-   不是生产代码的锁。改为**调用生产代码的方法**来触发更新。
+6. **并发检查自建临界区** —— 原来测试自己 `with mgr2._stats_lock:` 加锁再断言，
+   测的是**测试自己的锁**，不是生产代码的锁。
+   改为**调用生产代码的方法**来触发更新。
 
 运行：
     .venv\\Scripts\\python.exe backend\\tests\\test_lint_hardening.py
@@ -48,8 +43,6 @@ import sys
 import os
 import threading
 import time
-import json
-import subprocess
 import re
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
@@ -72,7 +65,6 @@ def check(name: str, cond: bool, extra: str = "") -> None:
 # ============================================================
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
-APP_JS = os.path.join(ROOT, "web", "static", "js", "app.js")
 MODBUS_PY = os.path.join(ROOT, "backend", "app", "device", "modbus_client.py")
 
 
@@ -83,96 +75,8 @@ def read_text(path: str) -> str:
 
 def main() -> int:
     print("=" * 70)
-    print("  前端转义与统计并发保护测试（issue #8 · L1 + L2）")
+    print("  统计并发保护测试（issue #8 · L2；L1 已迁至 test_xss.py）")
     print("=" * 70)
-
-    # --------------------------------------------------------
-    print("\n--- L1：关键 innerHTML 拼接点必须转义 ---")
-    app = read_text(APP_JS)
-
-    # 报警历史的属性注入点
-    check("报警历史 h.color 已转义（属性注入防护）",
-          "style=\"background:${esc(h.color)}\"" in app)
-    check("报警历史 h.detail 已转义",
-          "<td>${esc(h.detail)}</td>" in app)
-    check("报警历史 h.level_name 已转义",
-          "${esc(h.level_name)}" in app)
-    check("报警历史 h.name 已转义",
-          "${esc(h.name)}" in app)
-    check("报警历史 h.started_at_text 已转义",
-          "${esc(h.started_at_text)}" in app)
-
-    # AI 状态
-    check("AI 状态 s.provider 已转义", "esc(s.provider)" in app)
-    check("AI 状态 s.model 已转义", "esc(s.model)" in app)
-
-    # 外设控制
-    check("外设控制 r.device_name 已转义", "esc(r.device_name)" in app)
-    check("外设控制 r.state 已转义", "esc(r.state)" in app)
-
-    # 之前 review 修过的那几处不能被改回去
-    check("一致性验证错误信息用 cvSetHtml + esc",
-          "cvSetHtml('cvWarn', '验证失败：' + esc(e.message)" in app)
-    check("轨迹优化错误信息用 cvSetHtml + esc",
-          "cvSetHtml('tjError', '<div class=\"cv-warn\">优化失败：' + esc(e.message)" in app)
-    check("运动学方法加载失败用 cvSetHtml + esc",
-          "cvSetHtml('cvMethods', '<div class=\"cv-warn\">加载失败：' + esc(e.message)" in app)
-    # 兜底：cvSetText / cvSetHtml 的调用里不应有未转义的 e.message。
-    # 判据要准：`esc(e.message)` 是**已转义**的，不能误报。
-    # 做法：先去掉所有 `esc(e.message)`，再找剩下的裸 e.message。
-    import re as _re
-    stripped = app.replace("esc(e.message)", "")
-    unescaped = _re.findall(
-        r"cvSet(?:Text|Html)\([^;]*?(?<![a-z])e\.message(?![a-z])", stripped)
-    check("没有任何 cvSetText/cvSetHtml 调用直接插未转义的 e.message",
-          not unescaped, str(unescaped[:2]))
-
-    # --------------------------------------------------------
-    print("\n--- L1：转义函数本身有效（跑生产代码里的真实 esc）---")
-    # 【2026-10-22 加固】原来在测试里内嵌了一份 esc 副本，
-    # 测的是副本 —— 生产代码改了它不会被发现。
-    # 现在**从 app.js 里抽出真实的 esc 函数**再执行。
-    m = re.search(r"function esc\(s\)\s*\{.*?\n\}", app, re.S)
-    if not m:
-        check("能从 app.js 抽出 esc 函数", False, "未找到 function esc(s){...}")
-    else:
-        real_esc = m.group(0)
-        node_script = (
-            real_esc + "\n"
-            "const payload = '\"><img src=x onerror=alert(1)>';\n"
-            "const out = esc(payload);\n"
-            "console.log(JSON.stringify({\n"
-            "  hasTag: /<img/i.test(out),\n"
-            "  hasQuote: out.includes('\"'),\n"
-            "  hasAmp: out.includes('&'),\n"
-            "  len: out.length,\n"
-            "}));\n"
-        )
-        try:
-            r = subprocess.run(["node", "-e", node_script],
-                               capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError) as e:
-            # 【2026-10-22 加固】node 不可用时不能崩，要报 FAIL
-            check("能启动 node 执行生产代码的 esc", False, f"node 不可用: {e}")
-        else:
-            # 【2026-10-22 加固】检查子进程返回码：
-            # 原来 node 脚本报错时 stdout 为空，json.loads 会抛异常，
-            # 测试直接崩掉而不是报 FAIL。
-            if r.returncode != 0:
-                check("node 脚本执行成功", False,
-                      f"returncode={r.returncode} {r.stderr.strip()[:120]}")
-            else:
-                check("node 脚本执行成功", True)
-                try:
-                    d = json.loads(r.stdout.strip().split("\n")[-1])
-                    check("属性注入 payload 的引号被转义",
-                          d["hasQuote"] is False, str(d))
-                    check("属性注入 payload 的标签被转义",
-                          d["hasTag"] is False, str(d))
-                    check("属性注入 payload 的 & 被转义",
-                          d["hasAmp"] is True, str(d))
-                except (ValueError, KeyError, IndexError) as e:
-                    check("node 输出可解析", False, f"{e}: {r.stdout[:120]}")
 
     # --------------------------------------------------------
     print("\n--- L2：_stats 有独立锁（查生产类源码）---")

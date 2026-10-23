@@ -47,3 +47,6 @@ backend/tests/soak_result.json
 
 # 孪生/展演软件生成的临时包，不入库
 *.hemz
+
+# WorkBuddy 的本机工作记录（记忆、备份、PR 文稿），不入库
+.workbuddy/

@@ -71,7 +71,7 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 
 | 步骤 | 行为 | 代码依据 |
 | --- | --- | --- |
-| 1 | 客户端发起 HTTP GET Upgrade，**可选**带 `?token=<启动token>` | `web/static/js/app.js:1275` |
+| 1 | 客户端发起 HTTP GET Upgrade，**可选**带 `?token=<启动token>` | `web/src/api.js:147` |
 | 2 | 服务端 `websocket.accept()` 无条件接受 | `server.py:1053` |
 | 3 | `data_service.subscribe(ws)` 将 ws 加入订阅者集合 | `server.py:1054` |
 | 4 | **立即推送一次当前最新帧**（首帧，含缓存的历史值） | `data_service.py:378` |
@@ -98,8 +98,14 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 **重连**
 
 **服务端不实现重连。** 重连完全由客户端负责：
-`ws.onclose` → `setTimeout(connectWS, 3000)`，即**固定 3 秒**重试，无退避、无次数上限。
-（`web/static/js/app.js:1278-1281`）
+`ws.onclose` → `setTimeout(connect, 3000)`，即**固定 3 秒**重试。
+（`web/src/api.js:156-158`；组件卸载时 `clearTimeout(retry)` 清理定时器，
+避免切页签后还在重连。）
+
+> ⚠️ **历史记录（单文件版已删除）**：单文件版 `web/static/js/app.js`
+> 曾有一版把这里改成指数退避 + 1013 关闭帧（见 PR #22）。
+> React 版 `web/src/api.js` 目前仍是固定 3 秒 ——
+> 两条实现并存，单文件版删除后只剩这一条。
 
 **广播线程模型**
 

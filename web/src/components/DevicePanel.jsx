@@ -78,7 +78,7 @@ export function DevicePanel({ onChanged }) {
       title="设备联调"
       right={
         <Pill tone={profiles?.meets_min ? "ok" : "warn"}>
-          {profiles?.count ?? 0} 台档案
+          {profiles?.count ?? 0} 台档案 · 官方 ≥{profiles?.min_required ?? 3}
         </Pill>
       }
     >
