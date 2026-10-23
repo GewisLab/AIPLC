@@ -30,6 +30,8 @@ import { CoordinatedPanel } from "./components/CoordinatedPanel.jsx";
 import { TrendPanel } from "./components/TrendPanel.jsx";
 import { SpeakPanel } from "./components/SpeakPanel.jsx";
 import { ChartPanel } from "./components/ChartPanel.jsx";
+import { CoreDataPanel } from "./components/CoreDataPanel.jsx";
+import { PerfPanel } from "./components/PerfPanel.jsx";
 
 const TABS = [
   { key: "monitor", label: "运行监控" },
@@ -53,6 +55,8 @@ export default function App() {
   const [addressMap, setAddressMap] = useState(null);
   const [wsOk, setWsOk] = useState(false);
   const [aiStatus, setAiStatus] = useState(null);
+  // 最近一次指令下发的实测耗时（官方要求 ≤100ms，由控制面板上报）
+  const [lastCmdMs, setLastCmdMs] = useState(null);
   const cleanupRef = useRef(null);
 
   // ---- 一次性拉取的静态数据 ----
@@ -133,6 +137,7 @@ export default function App() {
       {tab === "monitor" && (
         <div className="grid">
           <div className="col-12"><DeviceStatus status={status} /></div>
+          <div className="col-12"><CoreDataPanel addressMap={addressMap} /></div>
           <div className="col-7"><JointMotion latest={latest} /></div>
           <div className="col-5"><SensorPanel latest={latest} /></div>
           <div className="col-12"><ChartPanel latest={latest} /></div>
@@ -196,7 +201,10 @@ export default function App() {
 
       {tab === "control" && (
         <div className="grid">
-          <div className="col-6"><ControlPanel /></div>
+          <div className="col-6"><ControlPanel latest={latest} onCmdMs={setLastCmdMs} /></div>
+          <div className="col-6">
+            <PerfPanel status={{ ...status, last_cmd_ms: lastCmdMs }} />
+          </div>
           <div className="col-6">
             <Panel title="实时数据帧（原始）">
               <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>

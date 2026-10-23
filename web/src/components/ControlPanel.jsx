@@ -1,18 +1,26 @@
 /**
- * 控制面板 —— 机器人启停、夹爪、现场外设
+ * 控制面板 —— 机器人启停、夹爪、现场外设、物料信号
  *
  * 数据来源：
  *   POST /api/command                    机器人启停 / 夹爪
  *   POST /api/connection/peripheral      指示灯 / 风扇
+ *   WS   /api/data/latest 同源数据        物料信号（material_arrived）
  *
  * 【为什么写操作要单独一个面板】
  * 控制类按钮集中在一处、互不靠近，是为了降低误触概率 ——
  * 工业现场误启动机器人不是「刷新一下页面」能挽回的事。
+ *
+ * 【物料信号为什么要在这儿】
+ * 单文件版把它放在控制面板（id="mat"）：
+ * 「物料已到位 / 未到位」是**料流工艺**的一部分 ——
+ * 演示时讲「物料到位 → 夹爪夹取 → 搬运 → 放到位」这一条链，
+ * 物料状态和夹爪按钮看在一起才说得通。
+ * ⚠️ 第一版移植时漏了它 —— 现场演示链条会缺一环。
  */
 
 import { useState } from "react";
 import { api } from "../api.js";
-import { Panel } from "./Panel.jsx";
+import { Panel, Pill } from "./Panel.jsx";
 
 const COMMANDS = [
   { key: "robot_on", label: "启动机器人", cls: "ok" },
@@ -26,7 +34,7 @@ const PERIPHERALS = [
   { key: "fan", label: "风扇" },
 ];
 
-export function ControlPanel() {
+export function ControlPanel({ latest, onCmdMs }) {
   const [busy, setBusy] = useState("");
   const [log, setLog] = useState([]);
   const [peri, setPeri] = useState({});
@@ -41,6 +49,10 @@ export function ControlPanel() {
     try {
       const r = await api.command(cmd.key);
       append(r.error ? `${cmd.label} 失败：${r.error}` : `${cmd.label} 成功`, !r.error);
+      // 【指标自证】把本次指令下发的实测耗时上报给上层，
+      // 由「性能指标」面板显示（官方要求 ≤100ms）。
+      // 单文件版也是这么做的（app.js 里 getElementById('cmdMs')）。
+      if (r.elapsed_ms != null) onCmdMs?.(r.elapsed_ms);
     } catch (e) {
       append(`${cmd.label} 异常：${e.message}`, false);
     } finally {
@@ -66,6 +78,8 @@ export function ControlPanel() {
     }
   }
 
+  const materialArrived = latest?.material_arrived;
+
   return (
     <Panel title="控制面板">
       <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>机器人控制</p>
@@ -75,6 +89,17 @@ export function ControlPanel() {
             {c.label}
           </button>
         ))}
+      </div>
+
+      {/* 物料信号（单文件版 id="mat"）—— 料流工艺的一环 */}
+      <p className="muted" style={{ margin: "16px 0 8px", fontSize: 12 }}>物料信号</p>
+      <div className="btn-row" style={{ alignItems: "center" }}>
+        <Pill tone={materialArrived ? "ok" : "plain"}>
+          {materialArrived ? "物料已到位" : "物料未到位"}
+        </Pill>
+        <span className="muted" style={{ fontSize: 12 }}>
+          Coil 0 · 只读 —— 到位后夹爪才能夹取
+        </span>
       </div>
 
       <p className="muted" style={{ margin: "16px 0 8px", fontSize: 12 }}>现场外设</p>

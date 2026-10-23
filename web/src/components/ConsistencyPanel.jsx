@@ -107,7 +107,15 @@ export function ConsistencyPanel() {
         </div>
       ) : null}
 
-      {!summary.restored && summary ? (
+      {/*
+        🔴 运算符顺序错误 —— 原来写成 `!summary.restored && summary`
+        JS 求值顺序是先算左操作数：`summary` 为 null 时
+        `summary.restored` 直接抛 TypeError ⇒ **整页白屏崩溃**
+        （浏览器实测：点「一致性验证」页签就崩，错误信息
+        "Cannot read properties of null (reading 'restored')"）。
+        ⇒ 判空必须写在**最左边**，短路才生效。
+      */}
+      {summary && !summary.restored ? (
         <div className="alarm-bar CRITICAL" style={{ marginTop: 12 }}>
           ⚠️ 验证过程未能恢复全部探测值，请检查设备状态后重试。
           留下探测值比不验证更危险。

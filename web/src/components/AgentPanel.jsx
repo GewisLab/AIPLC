@@ -44,6 +44,9 @@ export function AgentPanel({ caps }) {
 
   const plcModels = caps?.plc_models ?? [];
   const robotModels = caps?.robot_models ?? [];
+  // 工艺动作与安全范围（2026-10-23 补 —— 单文件版有，React 版第一版漏了）
+  const actions = caps?.actions ?? [];
+  const safetyRules = caps?.safety_rules ?? [];
 
   // 组件卸载时停掉轮询 —— 否则切页签后定时器还在跑，白白打后端
   useEffect(() => () => {
@@ -224,6 +227,96 @@ export function AgentPanel({ caps }) {
       ) : (
         !error && <Empty text="输入工序描述后点击「生成程序」。支持机械手更换、物料搬运、直线/圆弧涂胶、焊接等工序。" />
       )}
+
+      {/*
+        【🔴 2026-10-23 补 —— 单文件版有，React 版第一版漏了】
+        单文件版这个面板底部还有两块：
+          「支持型号」      —— PLC / 机器人型号卡（官方指标 1、2 的自证）
+          「工艺动作与安全范围」—— 6 个工艺动作 + 每个动作的参数区间 + 安全规则
+        漏了的后果：页面只有两个下拉框，看不出「支持几款、每款什么规格、
+        支持哪些工序、参数允许多少」—— 官方要求的「≥1款PLC+≥1款机器人指令集」
+        就没有可视化的自证材料了。
+      */}
+      <h2 style={{ marginTop: 18 }}>支持型号</h2>
+      <div className="grid">
+        {plcModels.map((m) => (
+          <div className="col-4" key={m.key}>
+            <div className="card" style={{ background: "var(--bg-card-hi)" }}>
+              <b>{m.name}</b>
+              <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
+                {m.maker} · {m.instructions} 条指令
+              </p>
+            </div>
+          </div>
+        ))}
+        {robotModels.map((m) => (
+          <div className="col-4" key={m.key}>
+            <div className="card" style={{ background: "var(--bg-card-hi)" }}>
+              <b>{m.name}</b>
+              <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
+                {m.axes} 轴 · 负载 {m.payload_kg}kg
+                <br />
+                重复定位 ±{m.repeatability_mm}mm
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ marginTop: 18 }}>工艺动作与安全范围</h2>
+      {actions.length ? (
+        <div className="scroll" style={{ maxHeight: 260 }}>
+          <table>
+            <thead>
+              <tr><th>动作</th><th>说明</th><th>参数区间</th></tr>
+            </thead>
+            <tbody>
+              {actions.map((a) => (
+                <tr key={a.key}>
+                  <td><b>{a.name}</b></td>
+                  <td className="muted" style={{ fontSize: 12 }}>{a.desc}</td>
+                  <td className="muted" style={{ fontSize: 12 }}>
+                    {(a.params ?? []).map((p) => (
+                      <span key={p.name} style={{ marginRight: 10 }}>
+                        {p.label} {p.min}~{p.max}{p.unit}（默认 {p.default}）
+                      </span>
+                    ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>工艺动作加载中…</p>
+      )}
+
+      {safetyRules.length ? (
+        <>
+          <h2 style={{ marginTop: 18 }}>安全规则（越界自动拦截）</h2>
+          <div className="scroll" style={{ maxHeight: 200 }}>
+            <table>
+              <thead>
+                <tr><th>规则</th><th>说明</th><th>级别</th></tr>
+              </thead>
+              <tbody>
+                {safetyRules.map((r, i) => (
+                  <tr key={r.code ?? i}>
+                    <td className="mono" style={{ fontSize: 12 }}>{r.code ?? "—"}</td>
+                    <td>{r.desc ?? "—"}</td>
+                    <td>
+                      <Pill tone={r.level === "CRITICAL" ? "bad"
+                        : r.level === "HIGH" ? "warn" : "hint"}>
+                        {r.level ?? "—"}
+                      </Pill>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
     </Panel>
   );
 }
