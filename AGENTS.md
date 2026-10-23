@@ -3,6 +3,58 @@
 > 规则：每个任务完成后，在下方「工作记录」末尾追加一行
 > 【日期-Step名】产出 / 结论 / 遗留问题，并 git add + commit + push。
 > 推送失败只记录、不阻塞，稍后用 scripts/push_daily.bat 补推。
+>
+> ⚠️ push 的目标只能是**自己的 fork**（`origin`）。改动进主仓库一律走
+> Pull Request，详见下方「零、协作流程」。
+
+---
+
+## 零、协作流程（2026-10-19 起生效，最高优先级）
+
+**铁律：任何改动只能以 Pull Request 形式进入主仓库，禁止直接推送到主仓库。**
+
+### 为什么
+
+主仓库是多人协作的唯一权威轨迹文件（就是本文件）。任何人直推都会
+绕过评审、覆盖他人工作记录，且无法回溯是谁改的。
+
+### 标准流程
+
+```bash
+# 1. 同步主仓库最新内容
+git checkout master
+git fetch upstream && git reset --hard upstream/master
+
+# 2. 从 master 切出工作分支，禁止在 master 上直接改
+git checkout -b fix/简短的分支名       # 或 feat/... 、docs/...
+
+# 3. 改动 → 自测 → 提交
+git add -A
+git commit -m "类型(范围): 一句话说明改动"
+git push origin HEAD
+
+# 4. 用 ag 命令向主仓库发 PR
+ag pr create <owner>/<repo> --base master --head <你的用户名>:<分支名> \
+           --title "..." --body "..."
+```
+
+### remote 布局约定
+
+| remote | 指向 | 用途 |
+| --- | --- | --- |
+| `origin` | 自己的 fork | **唯一允许 push 的目标** |
+| `upstream` | 主仓库 | **只允许 fetch，禁止 push** |
+
+### 禁止事项
+
+- ❌ `git push upstream ...` —— 一律拒绝
+- ❌ 在 `master` 分支上直接改并推送
+- ❌ 改完不写「工作记录」就提交
+- ❌ 未自测就发 PR
+
+### 分支命名
+
+`feat/` 新功能 · `fix/` 修缺陷 · `docs/` 文档 · `refactor/` 重构
 
 ---
 
@@ -10,7 +62,7 @@
 
 - **项目根目录**：`D:\ai-robot-competition`
 - **脚本目录**：`scripts/`（所有 .bat 启动/安装/测试/工具脚本统一归置于此，内部用 `%~dp0..` 动态定位项目根，不再依赖固定盘符）
-- **代码仓库**：https://gitcode.com/GewisLab/AIPLC.git（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）
+- **代码仓库**：主仓库 `https://gitcode.com/GewisLab/AIPLC.git`（私有；SSH 备用 `git@gitcode.com:GewisLab/AIPLC.git`）。参与者通过 **fork → 分支 → PR** 贡献，**禁止直推主仓库**（见「零、协作流程」）。自己的 fork 作为 `origin`，主仓库作为 `upstream`。
 - **大赛**：AI+工业机器人数智化创新大赛（华北五省机器人大赛）
 - **官方答疑**：QQ群 1101315304；授权问题联系邹老师 18622982097
 - **孪生软件**：赛方提供的数字孪生仿真软件（Windows 10 本机）；虚拟产线由我们自己搭建（组件库拖拽式），通信协议/端口/地址可自定义
@@ -2940,3 +2992,92 @@ Sim IPT 有三种跑脚本的方式，**只有一种能操作活场景**：
 2. 验证 `SetJointsValue` 能动模型（注意 `Simulation.Self.IsSimulating = False`）。
 3. 验证 `SetParent` 抓取效果。
 4. 端到端联调。
+
+---
+
+## 【2026-10-23-Step56】修 limit 边界崩溃（同步上游 0757ddc 后重做）
+
+### 背景：PR #3 被关闭，本地落后上游 60+ 提交
+
+- 上游 master 从 `41ae175` 跃进到 `0757ddc`（60+ 提交）：
+  前端迁 React（删单文件版，净删 5445 行）、设备锁与生命周期、
+  WebSocket 背压、多设备时序改并行下发、测试有效性加固。
+- 此前 PR #3 被维护者关闭并标 `invalid`，批注**「需要解决冲突后合并」**。
+- 核查上游代码后确认：
+  - **协同下发写错线圈的缺陷上游已自行修复**（`targets.append((p, cli, a))` +
+    `for p, cli, act in targets`，即 PR #21 merged），故本 PR **不再重复提交**。
+  - **limit 边界缺陷上游仍然存在**，本次重做只补这一条。
+
+### 缺陷：查询 limit 未校验，0 直接把接口打崩
+
+`StorageService.query()` / `query_range()` 的抽稀逻辑：
+
+```python
+if total > limit:
+    step = total / limit
+    sampled = [rows[int(i * step)] for i in range(limit)]
+```
+
+`limit` 直接来自 HTTP 查询参数（`/api/history?limit=`、`/api/trend?limit=`）。
+FastAPI 只保证它是 int，**不保证它是正数**，于是：
+
+| limit | 修复前实测 | 后果 |
+| --- | --- | --- |
+| `0` | `ZeroDivisionError` | **接口 HTTP 500**，监控页曲线整块白屏 |
+| `-5` | 200 + `count=50, returned=0` | **静默空点阵**，看不出是参数错还是没数据 |
+| `None` / `"abc"` | `TypeError` | 500 |
+| `10**9` | 200 | 把整库读进内存（7天约 60 万点） |
+
+对答辩现场来说，这等价于「URL 里手滑改个数字，监控页整页白屏」。
+
+### 修复
+
+`backend/app/services/storage.py`：入口统一夹取，非数字退化为 1 而非抛异常。
+
+```python
+QUERY_LIMIT_MIN = 1
+QUERY_LIMIT_MAX = 50000
+
+def _normalize_limit(limit: Any) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return QUERY_LIMIT_MIN
+    return max(QUERY_LIMIT_MIN, min(n, QUERY_LIMIT_MAX))
+```
+
+`query()` 与 `query_range()` 开头各加一行 `limit = _normalize_limit(limit)`。
+
+### 实测对比
+
+| 输入 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `/api/history?limit=0` | HTTP **500** | HTTP 200，返回 1 点 |
+| `/api/history?limit=-5` | 200 但 `returned=0` | 200，返回 1 点 |
+| `/api/trend?limit=0` | HTTP **500** | 200 + `ok:false`「数据不足」友好提示 |
+| `limit=None` / `"abc"` | `TypeError` | 200，返回 1 点 |
+| `limit=10**9` | 全库读入内存 | 夹到 50000 |
+
+### 回归
+
+- 新增 `backend/tests/test_limit_guard.py`（21 项，含夹取行为/边界不崩/
+  正常 limit 无回归/抽稀仍保留最新点四组）—— **21/21 通过**
+- 原有测试脚本全量：test_storage、test_auth、test_trend、test_consistency、
+  test_coordinated、test_lint_hardening、test_connection（44/44）、
+  test_modbus_conn（字节序 ABCD 确认，采集 1212.7Hz）等**均通过**
+- 端到端：首页 200、58 条接口路径、真实 Modbus 采集 10.1Hz / 764 样本 / 0 错误
+
+### 顺带核实（未改动，仅记录）
+
+上游 `auth.py` 仍是「默认放行」模型。枚举真实路由表（22 个非 GET 端点）
+后确认：21 个已被前缀白名单覆盖或显式列开放，唯一默认放行的是
+`POST /api/agent/verify-execution`（纯解释器执行，不碰硬件）；
+`WebSocket /ws` 完全无鉴权。**这正是 issue #9 的论点**，
+其修复见 `fix/auth-default-deny-ws` 分支（PR #27，已被维护者关闭待重做）。
+
+### 遗留
+
+1. PR #27（鉴权默认拒绝 + WebSocket 握手鉴权）需基于最新 upstream 重做并解冲突。
+2. `ParamLimitRule.HYSTERESIS` 未被任何代码引用。
+3. `test_modbus_conn.py` 步骤 5 与模拟器波动线程都写 HR 100，存在竞态；
+   其提示文案仍称「波动线程只写空闲区 HR 8~13」，与实际不符。
