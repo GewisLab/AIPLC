@@ -61,6 +61,20 @@ def read_source_files() -> list[tuple[str, str]]:
     )
     esbuild = (ROOT / "web" / "node_modules" / "esbuild" / "lib" / "main.js")
 
+    # 🔴 找不到 esbuild 就**直接报错退出**，不要静默降级。
+    #    实测踩过：某次在 git worktree 里跑（没有 node_modules），
+    #    esbuild 调用失败 → 退回原文 → **注释里的代码示例也被扫到**
+    #    → 报出一条根本不存在的「href 未受控变量插值」。
+    #    也就是说：环境一换，测试就给出一条假失败，
+    #    而它自己完全看不出发生了什么（原来只在 except 里默默 append 原文）。
+    # ⇒ 宁可「明确报错让人去装依赖」，也不能产出一个不可信的结论。
+    if not esbuild.is_file():
+        raise SystemExit(
+            f"[ERROR] 找不到 esbuild: {esbuild}\n"
+            f"        本测试用它剥掉源码里的注释（注释里的代码示例会让断言出假结果）。\n"
+            f"        请先在 web/ 目录执行：npm install"
+        )
+
     out: list[tuple[str, str]] = []
     for f in files:
         src = f.read_text(encoding="utf-8")
@@ -72,16 +86,22 @@ def read_source_files() -> list[tuple[str, str]]:
                  "const fs=require('fs');"
                  "transform(fs.readFileSync(process.argv[2],'utf8'),"
                  "{loader:process.argv[2].endsWith('.jsx')?'jsx':'js',"
-                 "format:'esm',minify:false,legalComments:'none'})"
+                 # charset 必须显式给 utf8：默认 ascii 会把中文转成
+                 # unicode 转义，下面按中文关键字的断言就全部失效。
+                 "format:'esm',minify:false,legalComments:'none',charset:'utf8'})"
                  ".then(r=>process.stdout.write(r.code))"
-                 ".catch(e=>process.exit(1))",
+                 ".catch(e=>{process.stderr.write(String(e));process.exit(1)})",
                  str(esbuild), str(f)],
                 capture_output=True, text=True, timeout=60,
             )
-            out.append((rel, r.stdout if r.returncode == 0 else src))
-        except Exception:
-            # esbuild 不可用时退回原文（会多扫到注释，但不至于整体失效）
-            out.append((rel, src))
+        except Exception as e:
+            raise SystemExit(f"[ERROR] 调用 node 失败（{rel}）：{e}")
+        if r.returncode != 0:
+            raise SystemExit(
+                f"[ERROR] esbuild 转换失败（{rel}）：{r.stderr.strip()[:200]}\n"
+                f"        解析失败的源码无法可靠地剥注释，本测试的结论不可信。"
+            )
+        out.append((rel, r.stdout))
     return out
 
 
