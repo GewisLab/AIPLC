@@ -110,6 +110,23 @@ HR_CMD_PAYLOAD = 202     # 命令附加值（minglingfujiazhi）
 HR_CMD_FEEDBACK = 204    # 命令反馈（minglingmafankui）
 HR_CMD_DONE = 206        # 命令执行完成标志（minglingzhixingwancheng）
 
+#: 从站受理过的命令条数（2026-10-23 新增）。
+#:
+#: 【为什么需要 —— 闭环归因】
+#: 孪生闭环演示时，Sim IPT 里的脚本要接命令通道。
+#: 若自研从站**也在**受理同一个执行标志，两边会抢：
+#: 谁抢到谁回写反馈码 ⇒ 平台收到的反馈码无法证明来自孪生侧。
+#: 这就是「自问自答」，答辩时一戳就破。
+#:
+#: 【怎么用】
+#: 从站每受理一条命令就把本寄存器 +1。平台跑闭环时：
+#:     before = 读 HR_CMD_COUNT
+#:     下发命令 → 等待反馈码
+#:     after  = 读 HR_CMD_COUNT
+#:     assert after == before   # 从站没参与 ⇒ 反馈码必来自孪生侧
+#: 这是**机器可验证**的归因证据，比看日志硬得多。
+HR_CMD_COUNT = 210       # 从站命令受理计数（INT，只增不减）
+
 # 命令执行标志（开关量，Coil 5 起，避开 0~4 的既有开关量约定）
 COIL_CMD_EXECUTING = 5   # 命令执行中（minglingzhixing）
 
@@ -306,6 +323,19 @@ SIGNALS: List[Dict[str, Any]] = [
         "unit": "",
         "label": "命令完成标志",
         "desc": f"执行完成标志（孪生侧符号名 {CMD_SIGNAL_DONE}）",
+    },
+    {
+        "name": "cmd_slave_count",
+        "map_key": "cmd_slave_count",
+        "kind": "holding",
+        "address": HR_CMD_COUNT,
+        "words": 1,
+        "direction": "platform_read",
+        "unit": "条",
+        "label": "从站受理计数",
+        "desc": ("自研从站受理过的命令条数。孪生闭环取证用："
+                 "下发命令前后读它，若不变则证明从站没参与，"
+                 "反馈码必然来自孪生侧"),
     },
 ]
 

@@ -35,6 +35,8 @@
 """
 
 import math
+import os
+import re
 import struct
 import sys
 import threading
@@ -53,6 +55,11 @@ from pymodbus.datastore import (
 HOST = "127.0.0.1"
 PORT = 502          # 502 若被 Modbus Slave 占用则用 1502，并同步更新 AGENTS.md
 
+#: 命令行未指定端口时用的默认端口。
+#: 单实例锁要靠它判断「某个已运行实例用的是哪个端口」——
+#: 502 与 1502 本就该同时跑，只有同端口重复才算冲突。
+PORT_DEFAULT = 502
+
 BYTE_ORDER = "ABCD"
 
 # 各区大小
@@ -66,6 +73,19 @@ HR_CMD_PAYLOAD = 202     # 命令附加值（minglingfujiazhi）
 HR_CMD_FEEDBACK = 204    # 命令反馈（minglingmafankui）
 HR_CMD_DONE = 206        # 命令执行完成（minglingzhixingwancheng）
 COIL_CMD_EXECUTING = 5   # 命令执行中（minglingzhixing），上升沿触发受理
+
+#: 从站受理过的命令条数（HR 210，孪生联调时读它来证明反馈码不是我写的）
+#:
+#: 为什么需要这个寄存器（2026-10-23 新增）：
+#: 孪生闭环演示时，Sim IPT 里的脚本也要接命令通道。
+#: 若从站也在受理，两边会抢同一个执行标志 —— 谁抢到谁回写反馈码，
+#: 于是「反馈码来自谁」无法归因，答辩时讲不清闭环真假。
+#:
+#: 解法：从站把受理计数写进 HR 210。
+#: 平台在跑闭环时先记下 HR210，下发命令后再读一次：
+#:   HR210 没变 ⇒ 从站没参与 ⇒ 反馈码必然是孪生侧写的 ✅
+#: 这比看日志硬，是**机器可验证**的归因证据。
+HR_CMD_COUNT = 210       # 从站命令受理计数（INT，只增不减，跨实例共享）
 
 # 受理哪个从站的命令。
 # 从站1 是「PLC 控制单元」，在官方语义里正是接收并执行指令的那一台，
@@ -165,21 +185,153 @@ def estimate_load_rate(curr, rated_curr):
     return max(0.0, min(100.0, rate))
 
 
+def _port_listeners(port: int) -> list:
+    """
+    查**实际在监听**该端口的进程 PID。
+
+    这是判断「端口是否已被占用」的权威依据 ——
+    比查进程命令行可靠：进程列表有竞态（刚启动的进程命令行
+    可能还没稳定），而端口监听是内核状态，一目了然。
+
+    返回 [(pid, 进程名), ...]；空列表表示该端口无人监听。
+    """
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+             "Get-NetTCPConnection -LocalPort %d -State Listen -ErrorAction "
+             "SilentlyContinue | ForEach-Object { "
+             "\"$($_.OwningProcess)|$((Get-Process -Id $_.OwningProcess "
+             "-ErrorAction SilentlyContinue).ProcessName)\" }" % port],
+            capture_output=True, timeout=15,
+            # 不用 text=True：Windows 上 PowerShell 输出默认是 GBK，
+            # text 模式会用 locale 编码解码会炸。这里收字节自己解。
+        )
+        text = (out.stdout or b"").decode("utf-8", errors="replace")
+        rows = [ln for ln in text.splitlines() if "|" in ln]
+    except Exception as exc:  # noqa: BLE001 - 查不到就当干净，不能因此拦住启动
+        print(f"[警告] 无法检查端口 {port} 的监听状态"
+              f"（{type(exc).__name__}: {exc}），本次不做单实例检查")
+        return []
+
+    listeners = []
+    for row in rows:
+        try:
+            pid_s, name = row.split("|", 1)
+            listeners.append((int(pid_s.strip()), name.strip()))
+        except ValueError:
+            continue
+    return listeners
+
+
+def _simulator_pids_on_port(port: int) -> list:
+    """
+    列出命令行指定了**该端口**的本模拟器实例（用于给操作员提示）。
+
+    只按端口参数精确匹配 ——
+    502（现场 PLC 仿真）与 1502（孪生联调）本来就该同时运行，
+    只有同端口重复才算冲突。
+
+    返回 [pid, ...]。
+    """
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*modbus_slave_simulator.py*' } | "
+             "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"],
+            capture_output=True, timeout=15,
+        )
+        text = (out.stdout or b"").decode("utf-8", errors="replace")
+        rows = [ln for ln in text.splitlines() if "|" in ln]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[警告] 无法列出同端口的模拟器实例（{type(exc).__name__}）")
+        return []
+
+    pids = []
+    for row in rows:
+        try:
+            pid_s, cmd = row.split("|", 1)
+            pid = int(pid_s.strip())
+        except ValueError:
+            continue
+        # 命令行形如：
+        #   "...python.exe"  "...\modbus_slave_simulator.py" 1502
+        # 注意 .py 后面还带一个**引号**（路径被引起来了），
+        # 所以不能写 `\.py\s+(\d+)` —— 必须允许中间夹一个引号。
+        m = re.search(r"modbus_slave_simulator\.py\"?\s+(\d{2,5})\s*$",
+                      cmd.strip())
+        other_port = int(m.group(1)) if m else PORT_DEFAULT
+        if other_port == port:
+            pids.append(pid)
+    return pids
+
+
 def main():
     # 端口可通过命令行第一个参数覆盖。
     # 为什么需要：数字孪生软件 Sim IPT 作为 Modbus 主站来连我们时，
     # 可能指定了 1502 等非默认端口。此时用它填的那个端口起从站即可，
     # 不必改代码、不必同步改config.py——端口由对端决定，我们跟着走。
     global PORT
-    if len(sys.argv) > 1:
+    # ---- 命令行参数 ----
+    # --no-command-worker：孪生联调时从站**不受理命令**，
+    #   把命令通道整个让给 Sim IPT 里的脚本。
+    #   为什么需要：两边同时受理会抢同一个执行标志，
+    #   反馈码来源随机不可归因（详见 HR_CMD_COUNT 注释）。
+    no_cmd_worker = False
+    argv = sys.argv[1:]
+    for arg in argv:
+        if arg in ("--no-command-worker", "--nocmd"):
+            no_cmd_worker = True
+    # 剩下的纯数字参数才是端口
+    port_args = [a for a in argv if a.isdigit()]
+    if port_args:
         try:
-            PORT = int(sys.argv[1])
+            PORT = int(port_args[0])
         except ValueError:
-            print(f"[警告] 参数 {sys.argv[1]!r} 不是合法端口，沿用默认 {PORT}")
+            print(f"[警告] 参数 {port_args[0]!r} 不是合法端口，沿用默认 {PORT}")
+
+    # ---- 单实例锁（2026-10-23 新增，必须放在最前面）----
+    #
+    # 判据用「端口是否已被监听」（内核状态，权威），
+    # 而不是「进程列表里有没有同名脚本」（有竞态，且分不清父子进程）。
+    # 进程列表只用来给操作员提示「是哪几个 PID 占着」。
+    listeners = _port_listeners(PORT)
+    if listeners:
+        same_port_pids = _simulator_pids_on_port(PORT)
+        print("=" * 62)
+        print("拒绝启动：该端口已有进程在监听")
+        print("=" * 62)
+        print(f"目标端口: {HOST}:{PORT}")
+        for pid, name in listeners:
+            tag = "  ← 本模拟器实例" if pid in same_port_pids else ""
+            print(f"  占用 PID={pid}  进程名={name}{tag}")
+        print()
+        if same_port_pids:
+            print("为什么必须这样（实机教训）：")
+            print("  2026-10-23 发现一次误操作同时起了 8 个实例")
+            print("  （502 四个 + 1502 四个）。每个实例都跑自己的命令受理线程，")
+            print("  谁抢到执行标志谁回写反馈码 —— 命令不丢，但执行者随机，")
+            print("  「反馈码是谁写的」无法归因，答辩时讲不清闭环真假。")
+            print()
+            print("处置办法（任选其一）：")
+            print("  1) 双击 scripts\\stop_all_slaves.bat  —— 精确杀掉本模拟器全部实例")
+            print("  2) 关掉多余的黑窗口（每个实例一个窗口）")
+            print()
+        else:
+            print("占用者不是本模拟器。请确认那个进程是不是需要的：")
+            print("  · 是 → 关掉它，或改用别的端口启动本模拟器")
+            print("  · 否 → 可能是别的软件占用，先查清楚再动手")
+            print()
+        sys.exit(2)
 
     print("=" * 62)
     print("本地 Modbus 从站模拟器（pymodbus 版，全功能码+ 多从站）")
     print("=" * 62)
+    print(f"本实例 PID: {os.getpid()}   ← 现场核对「到底几个实例在跑」看这个")
     print(f"监听: {HOST}:{PORT}   从站数: {len(SLAVE_DEVICES)}   "
           f"字节序: {BYTE_ORDER}")
     print()
@@ -388,6 +540,20 @@ def main():
                     # 模拟设备处理耗时，让时间轴上可区分「下发」与「响应」
                     time.sleep(CMD_EXEC_DELAY_MS / 1000.0)
 
+                    # ---- 受理计数（2026-10-23 新增，闭环归因用）----
+                    # 每受理一条命令就把 HR210 加 1。
+                    # 孪生联调时平台先读 HR210、下发命令后再读：
+                    # 没变 ⇒ 从站没参与 ⇒ 反馈码必然是孪生侧写的。
+                    # 这是机器可验证的证据，比看日志硬。
+                    try:
+                        cnt = cli.read_holding_registers(
+                            HR_CMD_COUNT, count=1, device_id=CMD_SLAVE_ID
+                        ).registers[0]
+                        cli.write_register(HR_CMD_COUNT, (cnt + 1) & 0xFFFF,
+                                           device_id=CMD_SLAVE_ID)
+                    except Exception as e:
+                        print(f"[命令] 计数写入失败（不影响受理）: {e}")
+
                     # 反馈码 = 命令码（赛题：一致才算执行成功）
                     cli.write_register(HR_CMD_FEEDBACK, code,
                                        device_id=CMD_SLAVE_ID)
@@ -453,14 +619,29 @@ def main():
             return "动作失败(%s)" % e
         return "已确认(未映射业务动作)"
 
-    cmd_worker = threading.Thread(target=command_worker, daemon=True)
-    cmd_worker.start()
-    print(f"[命令] 命令受理线程已启动，监听 Coil {COIL_CMD_EXECUTING}"
-          f"（minglingzhixing）")
-    print(f"       平台拉高该线圈后，从站读HR{HR_CMD_CODE} 取命令、"
-          f"执行后把命令码写回 HR{HR_CMD_FEEDBACK} 反馈")
-    print(f"       命令码分组: 4000点位工艺 / 4100轴启动 / 4300流程 / 4400起止")
-    print()
+    if no_cmd_worker:
+        # 孪生联调模式：命令通道整个让给 Sim IPT 里的脚本。
+        # 此时从站**不轮询、不回写反馈码**，
+        # 于是平台收到的反馈码只可能来自孪生侧 —— 归因链才成立。
+        print("=" * 62)
+        print("[命令] 命令受理已禁用（--no-command-worker）")
+        print("=" * 62)
+        print(f"       本从站不监听 Coil {COIL_CMD_EXECUTING}，"
+              f"不回写 HR{HR_CMD_FEEDBACK}")
+        print(f"       命令通道由 Sim IPT 内的脚本接管")
+        print(f"       归因判据：HR{HR_CMD_COUNT} 保持不变 ⇒ "
+              f"反馈码必然是孪生侧写的")
+        print()
+    else:
+        cmd_worker = threading.Thread(target=command_worker, daemon=True)
+        cmd_worker.start()
+        print(f"[命令] 命令受理线程已启动，监听 Coil {COIL_CMD_EXECUTING}"
+              f"（minglingzhixing）")
+        print(f"       平台拉高该线圈后，从站读HR{HR_CMD_CODE} 取命令、"
+              f"执行后把命令码写回 HR{HR_CMD_FEEDBACK} 反馈")
+        print(f"       命令码分组: 4000点位工艺 / 4100轴启动 / 4300流程 / 4400起止")
+        print(f"       受理计数写入 HR{HR_CMD_COUNT}（用于闭环归因取证）")
+        print()
 
     try:
         StartTcpServer(
