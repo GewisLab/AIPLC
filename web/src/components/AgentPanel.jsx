@@ -10,7 +10,7 @@
  * AI 结果稍后通过轮询补上。工业现场不能因为断网就瘫痪。
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { Empty, Panel, Pill } from "./Panel.jsx";
 
@@ -38,16 +38,78 @@ export function AgentPanel({ caps }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  // AI 后台解析结果（关键词先返回，大模型好了再补上）
+  const [aiParse, setAiParse] = useState(null);
+  const pollRef = useRef(null);
 
   const plcModels = caps?.plc_models ?? [];
   const robotModels = caps?.robot_models ?? [];
+
+  // 组件卸载时停掉轮询 —— 否则切页签后定时器还在跑，白白打后端
+  useEffect(() => () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  /**
+   * 轮询后台大模型解析结果。
+   *
+   * 【为什么需要轮询】
+   * use_llm=auto 的语义是「关键词立即返回 + 大模型后台增强」。
+   * 后端把后台结果暂存在 _last_parse，前端用
+   * GET /api/agent/parse-result?q=<原文> 取回。
+   *
+   * 【为什么要用原文做 key】
+   * 后端比对的是 last["input"] != text —— 只有原文完全一致才算命中。
+   * 所以必须传**未经修改的原始输入**，trim 之后也要一致
+   * （后端 parse() 里也做了 strip()，这里同样 strip 一次保持对齐）。
+   *
+   * 【30 次 × 500ms = 15 秒上限】
+   * 实测 GLM-4 网络调用波动 0.4~7.9 秒，15 秒足够覆盖；
+   * 超时就放弃 —— 不能无限轮询。
+   */
+  function startParsePoll(q) {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+    let n = 0;
+    pollRef.current = setInterval(async () => {
+      if (++n > 30) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+        return;
+      }
+      try {
+        const d = await api.agentParseResult(q);
+        if (d.ready) {
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          setAiParse(d);
+        }
+      } catch {
+        /* 轮询失败忽略 —— 后台结果拿不到不影响关键词结果可用 */
+      }
+    }, 500);
+  }
 
   async function run() {
     if (!text.trim()) return;
     setBusy(true);
     setError("");
+    setResult(null);
+    setAiParse(null);
     try {
-      setResult(await api.agentRun(text.trim(), plc, robot));
+      const t = text.trim();
+      const r = await api.agentRun(t, plc, robot);
+      setResult(r);
+      // 只有走「关键词先行 + AI 后台」这条路才需要轮询。
+      // 后端 source=keyword 且 ai_pending=true 才是这种情况。
+      if (r?.parsed?.source === "keyword" && r?.parsed?.ai_pending) {
+        startParsePoll(t);
+      }
     } catch (e) {
       setError(e.message);
       setResult(null);
@@ -126,6 +188,27 @@ export function AgentPanel({ caps }) {
               <span className="lbl">解析来源</span>
             </div>
           </div>
+
+          {/* AI 后台解析结果 —— 关键词先返回，这个框稍后被补上 */}
+          {aiParse?.result ? (
+            <div className="card" style={{ marginTop: 12, background: "var(--bg-card-hi)" }}>
+              <div className="btn-row" style={{ justifyContent: "space-between" }}>
+                <b>AI 语义理解：{aiParse.result.action_name ?? "—"}</b>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  后台 {aiParse.elapsed_ms}ms　置信度 {aiParse.result.confidence ?? "—"}
+                </span>
+              </div>
+              <div className="btn-row" style={{ marginTop: 8 }}>
+                {Object.entries(aiParse.result.params ?? {}).map(([k, v]) => (
+                  <span key={k} className="tag">{k} = {String(v)}</span>
+                ))}
+              </div>
+            </div>
+          ) : result?.parsed?.source === "keyword" && result?.parsed?.ai_pending ? (
+            <p className="muted" style={{ margin: "10px 0 0", fontSize: 12.5 }}>
+              关键词已给出结果，大模型正在后台增强（最长约 15 秒）…
+            </p>
+          ) : null}
 
           {result.validation?.violations?.length ? (
             <div style={{ marginTop: 10 }}>

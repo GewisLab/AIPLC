@@ -72,6 +72,27 @@ export const api = {
   devices: () => request("/api/devices"),
   history: (hours) => request(`/api/history?hours=${hours}&limit=3000`),
 
+  // ---- 趋势分析与导出（2026-10-23 从单文件版移植）----
+  // 官方 2.2.4 之2②：支持历史数据的趋势分析。
+  // 和报警的区别：报警是「已经出事了」，趋势分析是「快出事了」。
+  trend: (hours = 6, predictMinutes = 30) =>
+    request(`/api/trend?hours=${hours}&predict_minutes=${predictMinutes}`),
+  trendMethods: () => request("/api/trend/methods"),
+  // CSV 导出是「浏览器直接下载」，不是 fetch 拿 JSON ——
+  // 所以不走 request()，而是把 URL 交给浏览器去下载。
+  // ⚠️ 鉴权：/api/export/csv 是 GET 且**不在**后端写端点白名单里
+  // （只算不写），本机请求直接放行 ⇒ 不需要带 token。
+  exportCsvUrl: (hours = 1) => `/api/export/csv?hours=${hours}`,
+
+  // ---- 异步结果轮询（大模型后台生成，前端拿回结果）----
+  // /api/agent/parse-result    智能体的后台语义解析结果
+  // /api/knowledge/ai-result   知识问答的后台 AI 润色答案
+  // 两者都返回 {ready:false} 表示还没好，前端继续轮询。
+  agentParseResult: (q) =>
+    request(`/api/agent/parse-result?q=${encodeURIComponent(q)}`),
+  knowledgeAiResult: (q) =>
+    request(`/api/knowledge/ai-result?q=${encodeURIComponent(q)}`),
+
   // ---- 运动学与轨迹优化 ----
   kinematicsModels: () => request("/api/kinematics/models"),
   kinematicsModel: (key) => request(`/api/kinematics/model?model_key=${key}`),

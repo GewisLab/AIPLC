@@ -53,6 +53,35 @@ export function AlarmPanel({ status, onRefresh }) {
     }
   }
 
+  /**
+   * 清空报警历史 —— 演示前重置。
+   *
+   * 【为什么要这个按钮】
+   * 现场演示前清一次历史，页面上只剩本次演示产生的记录，
+   * 评委看到的就是干净的、真实的告警链路，不会被昨天的
+   * 遗留记录干扰（那些是调试时注入的）。
+   *
+   * 【注意它是写操作】
+   * /api/alarms/reset 在后端写端点白名单里（会改状态），
+   * 所以走 api.post —— api 层会自动带上 token。
+   */
+  async function resetHistory() {
+    if (!window.confirm("确定清空全部报警历史？此操作不可撤销。")) return;
+    setBusy(true);
+    setMsg("");
+    try {
+      await api.post("/api/alarms/reset");
+      const d = await api.alarmHistory();
+      setHistory(d.items ?? []);
+      setMsg("报警历史已清空");
+      onRefresh?.();
+    } catch (e) {
+      setMsg(`清空失败：${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const alarm = status?.alarm ?? {};
   const worst = alarm.worst ?? "NORMAL";
 
@@ -109,6 +138,11 @@ export function AlarmPanel({ status, onRefresh }) {
       )}
 
       <h2 style={{ marginTop: 18 }}>报警历史（最近 20 条）</h2>
+      <div className="btn-row" style={{ marginBottom: 8 }}>
+        <button onClick={resetHistory} disabled={busy} title="演示前清一次，让页面上只剩本次演示产生的记录">
+          清空报警历史
+        </button>
+      </div>
       {history.length ? (
         <div className="scroll">
           <table>

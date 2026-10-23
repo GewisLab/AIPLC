@@ -26,6 +26,9 @@ import { ControlPanel } from "./components/ControlPanel.jsx";
 import { AddressTable } from "./components/AddressTable.jsx";
 import { TrajectoryPanel } from "./components/TrajectoryPanel.jsx";
 import { ConsistencyPanel } from "./components/ConsistencyPanel.jsx";
+import { CoordinatedPanel } from "./components/CoordinatedPanel.jsx";
+import { TrendPanel } from "./components/TrendPanel.jsx";
+import { SpeakPanel } from "./components/SpeakPanel.jsx";
 
 const TABS = [
   { key: "monitor", label: "运行监控" },
@@ -34,6 +37,9 @@ const TABS = [
   { key: "consistency", label: "一致性验证" },
   { key: "alarm", label: "诊断与报警" },
   { key: "device", label: "设备联调" },
+  { key: "coordinated", label: "多设备协同" },
+  { key: "trend", label: "趋势与导出" },
+  { key: "speak", label: "中文口令" },
   { key: "knowledge", label: "知识服务" },
   { key: "control", label: "控制与日志" },
 ];
@@ -159,6 +165,24 @@ export default function App() {
       {tab === "device" && (
         <div className="grid">
           <div className="col-12"><DevicePanel onChanged={refreshStatus} /></div>
+        </div>
+      )}
+
+      {tab === "coordinated" && (
+        <div className="grid">
+          <div className="col-12"><CoordinatedPanel /></div>
+        </div>
+      )}
+
+      {tab === "trend" && (
+        <div className="grid">
+          <div className="col-12"><TrendPanel /></div>
+        </div>
+      )}
+
+      {tab === "speak" && (
+        <div className="grid">
+          <div className="col-12"><SpeakPanel /></div>
         </div>
       )}
 
