@@ -132,7 +132,7 @@ export function DevicePanel({ onChanged }) {
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
         <div className="field" style={{ flex: 2, minWidth: 160 }}>
           <label>设备名称</label>
-          <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：现场西门子PLC" />
+          <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：西门子PLC" />
         </div>
         <div className="field">
           <label>IP 地址</label>

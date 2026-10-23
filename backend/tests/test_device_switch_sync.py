@@ -11,20 +11,22 @@
 这是单文件版时代就有的老毛病（同样调这个端点），
 但那时页头信息少、不易察觉；React 版页头信息全 ⇒ 更显眼。
 
-【本测试怎么验证】
-真起一个后端（uvicorn 子进程），用 HTTP 调端点，比对三处状态是否一致：
-  1. connect 响应里的 current_target
-  2. /api/status 的 target
-  3. profile_store.current() 的档案 id
-⇒ 三者必须指向同一台设备。
+【⚠️ 前置条件：需要从站模拟器在 502 上跑着】
+第一版假设「502 上已经有从站」；有一次模拟器被关掉后，
+4 个档案全连不上 ⇒ connect 返回 ok=False ⇒ 断言全红。
+**失败原因与被测代码无关，是环境前提不满足。**
+⇒ 所以这里必须**先检查前提**：502 上有从站吗？
+   没有就明确打印「需要先双击 scripts\1_start_slave.bat」并跳过，
+   而不是让 6 个断言红着让人误以为代码坏了。
 
-【为什么不用 TestClient】
+【为什么不用 starlette TestClient】
 starlette 的 TestClient 需要 httpx2，本项目 venv 里没装（实测报
 "requires the httpx2 package"）。而且 TestClient 走的是 ASGI in-process，
 与真实 uvicorn 的行为略有差异（后台采集线程的时序也不同）。
-⇒ 改为起真实 uvicorn 子进程 + urllib 发 HTTP，请求头解析用 json。
+⇒ 改为起真实 uvicorn 子进程 + urllib 发 HTTP。
 """
 import json
+import socket
 import subprocess
 import sys
 import time
@@ -39,8 +41,17 @@ from backend.app.device.device_profile import profile_store  # noqa: E402
 
 FAILS: list[str] = []
 PASSES = 0
-PORT = 8123          # 用个冷门端口，避免与正在跑的后端(8000)撞
+PORT = 8123          # 后端端口（避开现场的 8000）
 BASE = f"http://127.0.0.1:{PORT}"
+
+
+def slave_online(port: int = 502) -> bool:
+    """502 上有从站在监听吗？（只看端口，不发 Modbus 请求）"""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            return True
+    except OSError:
+        return False
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -82,18 +93,41 @@ def main() -> int:
     print("设备切换后页头跟随 · 守护测试")
     print("=" * 66)
 
+    # ---- 前提检查：502 上必须有从站，否则断言会假红 ----
+    if not slave_online(502):
+        print("\n  ⚠️ 跳过：502 端口没有从站在跑。")
+        print("     请先双击 scripts\\1_start_slave.bat（Modbus 从站模拟器），再跑本测试。")
+        print("     —— 否则 connect 会返回 ok=False，")
+        print("        6 个断言会因「环境前提不满足」而红，与代码质量无关。")
+        return 0
+
     # ---- 准备：记下当前档案，切完要能改回来 ----
     original_id = profile_store._current_id
     profiles = profile_store.list_all()
     print(f"\n  当前档案：{original_id}")
     print(f"  档案列表：{[p.id for p in profiles]}")
 
-    if len(profiles) < 2:
-        print("  ⚠️ 只有 1 个档案，无法测切换 —— 跳过")
+    # ⚠️ 必须挑一个**真的能连上**的档案当切档目标 ——
+    #    档案里可能有离线设备（如 1502 的孪生产线，Sim IPT 没开时连不上），
+    #    切到连不上的档案 ⇒ ok=False ⇒ 我的修复（if ok: 才切档）不执行
+    #    ⇒ 断言全红，但那是环境问题不是代码问题。
+    def connectable(p) -> bool:
+        from backend.app.device.modbus_client import ModbusDeviceClient
+        cli = ModbusDeviceClient(p)
+        ok = cli.connect()
+        # ⚠️ 用 disconnect() 而不是 close() ——
+        #    ModbusDeviceClient 没有 close 方法（只有 disconnect）。
+        if ok:
+            cli.disconnect()
+        return ok
+
+    online = [p for p in profiles if p.id != original_id and connectable(p)]
+    if not online:
+        print("  ⚠️ 除当前档案外没有能连上的从站 —— 跳过")
         return 0
 
-    target_p = next(p for p in profiles if p.id != original_id)
-    print(f"  切到：{target_p.id}（{target_p.name}）")
+    target_p = online[0]
+    print(f"  切到：{target_p.id}（{target_p.name}）—— 已实测可连")
     expect_target = f"{target_p.host}:{target_p.port}#{target_p.slave_id}"
 
     # ---- 起真实后端 ----

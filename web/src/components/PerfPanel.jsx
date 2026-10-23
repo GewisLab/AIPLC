@@ -36,7 +36,7 @@ export function PerfPanel({ status }) {
 
   return (
     <Panel
-      title="性能指标（官方三项硬指标自证）"
+      title="性能指标"
       right={
         <span className="btn-row" style={{ gap: 6 }}>
           <Pill tone={latOk ? "ok" : "bad"}>

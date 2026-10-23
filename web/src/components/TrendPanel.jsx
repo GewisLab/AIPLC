@@ -173,7 +173,7 @@ export function TrendPanel() {
             </tbody>
           </table>
           <p className="muted" style={{ margin: "8px 0 0", fontSize: 12.5 }}>
-            纯 Python 实现，未引入 numpy/sklearn —— 答辩环境少一个依赖就少一份风险。
+            纯 Python 实现，未引入 numpy/sklearn
           </p>
         </>
       ) : null}

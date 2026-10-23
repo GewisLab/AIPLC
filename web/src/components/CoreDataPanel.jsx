@@ -37,7 +37,7 @@ export function CoreDataPanel({ addressMap }) {
 
   return (
     <Panel
-      title="赛题三类核心数据 · 数据性质说明"
+      title="三类核心数据 · 数据性质说明"
       right={<Pill tone="plain">官方要求 vs 我们的实现方式</Pill>}
     >
       <div className="btn-row" style={{ marginBottom: 12 }}>

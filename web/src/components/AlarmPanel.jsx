@@ -101,7 +101,7 @@ export function AlarmPanel({ status, onRefresh }) {
       </div>
 
       <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>
-        故障注入（演示用）—— 稳定复现各类故障，验证诊断算法与报警链路
+        故障注入 —— 稳定复现各类故障，验证诊断算法与报警链路
       </p>
       <div className="btn-row">
         {FAULTS.map((f) => (
