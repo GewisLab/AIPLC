@@ -376,11 +376,26 @@ async def connect_device(req: ConnectRequest):
             return {"ok": False, "error": f"档案不存在：{req.profile_id}"}
         cli = device_manager.client_for(p)
         ok = cli.connect()
+        # 【2026-10-23 修复 —— 连上了但页头还显示旧设备】
+        # 原来这里只调 client_for(p).connect()，**不切当前档案**：
+        #   profile_store._current_id 仍是切之前的那台，
+        #   device_client.target / name 都从 profile_store.current() 解析
+        #   ⇒ 页头继续显示旧设备（如 1502 孪生），但底层其实连的是 502。
+        # 现场表现：点了「连接」换设备，采集数据确实变了，
+        #   但页头设备名/IP 不变 ⇒ 评委以为切换没生效。
+        # 单文件版时代就有这个毛病（同样调这个端点），
+        #   但那时页头信息少，不容易被发现；React 版页头信息全 ⇒ 更显眼。
+        # 修法：连上后把该档案设为当前设备，
+        #   并让主采集客户端跟随当前档案（_profile=None 即「跟随」）。
+        if ok:
+            profile_store.switch(p.id)
+            device_client.follow_current_profile()
         return {
             "ok": ok,
             "id": p.id,
             "name": p.name,
             "target": cli.target,
+            "current_target": device_client.target,
             "latency": cli.get_latency_stats(),
         }
 

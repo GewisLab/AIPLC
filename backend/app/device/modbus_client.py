@@ -414,6 +414,32 @@ class ModbusDeviceClient:
                 self._connected_target, self.name)
         return ok
 
+    def follow_current_profile(self) -> None:
+        """
+        让本客户端**跟随当前档案**（_profile 置 None）。
+
+        【为什么需要这个方法 —— 2026-10-23 新增】
+        场景：页面点「连接」某台设备 → /api/connection/connect
+        走的是 `device_manager.client_for(p)`（**按档案的独立客户端**），
+        而不是主采集客户端 `device_client`。
+        连上之后如果不同步当前档案，主客户端仍按旧档案采集，
+        页头的 target/name 也还显示旧设备
+        （它们从 profile_store.current() 解析）。
+
+        `_profile = None` 的语义就是「跟随当前档案」
+        （见 __init__ 第 109 行注释与 _resolve_target 的实现），
+        所以这里只需把它置 None 即可 —— 下一个采集周期
+        就会读到新的当前档案并按新地址重建连接。
+
+        ⚠️ 不在这里直接重建连接：重建要 TCP 握手（最多 3 秒），
+        放在 API 线程里会拖慢响应；采集线程下一轮自己会处理。
+        """
+        with self._lock:
+            if self._profile is not None:
+                logger.info("主采集客户端改为跟随当前档案：%s",
+                            profile_store.current())
+            self._profile = None
+
     def disconnect(self) -> None:
         """
         断开连接，释放 socket。
