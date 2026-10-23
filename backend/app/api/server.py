@@ -289,7 +289,7 @@ async def upsert_profile(req: ProfileRequest):
 
 
 @app.delete("/api/connection/profiles/{pid}", summary="删除设备档案")
-async def delete_profile(pid: str):
+def delete_profile(pid: str):
     """
     删除一条档案。至少保留一台，删当前档案会自动切到另一台。
 
@@ -300,6 +300,17 @@ async def delete_profile(pid: str):
     （client_for() 只增不减）。
     反复「新增 → 连接 → 删除」会持续泄漏 socket 与文件句柄。
     现在删除时同步回收客户端。
+
+    【2026-10-23 改为同步 def —— review P2】
+    上一版给本端点加了 remove_client()（内含 disconnect → close socket，
+    是**同步阻塞**操作），却没把端点从 async 改成 def。
+    于是「修 socket 泄漏」的同时**引入了一个新的事件循环冻结**：
+    被删设备若正连着一个无响应的设备，close 会耗满
+    config.TIMEOUT（3 秒），期间整个后端冻结——
+    而这恰恰是最需要页面正常的排障场景。
+
+    本 PR 的核心承诺是「消除事件循环冻结」，
+    同步化判据必须贯彻到底，不能只做一半。
     """
     p = _resolve_profile(pid)
     if p is None:
@@ -339,7 +350,7 @@ async def switch_profile(pid: str):
 
 
 @app.post("/api/connection/twin", summary="一键切到数字孪生设备")
-async def switch_to_twin():
+def switch_to_twin():
     """
     把数字孪生产线（1502 端口）设为当前设备并建立连接。
 
@@ -356,6 +367,14 @@ async def switch_to_twin():
     注意它**同时改内存与磁盘**（profile_store.add 会落盘），
     因此后端重启后孪生仍是当前设备——
     正式答辩前请用页面切回 502 演示多设备协同。
+
+    【2026-10-23 改为同步 def —— review P2】
+    上一版同步化只做了一半，这个端点漏了。
+    它内部 `device_client.switch_profile(twin)` 会
+    disconnect（旧socket close）+ 重连新从站，
+    孪生从站没启动时 connect() 会耗满 config.TIMEOUT（3 秒）。
+    写在事件循环上 = 整个后端冻结 3 秒。
+    本 PR 承诺「消除事件循环冻结」，判据必须贯彻到底。
     """
     try:
         twin = enable_twin_profile()
@@ -1000,9 +1019,11 @@ async def knowledge_stats():
 # ================= 数据存储接口 =================
 
 @app.get("/api/storage/stats", summary="取存储统计")
-def storage_stats():
+def storage_stats(fresh: bool = False):
     """
     返回数据库存储统计。
+
+    参数 fresh：true 时强制重算（绕过 30 秒缓存），用于答辩现场取精确值。
 
     官方指标「数据本地存储时长 ≥7 天」的自证：
     retention_days  是配置的保留天数（7）
@@ -1015,9 +1036,20 @@ def storage_stats():
         期间所有请求（含 WebSocket 推送）全部排队。
         改成同步 def 后由线程池承载，事件循环不被占住。
 
+    【2026-10-23 新增 fresh 出口 —— review P3】
+    原来 refresh_stats() 与 fresh=True 都只在内部/测试里用，
+    没有任何 HTTP 入口能触达它们 ——
+    答辩时评委问「现在库里到底多少条？」只能给一个 30 秒前的数字。
+
+    现在 `?fresh=true` 可以强制重算并当场返回精确值。
+    默认仍走缓存（页面每2 秒轮询，不能每次都全表扫描）。
+
+    用法：
+        /api/storage/stats              → 缓存值（快，页面用这个）
+        /api/storage/stats?fresh=true   → 精确值（慢，答辩取证用这个）
     """
     from backend.app.services.storage import storage
-    return storage.get_stats()
+    return storage.get_stats(fresh=fresh)
 
 
 @app.get("/api/trend", summary="历史数据趋势分析")
@@ -1501,7 +1533,7 @@ def consistency_verify():
 
 
 @app.get("/api/consistency/report", summary="一致性验证报告")
-async def consistency_report():
+def consistency_report():
     """
     生成完整的一致性验证报告（含结论摘要），可直接作为答辩证据。
 
@@ -1509,6 +1541,13 @@ async def consistency_report():
       link             链路是否在线、契约信号探测结果
       static_checks    静态字段比对（契约声明的信号是否都能读到）
       roundtrip_checks 写后读回数值比对
+
+    【2026-10-23 改为同步 def —— review P2】
+    上一版同步化只做了一半，这个端点漏了。
+    build_report 内部会调 verify_roundtrip(client)，
+    对多个信号做**写后读回**——那是十几次 Modbus 同步往返
+    （设备不可达时每次都耗满 config.TIMEOUT）。
+    写在事件循环上会让整个后端连续冻结数秒。
     """
     from backend.app.integration import consistency
     return consistency.build_report(device_client)
