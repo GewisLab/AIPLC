@@ -466,25 +466,65 @@ def main() -> int:
               " | ".join(_cr_detail) if _cr_detail else "无串包")
 
         # 串包的直接证据：只下发 2 台时，第 3 台的线圈必须保持未动
+        #
+        # 【2026-10-23 修正 —— review P3：原来这条断言恒真，捕不到任何东西】
+        #
+        # 原来读的是 `_plan[2][0]`（第 3 台专属的线圈），期望它保持 False。
+        # 但**本次下发只涉及 _plan[0] 与 _plan[1]**，
+        # _plan[2] 那根压根没出现在指令里 → 它必然保持 False，断言恒真。
+        # 实现就算真存在「用最后一个 action 覆盖所有设备」的串包，
+        # 写的也是 _plan[1] 那根，这条断言也察觉不到。
+        #
+        # 修正（按 review 建议）：读**本次下发真正写过的**那两根线圈，
+        # 并先把它们在第 3 台上的初始值置成与下发值**相反**。
+        # 这样「下发后仍是原值」才真的说明没被误写。
+        #
+        # 另外补一条**反向断言**：串包 bug 下第 3 台会被写成
+        # 「最后一条 action 的值」，所以只要它的线圈不等于那个值就是好的。
+        # 两条一起构成完整证据：既验证「没被写」，也验证「不会被写成别人的值」。
         if len(live) >= 3:
             (_p0, _c0), (_p1, _c1), (_p2, _c2) = live[0], live[1], live[2]
-            _third_coil = _plan[2][0]
             try:
-                _c2.write_coil_named(_third_coil, False)
+                # 第 3 台在这两根线圈上先置成「与下发值相反」
+                _sp_detail = []
+                _sp_ok = True
+                for _coil, _val in (_plan[0], _plan[1]):
+                    _c2.write_coil_named(_coil, not _val)
                 time.sleep(0.2)
+                # 记录初始值（应当与下发值相反）
+                _init = {}
+                for _coil, _val in (_plan[0], _plan[1]):
+                    _init[_coil] = _c2.read_coil_named(_coil)
+
                 _two = [{"profile_id": _p0.id, "coil": _plan[0][0],
                          "value": _plan[0][1]},
                         {"profile_id": _p1.id, "coil": _plan[1][0],
                          "value": _plan[1][1]}]
                 _dm.coordinated_send(_two)
                 time.sleep(0.3)
-                _v3 = _c2.read_coil_named(_third_coil)
-                # 判据是「保持 False」——它压根没收到那条指令
-                check("真实设备：只下发 2 台时第 3 台未被写入（串包直接证据）",
-                      _v3 is False or _v3 == 0,
-                      f"{_third_coil} 读回 {_v3}，期望保持 False")
+
+                # 判据：第 3 台在这两根线圈上仍是初始值（= 与下发值相反）
+                for _coil, _val in (_plan[0], _plan[1]):
+                    _after = _c2.read_coil_named(_coil)
+                    if bool(_after) != bool(_init[_coil]):
+                        _sp_ok = False
+                        _sp_detail.append(
+                            f"{_coil}: 初始 {_init[_coil]}（下发值应为 "
+                            f"{_val}），下发后变成 {_after} → 被误写")
+                    if bool(_after) == bool(_val):
+                        _sp_ok = False
+                        _sp_detail.append(
+                            f"{_coil}: 第 3 台被写成了下发值 {_val} → 串包")
+
+                check("真实设备：只下发 2 台时第 3 台在「本次下发的线圈上」"
+                      "保持未动（串包直接证据）",
+                      _sp_ok,
+                      " | ".join(_sp_detail) if _sp_detail
+                      else f"两根线圈均保持初始值（"
+                           f"{_init[_plan[0][0]]}, {_init[_plan[1][0]]}）")
             except Exception as e:
-                check("真实设备：只下发 2 台时第 3 台未被写入（串包直接证据）",
+                check("真实设备：只下发 2 台时第 3 台在「本次下发的线圈上」"
+                      "保持未动（串包直接证据）",
                       False, f"异常: {e}")
         else:
             print("  ⚠️ 跳过串包直接证据：在线设备不足 3 台")
