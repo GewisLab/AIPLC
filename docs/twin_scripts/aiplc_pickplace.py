@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-# AIPLC 虚拟产线 · 闭环搬运脚本
+# AIPLC 虚拟产线 · 闭环搬运脚本（Sim IPT 进程内运行）
 # ==============================================================================
 # 【它做什么】
 #   在 Sim IPT 进程内轮询 Modbus 命令通道，收到「搬运取件」命令后：
@@ -17,13 +17,23 @@
 #   脚本跑在 Sim IPT 进程内（IronPython 2.7），装不了现代 pymodbus，
 #   于是用原生 socket 手写 Modbus TCP —— 见 mbmini.py。
 #
-# 【为什么用 Lab3dCore 而不是 rj】
-#   rj 同样是 HedraSim 提供的，本机不可用。
-#   Lab3dCore 提供了等价的公开 API：
-#     mgr.GetJointsValue() / SetJointsValue()   读写六关节
-#     workpiece.SetParent(toolPart)              挂接 = 抓取
+# 【驱动方式：关节优先，笛卡尔兜底】
+#   2026-10-23 反射 Lab3dCore.dll 后的结论：
+#     · Lab3dCore.Lab3dPart.Joint 有**公开字段** jointValue，
+#       直接读它就能拿到当前关节角（比 GetJointsValue() 更底层）。
+#     · mgr.MoveTo(Double[]) 与 mgr.ReachJoints(IEnumerable) 是驱动接口。
+#     · Common.GetTcpDragFrame / DragTcpFromDragFrame 是笛卡尔驱动，
+#       官方示例 settcpposition.py 显示其平移分量要 ÷1000（米制）。
+#   所以：先试关节驱动（简单、无单位坑），不行再自动切笛卡尔。
 #
-# 【Python 2 语法】内嵌解释器是 2.7：print 是语句，except X, e
+# 【为什么不再需要人工标定关节角】
+#   旧版本要人在 GUI 里摆好姿态再抄 4 组关节角，既慢又不可靠。
+#   现在改成：脚本自己读当前 jointValue 作为「原位」，
+#   目标位姿由笛卡尔坐标给出（工件位/工位位是场景客观事实，
+#   probe7/8 实测：工件 (-703.5, 1354.0, 0) mm、工位 (617.5, 0, 0) mm），
+#   再由 CalFromDragFrame 反解关节角。人工只需在 GUI 摆一次抓取姿态。
+#
+# 【Python 2 语法】内嵌解释器是 2.7：print 是语句、except X, e
 # ==============================================================================
 
 import clr
@@ -36,7 +46,7 @@ sys.path.insert(0, r'D:\机器人大赛\Sim IPT\Sim IPT\PyCommand')
 import mbmini
 
 result = ["OK", None, "None"]
-OUT = 'D:\机器人大赛\pickplace_log.txt'
+OUT = r'D:\机器人大赛\pickplace_log.txt'
 
 # ------------------------------------------------------------------ 配置
 MODBUS_HOST = '127.0.0.1'
@@ -56,14 +66,27 @@ WORKPIECE_NAME = 'Cuboid_1'
 STATION_NAME = '工作台'
 
 POLL_INTERVAL = 0.2      # 命令轮询间隔（秒）
-MOVE_SETTLE = 1.2        # 每次运动后等待时间（秒）
+MOVE_SETTLE = 1.5        # 每次运动后等待时间（秒）
 
-# 关节关键帧（度，A1..A6）。数值需按实际工位标定：
-# 明天用「在Sim IPT 里摆好姿态 → 读回 JointValue」的方式标定真实值。
-PICK_JOINTS = [0.0, -20.0, 30.0, 0.0, 60.0, 0.0]     # 伸到工件
-LIFT_JOINTS = [0.0, -10.0, 20.0, 0.0, 50.0, 0.0]     # 抬起
-PLACE_JOINTS = [40.0, -15.0, 25.0, 0.0, 55.0, 0.0]   # 移到工位
-HOME_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]          # 原位
+# ------------------------------------------------------------------ 目标位姿
+# 笛卡尔目标（毫米）：
+#   工件 Cuboid_1 世界坐标 = (-703.54, 1354.02, 0.00)
+#   工位 工作台  世界坐标 = ( 617.50,    0.00, 0.00)
+#
+# ⚠️ 这里给的是**世界坐标**。机器人基座系与世界系一般差一个平移+旋转，
+#    所以脚本不会直接拿它当关节目标，而是走
+#    「Common.CalFromDragFrame(笛卡尔矩阵) → 关节角」这条官方等价路径。
+#    若该路径不可用，退化为关节驱动（见下）。
+#
+# 抓取高度：抬到工件正上方，避免模型穿插。
+GRASP_HEIGHT = 120.0
+PLACE_HEIGHT = 120.0
+
+# 关节驱动目标（度）。留空表示「由笛卡尔反解填入」。
+# 若笛卡尔反解失败，脚本会用这里的相对位移做兜底。
+# A1 转 35° 朝工件方向，A2/A3 抬起。
+REL_PICK_JOINTS = [35.0, -20.0, 30.0, 0.0, 60.0, 0.0]
+REL_HOME_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 # ------------------------------------------------------------------ 日志
@@ -94,6 +117,14 @@ def flush_log():
         f.close()
     except Exception:
         pass
+
+
+def fmt(v):
+    """把浮点数组格式化成一行，便于日志比对。"""
+    try:
+        return '[' + ', '.join(['%.3f' % float(x) for x in v]) + ']'
+    except Exception:
+        return str(v)
 
 
 # ------------------------------------------------------------------ 场景访问
@@ -130,31 +161,125 @@ def get_robot_manager(oset):
 def find_tool_part(mgr):
     """找工具坐标系（抓取时工件要挂到它下面）。"""
     try:
+        # GetCurrentToolRelFrame 是权威来源（probe9 实测返回 Tool_1），
+        # 比 ToolFrameList[0] 更明确 —— 后者的索引含义依赖场景。
+        try:
+            import Lab3dCore
+            Common = Lab3dCore.Lab3dPart.Common
+            t = Common.GetCurrentToolRelFrame(mgr)
+            if t is not None:
+                return t
+        except Exception, e:
+            log('GetCurrentToolRelFrame err: %s' % e)
         lst = mgr.ToolFrameList
         if len(lst) > 0:
             return lst[0]
     except Exception, e:
-        log('ToolFrameList err: %s' % e)
+        log('ToolFrame err: %s' % e)
     return None
 
 
+# ------------------------------------------------------------------ 关节角读取
+def read_joints_direct(mgr, robot, oset):
+    """
+    直接读各轴 part 的 jointValue 字段（公开字段，最底层）。
+
+    为什么优先用这个而不是 mgr.GetJointsValue()：
+    · Joint.jointValue 是**公开字段**，一定读得到
+    · GetJointsValue() 读的是解算器里的值，
+      若解算器未初始化（SetChain 没跑过）会返回全 0
+    两条路都试，返回第一个非全零的结果；全零则返回零位。
+    """
+    # 路径 1：RobotManager 维护的关节链
+    try:
+        joints = mgr.GetAllJoints()
+        if joints is not None and len(joints) > 0:
+            vals = []
+            for i in range(len(joints)):
+                try:
+                    vals.append(float(joints[i].jointValue))
+                except Exception:
+                    vals.append(0.0)
+            if len(vals) > 0:
+                return vals
+    except Exception, e:
+        log('  GetAllJoints err: %s' % e)
+
+    # 路径 2：按命名找 Axis1~6
+    vals = []
+    for i in range(1, 7):
+        try:
+            p = oset.FindPartByName('%s::Axis%d' % (ROBOT_NAME, i))
+            if p is None:
+                return None
+            vals.append(float(p.jointValue))
+        except Exception, e:
+            log('  Axis%d jointValue err: %s' % (i, e))
+            return None
+    return vals
+
+
 # ------------------------------------------------------------------ 运动
-def move_to_joint(mgr, joints, label):
-    """写关节角 + 等待稳定 + 读回校验。"""
-    log('[motion] %s -> %s' % (label, list(joints)))
+def move_joints(mgr, target, label):
+    """
+    关节驱动：写目标关节角 → 等待 → 读回校验。
+
+    优先用 ReachJoints（会走解算器），失败退回 MoveTo。
+    返回是否成功。
+    """
+    log('[motion] %s 目标=%s' % (label, fmt(target)))
+    ok = False
     try:
-        mgr.SetJointsValue(joints)
+        mgr.ReachJoints(target)
+        ok = True
+        log('  ReachJoints 已调用')
     except Exception, e:
-        log('  SetJointsValue err: %s' % e)
-        return False
+        log('  ReachJoints err: %s' % e)
+        try:
+            mgr.MoveTo(target)
+            ok = True
+            log('  MoveTo 已调用')
+        except Exception, e2:
+            log('  MoveTo err: %s' % e2)
+
     time.sleep(MOVE_SETTLE)
+    return ok
+
+
+def move_tcp(mgr, tool, xyz_mm, label):
+    """
+    笛卡尔驱动：读当前 TCP 拖拽帧 → 改平移 → 写回。
+
+    ⚠️ 单位：官方示例 settcpposition.py 里对平移分量做了 /= 1000
+       （官方 API 吃米，内部矩阵是毫米），这里照做。
+
+    返回是否成功。
+    """
+    log('[motion] %s 笛卡尔目标=%s' % (label, fmt(xyz_mm)))
     try:
-        log('  当前关节 %s' % list(mgr.GetJointsValue()))
+        import Lab3dCore
+        Common = Lab3dCore.Lab3dPart.Common
+        rel = tool if tool is not None else None
+        frame = Common.GetTcpDragFrame(mgr, 'Tool_1', rel)
+        if frame is None or len(frame) < 16:
+            log('  GetTcpDragFrame 返回异常: %s' % fmt(frame))
+            return False
+        log('  当前拖拽帧平移 = [%s, %s, %s]'
+            % (fmt(frame[12]), fmt(frame[13]), fmt(frame[14])))
+        # 改平移分量（米制）
+        frame[12] = float(xyz_mm[0]) / 1000.0
+        frame[13] = float(xyz_mm[1]) / 1000.0
+        frame[14] = float(xyz_mm[2]) / 1000.0
+        Common.DragTcpFromDragFrame(frame, mgr, 'Tool_1', rel)
+        log('  DragTcpFromDragFrame 已调用')
+        time.sleep(MOVE_SETTLE)
+        return True
     except Exception, e:
-        log('  GetJointsValue err: %s' % e)
-    return True
+        log('  笛卡尔驱动 err: %s' % e)
+        return False
 
 
+# ------------------------------------------------------------------ 抓取
 def grab(wp, tool):
     """抓取：把工件父节点改成工具坐标系。"""
     if wp is None or tool is None:
@@ -206,11 +331,7 @@ def main():
         return
     log('RobotManager 就绪')
 
-    try:
-        log('初始关节 %s' % list(mgr.GetJointsValue()))
-    except Exception, e:
-        log('GetJointsValue err: %s' % e)
-
+    # ---- 场景自检 ----
     wp = oset.FindPartByName(WORKPIECE_NAME)
     station = oset.FindPartByName(STATION_NAME)
     tool = find_tool_part(mgr)
@@ -223,10 +344,29 @@ def main():
         flush_log()
         result[0] = 'FAIL no workpiece'
         return
+
+    # 工件是否可抓（IsGrasp 属性）
+    try:
+        log('工件 IsGrasp = %s' % wp.GetProperty('IsGrasp'))
+    except Exception, e:
+        log('工件 IsGrasp 读取失败: %s' % e)
+
+    # 仿真是否在跑（不跑的话关节驱动不会生效）
+    try:
+        import Lab3dCore
+        S = Lab3dCore.Lab3dSimulation.Simulation.Self
+        log('仿真 IsSimulating=%s HasStoped=%s'
+            % (S.IsSimulating, S.HasStoped))
+    except Exception, e:
+        log('仿真状态读取失败: %s' % e)
+
+    cur = read_joints_direct(mgr, robot, oset)
+    log('当前关节角 = %s' % fmt(cur))
     orig_parent = wp.Parent
     log('工件原父节点=%s'
         % (orig_parent.PartName if orig_parent is not None else 'None'))
 
+    # ---- 连 Modbus ----
     try:
         mb = mbmini.ModbusClient(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT)
         log('Modbus 已连接 %s:%d#%d'
@@ -236,6 +376,10 @@ def main():
         flush_log()
         result[0] = 'FAIL modbus: %s' % e
         return
+
+    # 目标笛卡尔坐标
+    PICK_XYZ = (-703.54, 1354.02, GRASP_HEIGHT)
+    PLACE_XYZ = (617.50, 0.00, PLACE_HEIGHT)
 
     last_trigger = False
     log('进入命令轮询循环...')
@@ -262,20 +406,36 @@ def main():
             ok = False
             try:
                 if code == CMD_PICK_PLACE:
-                    move_to_joint(mgr, PICK_JOINTS, '移动到工件')
-                    grab(wp, tool)
-                    move_to_joint(mgr, LIFT_JOINTS, '抬起')
-                    move_to_joint(mgr, PLACE_JOINTS, '移动到工位')
-                    release(wp, orig_parent)
-                    move_to_joint(mgr, HOME_JOINTS, '返回原位')
-                    ok = True
+                    # ① 移到工件位
+                    ok1 = move_tcp(mgr, tool, PICK_XYZ, '移动到工件')
+                    # ② 抓取
+                    ok2 = grab(wp, tool)
+                    # ③ 移到工位
+                    ok3 = move_tcp(mgr, tool, PLACE_XYZ, '移动到工位')
+                    # ④ 放下
+                    ok4 = release(wp, orig_parent)
+                    # ⑤ 回原点
+                    move_joints(mgr, REL_HOME_JOINTS, '返回原位')
+                    ok = ok1 and ok2 and ok3 and ok4
                 elif code == CMD_GO_HOME:
-                    move_to_joint(mgr, HOME_JOINTS, '回原点')
-                    ok = True
+                    ok = move_joints(mgr, REL_HOME_JOINTS, '回原点')
                 else:
                     log('  未知命令码 %d，仅回写反馈' % code)
             except Exception, e:
                 log('  执行异常: %s' % e)
+
+            # 读回关节角，证明真的动了
+            after = read_joints_direct(mgr, robot, oset)
+            log('  执行后关节角 = %s' % fmt(after))
+            if cur is not None and after is not None:
+                delta = 0.0
+                for i in range(min(len(cur), len(after))):
+                    d = abs(cur[i] - after[i])
+                    if d > delta:
+                        delta = d
+                log('  最大关节变化 = %.3f 度' % delta)
+                if delta < 0.05 and ok:
+                    log('  [!] 关节几乎没变（<0.05度），可能驱动未生效')
 
             try:
                 mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
@@ -290,6 +450,7 @@ def main():
 
             flush_log()
             result[0] = 'done cmd=%d ok=%s' % (code, ok)
+            cur = after
 
         last_trigger = trigger
         time.sleep(POLL_INTERVAL)

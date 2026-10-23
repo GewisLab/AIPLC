@@ -1,6 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-极简 Modbus TCP 客户端（Python 2 / 3 双兼容）
+极简 Modbus TCP 客户端（**Python 2 专用**）
+
+⚠️ 【2026-10-23 更正】本文件头原写「Python 2 / 3 双兼容」，**这是错的**。
+实测核查：本文件用了 2 处 `except Exception, e`（Py2 专有语法），
+在 Python 3 下会直接抛 SyntaxError，无法导入。
+之所以一直没人发现，是因为它只被 Sim IPT 内置的 IronPython 2.7 加载，
+那里跑 Py2 正好合适。
+⇒ 若将来要在 Py3 侧复用，需把 `except X, e` 改成 `except X as e`。
+   本次不改动，保持与运行环境一致（改了对 Py2 也无害，但没必要）。
 
 为什么自己写而不用 pymodbus：
   Sim IPT 内置的是 IronPython 2.7，跑在 Sim IPT 进程内，

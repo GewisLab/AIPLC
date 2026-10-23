@@ -227,14 +227,19 @@ def _port_listeners(port: int) -> list:
 
 def _simulator_pids_on_port(port: int) -> list:
     """
-    列出命令行指定了**该端口**的本模拟器实例（用于给操作员提示）。
+    列出**正在监听该端口**、且属于本模拟器的进程 PID（用于给操作员提示）。
 
-    只按端口参数精确匹配 ——
-    502（现场 PLC 仿真）与 1502（孪生联调）本来就该同时运行，
-    只有同端口重复才算冲突。
+    ⚠️ 判据是「端口监听者」，不是「命令行匹配」——
+    `.venv\\Scripts\\python.exe` 是包装脚本，启动一次会派生两个进程
+    （包装器 + 真实解释器），按命令行统计会数出 2 个，
+    明明只有一个实例，造成误报。
 
     返回 [pid, ...]。
     """
+    listener_pids = {pid for pid, _ in _port_listeners(port)}
+    if not listener_pids:
+        return []
+
     try:
         import subprocess
         out = subprocess.run(
@@ -258,12 +263,15 @@ def _simulator_pids_on_port(port: int) -> list:
             pid = int(pid_s.strip())
         except ValueError:
             continue
-        # 命令行形如：
-        #   "...python.exe"  "...\modbus_slave_simulator.py" 1502
-        # 注意 .py 后面还带一个**引号**（路径被引起来了），
-        # 所以不能写 `\.py\s+(\d+)` —— 必须允许中间夹一个引号。
-        m = re.search(r"modbus_slave_simulator\.py\"?\s+(\d{2,5})\s*$",
-                      cmd.strip())
+        if pid not in listener_pids:
+            continue  # 不是本端口的监听者（可能是包装进程或别的端口）
+        # 从命令行里找端口参数。
+        # 实测命令行有两种形态：
+        #   "...\modbus_slave_simulator.py" 1502
+        #   "...\modbus_slave_simulator.py" 1502 --no-command-worker
+        # ⚠️ 端口参数**不一定在末尾**（后面可能跟 --no-command-worker），
+        #    所以不能锚定 `$`；也不能假设 .py 后面紧跟空格（路径带引号）。
+        m = re.search(r"modbus_slave_simulator\.py\"?\s+(\d{2,5})", cmd)
         other_port = int(m.group(1)) if m else PORT_DEFAULT
         if other_port == port:
             pids.append(pid)

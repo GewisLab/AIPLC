@@ -29,7 +29,11 @@ echo.
 
 rem Match by command line (contains modbus_slave_simulator.py),
 rem not by port. Report what is killed so the operator can verify.
-powershell -NoProfile -Command "$procs = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*modbus_slave_simulator.py*' }; if ($procs) { foreach ($p in $procs) { $m = [regex]::Match($p.CommandLine, '(\d{2,5})\s*$'); $port = if ($m.Success) { $m.Groups[1].Value } else { '?' }; Write-Host ('    stopping pid=' + $p.ProcessId + '  port=' + $port); Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } } else { Write-Host '    (none running)' }"
+rem
+rem Port extraction note: the port argument is NOT always at the end
+rem (it may be followed by --no-command-worker), so the regex must not
+rem anchor on $. It also may be absent, meaning the default port 502.
+powershell -NoProfile -Command "$procs = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*modbus_slave_simulator.py*' }; if ($procs) { foreach ($p in $procs) { $m = [regex]::Match($p.CommandLine, 'modbus_slave_simulator\.py\"?\s+(\d{2,5})'); $port = if ($m.Success) { $m.Groups[1].Value } else { '502(default)' }; Write-Host ('    stopping pid=' + $p.ProcessId + '  port=' + $port); Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } } else { Write-Host '    (none running)' }"
 
 echo.
 echo [DONE] All slave simulator instances stopped.
