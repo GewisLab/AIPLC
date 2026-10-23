@@ -12,7 +12,41 @@ rem ============================================================
 set PYEXE=%ROOT%\.venv\Scripts\python.exe
 if not exist "%PYEXE%" (
   echo [ERROR] python not found.
-  echo Please run scripts\install_env.bat first.
+  echo         Run scripts\install_env.bat first.
+  echo.
+  pause
+  exit /b 1
+)
+
+rem ------------------------------------------------------------
+rem   Check whether port 8000 is already taken.
+rem
+rem   WHY (2026-10-23): the symptom was "double-click the shortcut,
+rem   window flashes and disappears". uvicorn fails to bind
+rem   ([Errno 10048]) and exits immediately, then the script hits
+rem   the trailing pause and closes — the operator never sees why.
+rem   It is the single most confusing failure mode for a
+rem   zero-knowledge operator: no error text on screen at all.
+rem
+rem   PowerShell is used because batch has no built-in port check,
+rem   and netstat+findstr needs careful quoting that is easy to
+rem   get wrong. This form has no nested quotes in the batch layer
+rem   (the previous multi-line `for /f` + PowerShell version broke
+rem   precisely because of quote/continuation nesting).
+rem ------------------------------------------------------------
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:"127.0.0.1:8000 .*LISTENING"') do set "BUSY_PID=%%P"
+if defined BUSY_PID (
+  echo.
+  echo [ERROR] Port 8000 is already in use ^(PID !BUSY_PID!^).
+  echo         The backend is most likely already running.
+  echo.
+  echo         Either:
+  echo           1) Use it as is - just open the page:
+  echo                http://127.0.0.1:8000
+  echo           2) Close the other window, then run this again.
+  echo           3) If you are not sure what that process is, stop it with:
+  echo                taskkill /PID !BUSY_PID! /F
+  echo.
   pause
   exit /b 1
 )
@@ -35,25 +69,21 @@ rem   double-click AIPLC.bat" work with no Node.js.
 rem   Now that the fallback is gone, the build MUST happen
 rem   automatically or the page is a permanent 404.
 rem
-rem   Only builds when dist\index.html is missing or older than the
-rem   newest file under web\src, so repeated starts stay fast.
-rem   (PowerShell does the timestamp compare - batch FOR /F over
-rem   two file sets is unreliable: delayed expansion and the
-rem   GTR string compare do not work the way it looks.)
+rem   Implementation note: this compares the mtime of
+rem   dist\index.html against the newest file under web\src by
+rem   asking PowerShell once and matching its output.
+rem   A previous version ran a multi-line `for /f` + PowerShell
+rem   with ^ continuation — that nesting of quotes, parentheses
+rem   and line continuations inside cmd is fragile (the PowerShell
+rem   snippet itself contained parentheses, which cmd tries to
+rem   interpret). It was replaced with a script file so the batch
+rem   layer only ever calls one file with no inline quoting.
 rem ------------------------------------------------------------
 set "NEEDBUILD="
 if not exist "%ROOT%\web\dist\index.html" (
   set "NEEDBUILD=1"
 ) else (
-  for /f %%R in ('powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$idx=Get-Item '%ROOT%\web\dist\index.html' -ErrorAction SilentlyContinue; ^
-     if(-not $idx){exit 2}; ^
-     $newest=Get-ChildItem -Path '%ROOT%\web\src' -Recurse -File -Include *.js,*.jsx,*.css -ErrorAction SilentlyContinue | ^
-       Sort-Object LastWriteTime -Descending | Select-Object -First 1; ^
-     if($newest -and $newest.LastWriteTime -gt $idx.LastWriteTime){exit 1}else{exit 0}"') do set "BUILDCHECK=%%R"
-  rem BUILDCHECK: 1 = stale, 0 = fresh, 2 = dist missing
-  if "!BUILDCHECK!"=="1" set "NEEDBUILD=1"
-  if "!BUILDCHECK!"=="2" set "NEEDBUILD=1"
+  for /f "usebackq delims=" %%R in (`call "%ROOT%\scripts\_check_dist_stale.bat" "%ROOT%"`) do set "NEEDBUILD=%%R"
 )
 
 if defined NEEDBUILD (
