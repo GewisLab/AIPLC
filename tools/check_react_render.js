@@ -158,6 +158,46 @@ for (const label of ["运行监控", "工业智能体", "诊断与报警", "设�
     jsErrors.slice(before).join(" | "));
 }
 
+console.log("\n【F2】曲线画布（实时 4 条 + 历史 2 条）");
+await openTab("运行监控");
+// ⚠️ 实时曲线需要 WebSocket 推够 2 帧才画得出来（vals.length < 2 直接 return）。
+// 10Hz 推送 ⇒ 等 2.5 秒足够。不等就会误报「曲线是空的」。
+await page.waitForTimeout(2500);
+const canvases = await page.locator("canvas").count();
+check("画布数量 ≥ 6（4 实时 + 2 历史）", canvases >= 6, `实际 ${canvases}`);
+
+// 【关键】光有 <canvas> 元素不算数 —— 它可能完全是空白。
+// 逐个读像素：统计非背景色像素占比，>0 才说明真的画了东西。
+const painted = await page.evaluate(() => {
+  const out = [];
+  document.querySelectorAll("canvas").forEach((c, i) => {
+    const ctx = c.getContext("2d");
+    if (!ctx) { out.push({ i, ok: false, ratio: 0 }); return; }
+    const { width, height } = c;
+    if (!width || !height) { out.push({ i, ok: false, ratio: 0 }); return; }
+    const data = ctx.getImageData(0, 0, width, height).data;
+    // 统计「非透明且非纯背景」的像素：canvas 默认透明，
+    // 所以只要有像素被画过（网格线/曲线/文字），alpha > 0 就算有内容。
+    let nonEmpty = 0;
+    for (let p = 3; p < data.length; p += 4) {
+      if (data[p] > 0) nonEmpty++;
+    }
+    const ratio = nonEmpty / (width * height);
+    out.push({ i, ok: nonEmpty > 0, ratio, w: width, h: height });
+  });
+  return out;
+});
+check("每个 canvas 都真的画了内容（像素非空）",
+  painted.length >= 6 && painted.every((p) => p.ok),
+  painted.map((p) => `#${p.i}:${p.ok ? "有" : "空"}`).join(" "));
+check("6 条曲线全部有绘制（实时 4 + 历史 2）",
+  painted.filter((p) => p.ok).length >= 6,
+  `实际有内容 ${painted.filter((p) => p.ok).length} / ${painted.length}`);
+check("曲线画布有实际绘制比例（>0.1% 像素）",
+  painted.filter((p) => p.ok).every((p) => p.ratio > 0.001),
+  painted.map((p) => `#${p.i}=${(p.ratio * 100).toFixed(2)}%`).join(" "));
+await page.screenshot({ path: join(SHOT_DIR, "05-charts.png"), fullPage: true });
+
 console.log("\n【G】清空报警历史按钮（演示前重置）");
 await openTab("诊断与报警");
 check("有「清空报警历史」按钮",

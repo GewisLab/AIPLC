@@ -45,6 +45,39 @@ const REQUIRED = [
   "/api/trend/methods",
 ];
 
+/**
+ * 🔴 可视化覆盖维度（2026-10-23 补上）
+ *
+ * 【为什么必须加这个维度】
+ * 上一轮做完 7 个功能移植后我说「端点覆盖：React 版缺失：无」——
+ * 但**端点覆盖 ≠ 功能覆盖**！
+ * React 版当时把 /api/history 端点接了（api.history 存在），
+ * 却**一条曲线都没画**（grep canvas/chart 在 web/src 下零命中）。
+ * 端点检查全绿、接口全 200、页面不报错 ——
+ * 但单文件版的 6 条曲线（4 实时 + 2 历史）**全部没有对应实现**。
+ * 答辩时评委点开「运行监控」看到的是一堆数字，没有曲线。
+ *
+ * ⇒ 教训：对等性检查必须覆盖**「用户能看到的产出」**，
+ *   不只是「代码里有没有调这个接口」。
+ */
+
+/** React 版必须有画图能力的证据（组件名 / 关键 API） */
+const REQUIRED_VIZ_MARKERS = [
+  { marker: "SparkChart", desc: "实时曲线组件" },
+  { marker: "HistoryChart", desc: "历史曲线组件" },
+  { marker: "canvas", desc: "canvas 元素" },
+  { marker: "getContext", desc: "2D 上下文" },
+  { marker: "alarm_worst", desc: "历史曲线的报警区间标注" },
+];
+
+/** React 版必须画的 4 条实时曲线（与单文件版一一对应） */
+const REQUIRED_LIVE_CHARTS = [
+  { label: "温度", field: "temp_1" },
+  { label: "电压", field: "voltage_1" },
+  { label: "电流", field: "current_1" },
+  { label: "负载率", field: "load_rate" },
+];
+
 /** 收集一个 JS/JSX 文件里出现的所有字符串字面量（注释已被 esbuild 丢掉）。 */
 async function collectLiterals(file) {
   const src = readFileSync(file, "utf8");
@@ -99,6 +132,17 @@ async function collectIdentifiers(file) {
       if (name) ids.add(name);
     }
   }
+  // 3) JSX 标签名：<SparkChart /> / <canvas>
+  //    ⚠️ 必须收 —— 组件是「用」出来的，不是「点号调用」出来的。
+  //    漏了这条会把「组件建了但没挂到页签上」误判成通过。
+  //    ⚠️ esbuild 转换后 JSX 变成 React.createElement("canvas", ...)，
+  //    标签名成了**字符串字面量**，所以 <xxx 语法已经抓不到了 ——
+  //    真正的标签名要从下面的字面量集合里取。
+  const reTag = /<\s*([A-Za-z_$][A-Za-z0-9_$]*)/g;
+  while ((m = reTag.exec(code)) !== null) ids.add(m[1]);
+  // 3b) createElement 的第一个参数（JSX 标签名的真实来源）
+  const reCreate = /createElement\(\s*["']([A-Za-z_$][A-Za-z0-9_$-]*)["']/g;
+  while ((m = reCreate.exec(code)) !== null) ids.add(m[1]);
   return ids;
 }
 
@@ -117,6 +161,75 @@ function listFiles(dir, exts) {
     if (exts.some((e) => name.endsWith(e))) out.push(p);
   }
   return out;
+}
+
+/**
+ * 从源码里抽出某个「规格表数组」的每条目的字段值。
+ *
+ * 【为什么要单独抽】
+ * 曲线规格表是 `const LIVE_CHARTS = [ {key:"temp", field:"temp_1", ...}, ... ]`。
+ * 直接查「字段名在文件里出现过」是不行的 ——
+ * 注释掉一整条后，字段名仍可能在别处（如 push() 调用里）出现，
+ * 检查就会假绿（实测踩过）。
+ * ⇒ 必须把**数组本身的条目**抽出来：
+ *    注释掉一条 ⇒ 该条目从数组里消失 ⇒ 会被抓到。
+ *
+ * 【实现：用 esbuild 把数组转成 JSON，而不是用正则扒字面量】
+ * 踩过的坑：esbuild 转换后对象字面量被**压成单行**，
+ * 正则 `/["']([^"'`\\]*)["']/g` 会把 `", field: "` 这种
+ * **跨属性的碎片**也当成字面量 ⇒ 计数完全错乱。
+ * ⇒ 正确做法：让 esbuild 把它当 JSON 序列化（`minify` + JSON 形态），
+ *   再 JSON.parse 拿结构化数据。
+ */
+async function extractSpecEntries(src, constName) {
+  // ⚠️ 数组结尾是 `];`（不是换行缩进的 `]`）——
+  //    正则写成 `\n\]` 会匹配不到 ⇒ 静默返回空 ⇒ 检查假失败。
+  //    用「[ 到第一个 ]」的宽松匹配更稳。
+  const m = src.match(
+    new RegExp(`const\\s+${constName}\\s*=\\s*(\\[[\\s\\S]*?\\])\\s*;`));
+  if (!m) return { entries: [], values: [] };
+  const arrayText = m[1];
+  try {
+    /**
+     * 【为什么不走 JSON.parse】
+     * 试过三条路都踩坑：
+     *  1. esbuild minify 后输出 `{key:"temp"}`（**属性名没引号**）
+     *     ⇒ 不是合法 JSON，JSON.parse 直接抛错。
+     *  2. esbuild transform 的 `format` 不支持 "json"。
+     *  3. 用正则扒字面量 ⇒ 会把 `", field: "` 这种
+     *     **跨属性的碎片**当成字面量（对象被压成单行），计数全错。
+     *
+     * ⇒ 最终用「esbuild 剥注释 + 运行时求值」：
+     *   esbuild 负责把注释真正去掉（这是关键 —— 注释里的假条目
+     *   求值时不存在），然后用 Function 求值这个**字面量数组**。
+     *   安全性：数组文本来自我们自己的源码，且只含对象字面量；
+     *   用 `new Function("return " + text)` 求值，不执行任何外部代码。
+     */
+    // 先用 esbuild 剥掉注释（保留结构，不压缩成单行）
+    const { code } = await transform(`export default ${arrayText}`, {
+      loader: "js",
+      format: "esm",
+      legalComments: "none",
+    });
+    // 从转换结果里取出数组文本（var x = [...] 形式）
+    const s = code.indexOf("[");
+    const e = code.lastIndexOf("]");
+    if (s < 0 || e < s) return { entries: [], values: [] };
+    const clean = code.slice(s, e + 1);
+    // 运行时求值：拿到真正的结构化数据
+    const parsed = new Function(`return ${clean}`)();
+    if (!Array.isArray(parsed)) return { entries: [], values: [] };
+    // 摊平成所有字符串字段值（一条目有多个字段）
+    const out = [];
+    for (const entry of parsed) {
+      for (const v of Object.values(entry)) {
+        if (typeof v === "string") out.push(v);
+      }
+    }
+    return { entries: parsed, values: out };
+  } catch {
+    return { entries: [], values: [] };
+  }
 }
 
 const fails = [];
@@ -215,6 +328,53 @@ for (const comp of ["CoordinatedPanel", "TrendPanel", "SpeakPanel"]) {
     "组件建了但没挂到页签上 —— 访问不到");
 }
 
+// ---- F. 可视化覆盖（🔴 端点覆盖 ≠ 功能覆盖）----
+console.log("\n【F】可视化覆盖（曲线 / 画图能力）");
+// 曲线组件的标识符要从**组件目录**里收（不是 App.jsx）：
+// App.jsx 只引 ChartPanel，Spark/HistoryChart 是它的子组件。
+const chartPanelIds = await collectIdentifiers(join(compDir, "ChartPanel.jsx"));
+const chartPanelSrc = readFileSync(join(compDir, "ChartPanel.jsx"), "utf8");
+// 规格表的结构化数据单独抽出来（理由见 extractSpecEntries 的注释）
+const liveSpec = await extractSpecEntries(chartPanelSrc, "LIVE_CHARTS");
+const histSpec = await extractSpecEntries(chartPanelSrc, "HIST_CHARTS");
+for (const m of REQUIRED_VIZ_MARKERS) {
+  // canvas 标签在 SparkChart/HistoryChart 里，其余标记在各组件里
+  const inAny = allIds.has(m.marker) || chartPanelIds.has(m.marker);
+  check(`React 版有 ${m.desc}（${m.marker}）`, inAny,
+    "React 版没有任何画图实现 —— 端点覆盖全绿但曲线全无");
+}
+// 4 条实时曲线：字段名必须出现在**曲线规格表**里
+// ⚠️ 【为什么不能查「全局有没有这个字段名」】
+// 故障注入实测：把规格表里「负载率」那一行**注释掉**，
+// 检查却仍判通过 —— 因为 `load_rate` 这个字符串在别处也出现
+// （ChartPanel 里的 `push("load", latest.load_rate)`）。
+// ⇒ 判定必须落在**规格表条目**上，不能落在「字段名在文件里出现过」。
+//   做法：把规格表数组的字面量单独提出来再逐条比对 ——
+//   注释掉整个条目 ⇒ 该条目从数组里消失 ⇒ 会被抓到。
+for (const c of REQUIRED_LIVE_CHARTS) {
+  const inSpec = liveSpec.entries.some((e) => e.field === c.field);
+  check(`实时曲线规格含 ${c.label}（${c.field}）`, inSpec,
+    `React 版没有画 ${c.label} 的实时曲线（规格表里缺这一条）`);
+}
+// 历史曲线要画的是 temp / curr 两个字段（后端 /api/history 的点结构）
+for (const f of ["temp", "curr"]) {
+  const inSpec = histSpec.entries.some((e) => e.field === f);
+  check(`历史曲线规格含 ${f}`, inSpec,
+    `React 版历史曲线没画 ${f}`);
+}
+// 曲线面板必须挂到页签上
+// ⚠️ 【查哪些文件】
+// App.jsx 只引 ChartPanel —— SparkChart / HistoryChart 是
+// ChartPanel 的子组件，**不会**出现在 App.jsx 里。
+// 查错文件会误报「组件建了但没挂到页签上」。
+// ⇒ 曲线组件的正确链路是：App.jsx → ChartPanel → Spark/HistoryChart。
+check("App.jsx 引入了 ChartPanel", appIds.has("ChartPanel"),
+  "曲线面板没挂到页签上 —— 访问不到");
+for (const comp of ["SparkChart", "HistoryChart"]) {
+  check(`ChartPanel 引入了 ${comp}`, chartPanelIds.has(comp),
+    `${comp} 没被 ChartPanel 使用 —— 画不出曲线`);
+}
+
 // ---- D. React 版不能引用单文件版的全局函数 ----
 console.log("\n【D】没有引用单文件版的全局函数");
 const offenders = [];
@@ -266,6 +426,28 @@ const extra = [...reactEps].filter((e) => !singleEps.has(e)).sort();
 console.log(`  单文件版端点数：${singleEps.size}　React 版端点数：${reactEps.size}`);
 console.log(`  React 版缺失：${missing.length ? missing.join(", ") : "（无）"}`);
 console.log(`  React 版独有：${extra.length ? extra.join(", ") : "（无）"}`);
+
+// ---- F2. 曲线数量对比 ----
+// 单文件版：数模板里的 <canvas> 元素（6 个 = 4 实时 + 2 历史）
+const tpl = readFileSync(join(ROOT, "web", "templates", "index.html"), "utf8");
+const singleCanvasCount = (tpl.match(/<canvas\b/gi) || []).length;
+// React 版：数**实际渲染出的曲线条数**，不是 <canvas> 标签数 ——
+// SparkChart / HistoryChart 是**通用组件**，一个组件渲染多条曲线
+// （ChartPanel 里 4 条实时 + 2 条历史都复用同一对组件）。
+// 数标签只会得到 3（两个组件文件各 1 个 + 没用 canvas 的其它文件），
+// 与真实的 6 条曲线不符。
+// ⇒ 改成数「ChartPanel 的规格表条目数」：
+//   LIVE_CHARTS（4 条）+ HIST_CHARTS（2 条）。
+// 计数用 esbuild 解析后的**字面量数** ——
+// 用正则数 `{` 会把对象里的嵌套结构算错。
+// （liveSpec / histSpec 已在 F 组里提取好。）
+const reactCurveCount = liveSpec.entries.length + histSpec.entries.length;
+console.log(`  曲线画布：单文件版 ${singleCanvasCount} 个（模板里的 <canvas>）`
+  + `　React 版 ${reactCurveCount} 条（ChartPanel 规格表：`
+  + `${liveSpec.entries.length} 实时 + ${histSpec.entries.length} 历史）`);
+check("React 版曲线条数 ≥ 单文件版", reactCurveCount >= singleCanvasCount,
+  `单文件版 ${singleCanvasCount}，React 版 ${reactCurveCount}`
+  + " —— 曲线是答辩现场最直观的展示，缺一条就是缺一个说服点");
 
 console.log();
 console.log("=".repeat(66));

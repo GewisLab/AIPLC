@@ -29,6 +29,7 @@ import { ConsistencyPanel } from "./components/ConsistencyPanel.jsx";
 import { CoordinatedPanel } from "./components/CoordinatedPanel.jsx";
 import { TrendPanel } from "./components/TrendPanel.jsx";
 import { SpeakPanel } from "./components/SpeakPanel.jsx";
+import { ChartPanel } from "./components/ChartPanel.jsx";
 
 const TABS = [
   { key: "monitor", label: "运行监控" },
@@ -134,6 +135,7 @@ export default function App() {
           <div className="col-12"><DeviceStatus status={status} /></div>
           <div className="col-7"><JointMotion latest={latest} /></div>
           <div className="col-5"><SensorPanel latest={latest} /></div>
+          <div className="col-12"><ChartPanel latest={latest} /></div>
           <div className="col-12"><AddressTable addressMap={addressMap} /></div>
         </div>
       )}
