@@ -48,7 +48,7 @@ from backend.app.api.auth import (
     is_auth_disabled,
 )
 from backend.app.integration import contract
-from backend.app.services.data_service import data_service
+from backend.app.services.data_service import data_service, multi_collector
 
 # 配置日志格式，便于排查现场问题
 logging.basicConfig(
@@ -71,6 +71,9 @@ async def lifespan(_app: FastAPI):
                 config.HOST, config.PORT, config.SLAVE_ID, config.BYTE_ORDER)
     device_client.connect()
     data_service.start()
+    # 多设备采集线程：采「主设备之外」的设备，让「3 台数据都在实时更新」
+    # 可举证（原来那两台只连不采）。
+    multi_collector.start()
     logger.info("采集线程状态: %s", "运行中" if data_service._thread_alive
                 else "未启动")
     logger.info("后端就绪，页面: http://127.0.0.1:8000  接口文档: /docs")
@@ -89,6 +92,7 @@ async def lifespan(_app: FastAPI):
 
     # 应用关闭时的清理
     logger.info("后端关闭中...")
+    multi_collector.stop()
     data_service.stop()
     device_client.disconnect()
     logger.info("后端已关闭")
@@ -570,6 +574,35 @@ async def coordinated_send(req: CoordinatedRequest):
 async def device_stats():
     """多设备调度统计，含时序误差历史，用于答辩取证。"""
     return device_manager.get_stats()
+
+
+@app.get("/api/devices/latest", summary="多设备实时数据（答辩举证）")
+def devices_latest():
+    """
+    返回**每台设备**的实时采集数据。
+
+    对应官方 2.2.3「支持同时连接至少 3 台工业设备」——
+    这一条要求的举证不只是「能连上 3 台」，而是
+    「这 3 台的数据都在实时更新」。
+
+    【为什么必须有这个接口】
+    原来的 `/api/devices` 只返回**连接状态**与耗时统计，
+    不含实时数据；而采集线程采的是「当前激活档案」那台，
+    其余设备**只连不采**。
+    所以此前无法回答评委的追问：「这 3 台的数据都在实时更新吗」。
+
+    【返回内容】
+      - 每台设备的实时传感器值、报警级别、物料信号
+      - 每台的实测采集频率（sample_hz）
+      - age_s：这帧数据多久之前采到的（判断是不是「冻住的历史值」）
+      - error：该台最近一次采集错误（断线时保留最后一帧而不是清空）
+
+    【口径说明，见 note 字段】
+    主设备（当前激活档案）由主采集线程以 10Hz 采样，
+    对应官方「数据采集频率 ≥10Hz」硬指标，**不列入本表**；
+    本表是**其余**设备的数据，用于证明多设备并发采集。
+    """
+    return multi_collector.get_latest()
 
 
 # ================= 工业控制 AI 智能体接口 =================

@@ -16,13 +16,24 @@
 
 | 项 | 值 | 代码依据 |
 | --- | --- | --- |
-| Web 框架 | FastAPI（`app` 对象） | `backend/app/api/server.py:94` |
+| Web 框架 | FastAPI（`app` 对象） | `backend/app/api/server.py` 的 `app = FastAPI(...)` |
 | 监听端口 | 8000（由 uvicorn 启动参数指定，非代码固定） | `scripts/2_start_backend.bat` |
-| 前端页面 | `GET /` 返回内嵌 HTML | `server.py:1068` |
+| 前端页面 | `GET /` 返回内嵌 HTML | `server.py` 的 `async def index()` |
 | OpenAPI 文档 | `GET /docs`（FastAPI 自带）、`GET /openapi.json` | FastAPI 内置 |
-| 设备协议 | Modbus TCP，平台为主站（master） | `device/config.py:12` |
+| 设备协议 | Modbus TCP，平台为主站（master） | `device/config.py` 的 `HOST` / `PORT` / `SLAVE_ID` |
 | REST 端点数 | **57** | `server.py` 路由总数 |
-| WebSocket 端点数 | **1**（`/ws`） | `server.py:1045` |
+| WebSocket 端点数 | **1**（`/ws`） | `server.py` 的 `async def websocket_endpoint(...)` |
+
+> ⚠️ **为什么这里不写行号**（2026-10-23 修订）
+>
+> 本文档早前用 `server.py` 的 `app = FastAPI(...)` / `server.py` 的 `async def index()` 这类行号定位代码。
+> 但行号会随任何一次编辑漂移——实测已漂移：
+> `server.py` 的 `async def websocket_endpoint(...)` 现在指向一个 docstring，而它声称的是 `/ws` 端点。
+>
+> **行号引用会自我失效**：文档越维护越不准，最后没人信它。
+> 改为**符号名**（函数名 / 常量名）后，只要符号还在就永远有效。
+>
+> 需要精确定位时用：`grep -n "def page_root" backend/app/api/server.py`。
 
 ### 1.2 三层架构与接口边界
 
@@ -43,14 +54,37 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 **接口边界的三条硬约束**
 
 1. `device/` 层是**唯一**直接接触 Modbus 的地方。`api/` 与 `services/` 不得直接调 pymodbus。
-2. 地址表的**唯一数据源**是 `backend/app/integration/contract.py` 的 `SIGNALS`；
-   `device/config.py` 只提供兜底常量与链路参数，不得新增地址。
+2. **Modbus 地址以 `device/config.py` 的 `ADDR_*` 常量为运行时首选来源**，
+   `integration/contract.py` 的 `SIGNALS` 是**兜底**（`config.describe()` 校验时比对）。
+   两处内容必须一致，由 `backend/tests/test_load_rate.py` 与
+   `backend/tests/test_coordinated.py` 锁住契约。
+   ⚠️ 另有**仅仿真从站私有**的两个线圈（见下方说明），它们不属于契约范围。
 3. 大模型**不参与**任何控制闭环。LLM 只做语义理解与答案润色，
    动作执行前必过关键词/参数安全校验（`services/command_parser.py`、`services/industrial_agent.py`）。
 
+#### 关于地址表「唯一来源」的准确口径
+
+历史上 `api.md` 写「唯一数据源是 `contract.py` 的 `SIGNALS`」，
+而 `config.py` 的 docstring 写「全项目唯一的地址表定义处」—— **两者说法相反**。
+核实运行时行为后，准确口径是：
+
+| 位置 | 角色 | 说明 |
+| --- | --- | --- |
+| `device/config.py` 的 `ADDR_*` | **运行时首选** | `modbus_client.py` 直接消费这些常量定位寄存器 |
+| `integration/contract.py` 的 `SIGNALS` | **兜底 + 一致性校验** | `config.py` 在需要时回读，两处不一致会在 `describe()` 暴露 |
+| `device/device_profile.py:74-75` | **仅仿真从站私有** | `indicator_light: 3` / `fan: 4` |
+
+**关于那两个私有线圈**：`indicator_light`（指示灯）与 `fan`（风扇）是
+官方 2.2.2「控制外围设备」要求的仿真对象，
+它们**不在** `contract.SIGNALS` 里——契约的 `COIL_CMD_EXECUTING = 5` 跳过了 3、4。
+所以它们既不是「抄漏了」，也不是「配置漂移」，而是**有意的仿真扩展**。
+答辩时若被问到「为什么这两个地址不在契约里」，正确回答是：
+「它们是赛题要求的外围设备仿真对象，属于从站侧私有地址，
+不在孪生数据契约的范围内；地址来源是 `device_profile.py` 的仿真 IO 映射表。」
+
 ### 1.3 性能指标常量
 
-定义于 `device/config.py:125-130`，全项目唯一来源：
+定义于 `device/config.py` 的 `METRIC_*` 常量，全项目唯一来源：
 
 | 常量 | 值 | 含义 | 校验点 |
 | --- | --- | --- | --- |
@@ -71,10 +105,10 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 
 | 步骤 | 行为 | 代码依据 |
 | --- | --- | --- |
-| 1 | 客户端发起 HTTP GET Upgrade，**可选**带 `?token=<启动token>` | `web/src/api.js:147` |
-| 2 | 服务端 `websocket.accept()` 无条件接受 | `server.py:1053` |
-| 3 | `data_service.subscribe(ws)` 将 ws 加入订阅者集合 | `server.py:1054` |
-| 4 | **立即推送一次当前最新帧**（首帧，含缓存的历史值） | `data_service.py:378` |
+| 1 | 客户端发起 HTTP GET Upgrade，**可选**带 `?token=<启动token>` | `web/src/api.js` 的 WebSocket 连接代码 |
+| 2 | 服务端 `websocket.accept()` 无条件接受 | `server.py` 的 `websocket_endpoint()` |
+| 3 | `data_service.subscribe(ws)` 将 ws 加入订阅者集合 | `data_service.subscribe()` |
+| 4 | **立即推送一次当前最新帧**（首帧，含缓存的历史值） | `data_service.py` 的 `_collect_loop()` |
 
 > ⚠️ **鉴权现状**：`/ws` 端点**不经过** `auth_middleware`（FastAPI 的 HTTP 中间件不覆盖 WebSocket 路由）。
 > 前端目前会带 token 参数，但服务端 `/ws` 未校验该参数 —— 见《待确认清单》Q1。
@@ -91,9 +125,9 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 
 | 触发 | 服务端行为 | 代码依据 |
 | --- | --- | --- |
-| 客户端正常关闭 | `WebSocketDisconnect` → `unsubscribe(ws)` | `server.py:1059-1060` |
-| 任意异常 | 捕获后记 warning → `unsubscribe(ws)` | `server.py:1061-1063` |
-| 广播时投递失败 | 该 ws 加入 `dead` 列表，本轮结束时 `discard` | `data_service.py:412-421` |
+| 客户端正常关闭 | `WebSocketDisconnect` → `unsubscribe(ws)` | `websocket_endpoint()` 的 `except WebSocketDisconnect` |
+| 任意异常 | 捕获后记 warning → `unsubscribe(ws)` | `websocket_endpoint()` 的 `except Exception` |
+| 广播时投递失败 | 该 ws 加入 `dead` 列表，本轮结束时 `discard` | `data_service.py` 的 `_broadcast()` |
 
 **重连**
 
@@ -175,16 +209,16 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 | `connected` | bool | — | true/false | 否 | 本帧读取是否成功 | `data_service.py:269` |
 | `sample_hz` | float | Hz | ≥0，典型 10.47 | 否 | 实测采集频率，每帧刷新 | `data_service.py:271` |
 | `sample_index` | int | 帧 | 从 0 单调递增 | 否 | 采样计数，**从 0 开始且首帧为 0** | `data_service.py:270` |
-| `timestamp` | float | **Unix 秒（UTC）** | 见下方⚠️ | 否 | 采集时刻 | `modbus_client.py:682` |
-| `material_arrived` | bool | — | true/false | 否 | 物料到位（Coil 0） | `modbus_client.py:680` |
-| `sensors` | object | — | — | 否 | 传感器读数，见下表 | `modbus_client.py:679` |
+| `timestamp` | float | **Unix 秒（UTC）** | 见下方⚠️ | 否 | 采集时刻 | `modbus_client.py` 的 `_timed()` |
+| `material_arrived` | bool | — | true/false | 否 | 物料到位（Coil 0） | `modbus_client.py` 的 `_timed()` |
+| `sensors` | object | — | — | 否 | 传感器读数，见下表 | `modbus_client.py` 的 `_timed()` |
 | `load_rate` | float | **%** | 0~100（已钳位） | 否 | **负载率，推算值非实测**，见Q17。⚠️ 权威值在顶层，`sensors` 内那份是通信层原始位置 | `data_service.py:277-286` |
 | `joints` | object/null | — | — | **是** | 六关节角，未接孪生时为 `null` | `data_service.py:286, 296` |
 | `motion` | object/null | — | — | **是** | 速度加速度解算结果 | `data_service.py:292, 297` |
 | `alarm_worst` | string | — | `NORMAL`/`HINT`/`WARNING`/`CRITICAL` | 否 | 本帧最高报警级别 | `data_service.py:314` |
 | `alarms` | array | — | 0~4 条 | 否 | 活动报警详情 | `data_service.py:315` |
 | `diagnosis_ms` | float | ms | 实测 0.007~0.01 | 否 | 本帧诊断耗时 | `data_service.py:316` |
-| `elapsed_ms` | float | ms | 实测 0.3~0.5 | 否 | 本帧设备读取耗时 | `modbus_client.py:681` |
+| `elapsed_ms` | float | ms | 实测 0.3~0.5 | 否 | 本帧设备读取耗时 | `modbus_client.py` 的 `_timed()` |
 | `error` | string | — | Modbus 异常文本 | **仅断线时出现** | 断线后追加到缓存帧 | `data_service.py:353` |
 
 **字段数说明**：`_empty_frame()` 定义 **11 个**顶层字段
@@ -210,9 +244,9 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 
 | 字段 | 类型 | 单位 | 取值范围 | 说明 | 代码依据 |
 | --- | --- | --- | --- | --- | --- |
-| `temp_1` | float | **℃** | 典型 20~60，越界可到 -5~100 | 驱动系统温度 | `modbus_client.py:358` |
-| `voltage_1` | float | **V** | 典型 200~240，越界可到 175~250 | 驱动系统电压 | `modbus_client.py:358` |
-| `current_1` | float | **A** | 典型 0~5，越界可到 22 | 驱动系统电流 | `modbus_client.py:358` |
+| `temp_1` | float | **℃** | 典型 20~60，越界可到 -5~100 | 驱动系统温度 | `modbus_client.py` 的 `_record_latency()` |
+| `voltage_1` | float | **V** | 典型 200~240，越界可到 175~250 | 驱动系统电压 | `modbus_client.py` 的 `_record_latency()` |
+| `current_1` | float | **A** | 典型 0~5，越界可到 22 | 驱动系统电流 | `modbus_client.py` 的 `_record_latency()` |
 | `raw_registers` | array[int] | 无量纲 | 长度 6 | 原始 16 位寄存器（**解码前整数**），用于排障。⚠️ **仅在连续映射路径存在**：地址满足 `voltage==temp+2 && current==voltage+2` 时才有此键；非连续映射时整个键缺失（`modbus_client.py:368-381`） |
 
 > ⚠️ `sensors` 内的数值**不带缩放系数**，即 REAL 值即物理值（缩放系数 = 1.0）。
@@ -285,7 +319,7 @@ Sim IPT 数字孪生软件（Modbus TCP 从站，端口 1502）
 
 ### 3.1 鉴权模型
 
-- 鉴权中间件：`app.middleware("http")(auth_middleware)`（`server.py:111`），**挂载在最前**。
+- 鉴权中间件：`app.middleware("http")(auth_middleware)`（`server.py` 的 `mount_static(app)`），**挂载在最前**。
 - **读接口（GET/HEAD/OPTIONS）永不鉴权。**
 - 写接口需 token，**但仅当来自非本机时**。本机判定看 `request.client.host`
   ∈ `{127.0.0.1, ::1, localhost, testclient}`（`auth.py:107`）。
@@ -1186,7 +1220,7 @@ Sim IPT 脚本：  cc_client.setModbus('Modbus_1', 'minglingma', <值>)
 - **REAL 编解码**：字节序 `ABCD`（高字在前），已用 12.5 / 25.5 / 220.0 / 3.75 往返验证准确。
   ⚠️ 字节序**不随档案走** —— `config.BYTE_ORDER` 全局固定为 ABCD，
   档案里的 `byte_order` 字段被展示但不参与编解码。见 Q14。
-- **异常类型**：`ModbusError`（`modbus_client.py:49`）。触发场景：
+- **异常类型**：`ModbusError`（`modbus_client.py` 的 `decode_real()`）。触发场景：
   未连接设备、Modbus 异常响应、写失败。
 - **切片安全**：解码时用**相对偏移**而非绝对地址（`regs[off:off+2]`），
   因为 `regs` 已从起始地址切片，直接用绝对地址在 base=0 时碰巧正确、base≠0 时错位。
@@ -1612,7 +1646,7 @@ timeout=8.0       # 8 秒兜底，超时立刻降级
 ### Q1. `/ws` 端点是否需要鉴权？
 
 **代码现状**：`/ws` 不经过 HTTP 鉴权中间件（FastAPI 中间件不覆盖 WebSocket 路由）。
-前端会带 `?token=`，服务端**未校验**（`server.py:1045-1063`）。
+前端会带 `?token=`，服务端**未校验**（`server.py` 的 `websocket_endpoint()`）。
 安全影响：同网段任何人可订阅实时数据流（含全部传感器读数与报警记录）。
 
 **选项**：
