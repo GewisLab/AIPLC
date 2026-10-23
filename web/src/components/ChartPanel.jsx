@@ -332,7 +332,7 @@ export function ChartPanel({ latest }) {
       {/* ---- 存储状态（单文件版是独立卡片，8 项全搬）---- */}
       <div className="col-12">
         <Panel
-          title="存储状态（官方要求：本地存储时长 ≥7 天）"
+          title="存储状态"
           right={
             storage ? (
               <Pill tone={storage.retention_ok ? "ok" : "warn"}>

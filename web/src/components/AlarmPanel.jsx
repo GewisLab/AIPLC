@@ -117,7 +117,7 @@ export function AlarmPanel({ status, onRefresh }) {
       </div>
       {msg ? <p className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>{msg}</p> : null}
 
-      <h2 style={{ marginTop: 18 }}>诊断算法（{rules?.count ?? 0} 类，官方底线 2 类）</h2>
+      <h2 style={{ marginTop: 18 }}>诊断算法</h2>
       {rules?.algorithms?.length ? (
         <table>
           <thead>

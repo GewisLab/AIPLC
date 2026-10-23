@@ -60,7 +60,7 @@ export function SpeakPanel() {
 
   return (
     <Panel
-      title="中文口令解析（官方 2.2.2 · 自然语言交互）"
+      title="中文口令解析"
       right={
         reply ? (
           <Pill tone={isLlm ? "ok" : "hint"}>

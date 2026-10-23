@@ -53,7 +53,7 @@ export function PerfPanel({ status }) {
           <span className="val" style={{ color: cmdMs != null && cmdMs <= (metrics.cmd_max_ms ?? 100) ? "var(--ok)" : undefined }}>
             {cmdMs != null ? `${cmdMs} ms` : "--"}
           </span>
-          <span className="lbl">指令下发耗时（要求 ≤{metrics.cmd_max_ms ?? 100}ms）</span>
+          <span className="lbl">指令下发耗时</span>
         </div>
         <div className="metric">
           <span className="val" style={{ color: latOk ? "var(--ok)" : "var(--crit)" }}>
@@ -68,7 +68,7 @@ export function PerfPanel({ status }) {
           <span className="val" style={{ color: hzOk ? "var(--ok)" : "var(--crit)" }}>
             {status?.sample_hz ?? "--"} Hz
           </span>
-          <span className="lbl">采集频率（要求 ≥{metrics.sample_min_hz ?? 10}Hz）</span>
+          <span className="lbl">采集频率</span>
         </div>
         <div className="metric">
           <span className="val">{status?.total_samples ?? 0}</span>
@@ -88,7 +88,7 @@ export function PerfPanel({ status }) {
           <span className="val">
             {alarmStats.diagnosis_ms_last != null ? `${alarmStats.diagnosis_ms_last} ms` : "--"}
           </span>
-          <span className="lbl">异常识别耗时（要求 ≤1000ms）</span>
+          <span className="lbl">异常识别耗时</span>
         </div>
         <div className="metric">
           <span className="val">{alarmStats.alarms_total ?? 0}</span>

@@ -69,7 +69,7 @@ export function TrendPanel() {
 
   return (
     <Panel
-      title="历史数据趋势分析（官方 2.2.4 · 预测未来值）"
+      title="历史数据趋势分析"
       right={
         data ? (
           <Pill tone={LEVEL_TONE[overall] ?? "plain"}>
@@ -157,7 +157,7 @@ export function TrendPanel() {
 
       {methods?.methods?.length ? (
         <>
-          <h2 style={{ marginTop: 18 }}>分析方法（答辩说明）</h2>
+          <h2 style={{ marginTop: 18 }}>分析方法</h2>
           <table>
             <thead>
               <tr><th>方法</th><th>做法</th><th>为什么用</th></tr>

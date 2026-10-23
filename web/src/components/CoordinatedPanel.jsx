@@ -65,7 +65,7 @@ export function CoordinatedPanel() {
 
   return (
     <Panel
-      title="多设备协同下发（官方 2.2.3 · 动作时序精准匹配）"
+      title="多设备协同下发"
       right={
         result ? (
           <Pill tone={result.meets_limit ? "ok" : "bad"}>
