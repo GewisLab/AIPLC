@@ -645,7 +645,20 @@ class StorageService:
     def _get_cached_stats(self) -> dict:
         """读缓存（线程安全）。"""
         with self._stats_cache_lock:
-            return dict(self._stats_cache)
+            cached = dict(self._stats_cache)
+            ts = self._stats_cache_ts
+        # 【2026-10-23 review P3：_stats_cache_ts 原来只写不读】
+        # 把它作为「缓存年龄」暴露出来 ——
+        # 页面与答辩都能据此判断手上这个数字有多旧，
+        # 而不是只能盲信接口返回的值。
+        #
+        # 为什么要这个：引入缓存后「统计值」变成一个**有延迟的**概念，
+        # 而统计值恰好是官方「存储时长 ≥7 天」的自证材料。
+        # 如果评委问「这是什么时候的数据」而接口答不出来，
+        # 这个数字的可信度就要打折扣。
+        cached["stats_cached_age_s"] = (
+            round(time.time() - ts, 1) if ts else None)
+        return cached
 
     def _get_live_stats(self) -> dict:
         """
@@ -713,6 +726,10 @@ class StorageService:
             "total_records": total,
             "oldest_ts": oldest,
             "newest_ts": newest,
+            # 本次是**现算**的（fresh=True 或缓存首次填充），
+            # 所以缓存年龄就是 0。把 age 置 0 而不是留None ——
+            # 调用方不必区分「没有 age」和「age 是 0」。
+            "stats_cached_age_s": 0.0,
             "oldest_text": (time.strftime("%Y-%m-%d %H:%M:%S",
                                         time.localtime(oldest))
                             if oldest else "-"),

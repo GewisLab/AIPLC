@@ -1339,6 +1339,29 @@ class DeviceManager:
             cli = self.client_for(p)
             ok = cli.connect()
             ms = round((time.perf_counter() - t0) * 1000, 2)
+
+            # 【2026-10-23 review P3：与 remove_client 的竞态】
+            # 竞态窗口在 client_for() 与 connect() 之间：
+            #   线程A（本函数）：client_for(p) 建好客户端，放进 _clients
+            #   线程B（删档案）：  remove_client(p.id) 把它从 _clients 摘走并断开
+            #   线程A：          cli.connect() 又把 socket 连上了
+            # 结果：这个客户端**已经不在 _clients 里**，socket 却开着——
+            # 谁都不会再回收它，成为**孤儿连接**（与本 PR 修的泄漏同类）。
+            #
+            # 修法：connect 之后确认自己仍在册。
+            # 不在册说明档案已被删，这一台直接断开并从结果里剔除——
+            # 用户看到的是「设备已删除」，而不是一台幽灵设备「连接成功」。
+            with self._lock:
+                still_registered = self._clients.get(p.id) is cli
+            if not still_registered:
+                logger.info("设备「%s」在建连过程中被删除，放弃连接并回收",
+                            p.name)
+                try:
+                    cli.disconnect()
+                except Exception:          # noqa: BLE001
+                    pass
+                continue
+
             if ok:
                 with self._stats_lock:
                     self._stats["connect_ok"] += 1
