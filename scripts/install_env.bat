@@ -50,8 +50,9 @@ if not defined PYEXE (
   echo     [FAIL] Python 3.10+ not found.
   echo.
   echo     Why this script does not auto-install Python:
-  echo     winget is unavailable on many Windows installs (Server editions,
-  echo     LTSC, freshly imaged machines and most China-market OEM builds).
+  echo     winget is unavailable on many Windows installs
+  echo     ^(Server editions, LTSC, freshly imaged machines,
+  echo     and most China-market OEM builds^).
   echo     Calling it here used to be dead code that only produced a confusing
   echo     error, so the step was removed on purpose.
   echo.

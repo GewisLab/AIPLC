@@ -35,16 +35,20 @@ rem   (the previous multi-line `for /f` + PowerShell version broke
 rem   precisely because of quote/continuation nesting).
 rem ------------------------------------------------------------
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:"127.0.0.1:8000 .*LISTENING"') do set "BUSY_PID=%%P"
+rem NOTE: in echo text a closing paren must be escaped as ^) -^)
+rem writing "1) xxx" makes cmd think the if-block ends there, so all
+rem following echo lines become commands and the script dies with
+rem "unexpected Use". Hit this on 2026-10-23.
 if defined BUSY_PID (
   echo.
   echo [ERROR] Port 8000 is already in use ^(PID !BUSY_PID!^).
   echo         The backend is most likely already running.
   echo.
   echo         Either:
-  echo           1) Use it as is - just open the page:
+  echo           1^) Use it as is - just open the page:
   echo                http://127.0.0.1:8000
-  echo           2) Close the other window, then run this again.
-  echo           3) If you are not sure what that process is, stop it with:
+  echo           2^) Close the other window, then run this again.
+  echo           3^) If unsure which process it is, stop it with:
   echo                taskkill /PID !BUSY_PID! /F
   echo.
   pause
