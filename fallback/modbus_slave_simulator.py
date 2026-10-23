@@ -661,7 +661,37 @@ def main():
         print()
         print(f"[命令] 本次共受理 {len(command_log)} 条命令")
         print("模拟器已停止。")
+    except OSError as e:
+        # 端口被占用等系统级错误。
+        # ⚠️ 必须单独捕获并给出可读提示：
+        #    pymodbus 启动时会先打一屏弃用警告（ModbusDeviceContext 等），
+        #    真正的错误混在后面，操作员容易只看到那一屏警告就以为启动了。
+        stop_flag["stop"] = True
+        print()
+        print("=" * 62)
+        print(f"[致命错误] 服务器无法启动: {type(e).__name__}: {e}")
+        print("=" * 62)
+        if getattr(e, "errno", None) in (48, 98, 10048):
+            print("端口已被占用。请先关掉占用它的进程，")
+            print("或双击 scripts\\stop_all_slaves.bat 清理本模拟器的残留实例。")
+        else:
+            print("请检查端口 %d 是否可用。" % PORT)
+        print()
+        raise
+    finally:
+        print("[退出] 从站模拟器已停止。")
 
 
 if __name__ == "__main__":
+    # -u：关闭 stdout 缓冲。
+    # 为什么必须加：python.exe 是包装脚本，输出走管道时是**块缓冲**，
+    # 启动横幅和错误信息会一直卡在缓冲区里不显示 ——
+    # 操作员看到的是一屏 pymodbs 弃用警告，
+    # 以为程序没反应，实际是横幅还没 flush。
+    # 加 -u 后逐行输出，重定向到日志文件也能实时看到。
+    import sys as _sys
+    try:
+        _sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     main()
