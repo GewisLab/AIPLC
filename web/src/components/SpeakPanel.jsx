@@ -23,7 +23,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Empty, Panel, Pill } from "./Panel.jsx";
+import { Empty, Field, Panel, Pill } from "./Panel.jsx";
 
 export function SpeakPanel() {
   const [text, setText] = useState("");
@@ -72,21 +72,20 @@ export function SpeakPanel() {
       }
     >
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
-        <div className="field" style={{ flex: 1, minWidth: 260 }}>
-          <label>说一句话（等价于点按钮）</label>
+        <Field label="说一句话（等价于点按钮）" style={{ flex: 1, minWidth: 260 }}>
           <input
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && send()}
             placeholder="例如：把机器人停下来 / 夹爪夹紧 / 现在什么情况"
           />
-        </div>
+        </Field>
         <button className="primary" onClick={send} disabled={busy || !text.trim()}>
           {busy ? "解析中…" : "解析并执行"}
         </button>
       </div>
 
-      {error ? <p className="err" style={{ margin: "10px 0 0" }}>口令发送失败：{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ margin: "10px 0 0" }}>口令发送失败：{error}</p> : null}
 
       {reply ? (
         <div className="card" style={{ marginTop: 12, background: "var(--bg-card-hi)" }}>

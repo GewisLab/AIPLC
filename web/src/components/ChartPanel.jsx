@@ -241,6 +241,11 @@ export function ChartPanel({ latest }) {
                   {/* 负载率进度条（单文件版 load-bar） */}
                   {c.progress ? (
                     <div
+                      role="progressbar"
+                      aria-label={`${c.label}负载率`}
+                      aria-valuenow={cur == null ? undefined : Number(cur.toFixed(1))}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
                       style={{
                         height: 8, background: "var(--bg-card-hi)", borderRadius: 4,
                         overflow: "hidden", marginBottom: 6,
@@ -265,6 +270,7 @@ export function ChartPanel({ latest }) {
                     unit={c.unit}
                     height={150}
                     maxPoints={MAX_POINTS}
+                    label={`${c.label}（${c.signal}）`}
                   />
 
                   {/* 寄存器说明（单文件版卡片底部那行小字） */}
@@ -297,7 +303,7 @@ export function ChartPanel({ latest }) {
           }
         >
           {histStat?.error ? (
-            <p className="err" style={{ margin: 0 }}>历史查询失败：{histStat.error}</p>
+            <p className="err" role="alert" style={{ margin: 0 }}>历史查询失败：{histStat.error}</p>
           ) : null}
 
           {HIST_CHARTS.map((c) => (
@@ -310,6 +316,7 @@ export function ChartPanel({ latest }) {
                 unit={c.unit}
                 height={180}
                 rangeHours={range}
+                label={`${c.label}历史曲线`}
               />
             </div>
           ))}

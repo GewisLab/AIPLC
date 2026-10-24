@@ -116,7 +116,7 @@ export function CoordinatedPanel() {
 
           {errors.length ? (
             <div style={{ marginTop: 10 }}>
-              <p className="err" style={{ margin: "0 0 4px", fontSize: 12.5 }}>部分设备失败：</p>
+              <p className="err" role="alert" style={{ margin: "0 0 4px", fontSize: 12.5 }}>部分设备失败：</p>
               {errors.map((e, i) => (
                 <p key={i} className="err" style={{ margin: "2px 0", fontSize: 12.5 }}>· {e}</p>
               ))}
@@ -127,8 +127,8 @@ export function CoordinatedPanel() {
             <table style={{ marginTop: 12 }}>
               <thead>
                 <tr>
-                  <th>设备</th><th>角色</th><th>线圈</th>
-                  <th>发出时刻</th><th>完成时刻</th><th>自身耗时</th>
+                  <th scope="col">设备</th><th scope="col">角色</th><th scope="col">线圈</th>
+                  <th scope="col">发出时刻</th><th scope="col">完成时刻</th><th scope="col">自身耗时</th>
                 </tr>
               </thead>
               <tbody>

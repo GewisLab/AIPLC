@@ -16,7 +16,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Empty, Panel, Pill } from "./Panel.jsx";
+import { Empty, Field, Panel, Pill } from "./Panel.jsx";
 
 const ROLE_TONE = { plc: "ok", robot: "hint", sensor: "warn", twin: "bad" };
 
@@ -98,7 +98,7 @@ export function DevicePanel({ onChanged }) {
       {list.length ? (
         <table>
           <thead>
-            <tr><th>设备</th><th>角色</th><th>目标</th><th>型号</th><th>状态</th><th>操作</th></tr>
+            <tr><th scope="col">设备</th><th scope="col">角色</th><th scope="col">目标</th><th scope="col">型号</th><th scope="col">状态</th><th scope="col">操作</th></tr>
           </thead>
           <tbody>
             {list.map((p) => (
@@ -130,30 +130,25 @@ export function DevicePanel({ onChanged }) {
 
       <h2 style={{ marginTop: 18 }}>新增设备档案</h2>
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
-        <div className="field" style={{ flex: 2, minWidth: 160 }}>
-          <label>设备名称</label>
+        <Field label="设备名称" style={{ flex: 2, minWidth: 160 }}>
           <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：西门子PLC" />
-        </div>
-        <div className="field">
-          <label>IP 地址</label>
+        </Field>
+        <Field label="IP 地址">
           <input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} />
-        </div>
-        <div className="field" style={{ width: 96 }}>
-          <label>端口</label>
+        </Field>
+        <Field label="端口" style={{ width: 96 }}>
           <input type="number" value={form.port} onChange={(e) => setForm({ ...form, port: Number(e.target.value) })} />
-        </div>
-        <div className="field" style={{ width: 96 }}>
-          <label>从站号</label>
+        </Field>
+        <Field label="从站号" style={{ width: 96 }}>
           <input type="number" value={form.slave_id} onChange={(e) => setForm({ ...form, slave_id: Number(e.target.value) })} />
-        </div>
-        <div className="field">
-          <label>角色</label>
+        </Field>
+        <Field label="角色">
           <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
             <option value="plc">PLC</option>
             <option value="robot">机器人</option>
             <option value="sensor">传感器</option>
           </select>
-        </div>
+        </Field>
         <button className="primary" onClick={addProfile} disabled={busy === "add"}>保存档案</button>
       </div>
 

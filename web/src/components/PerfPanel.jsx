@@ -39,10 +39,20 @@ export function PerfPanel({ status }) {
       title="性能指标"
       right={
         <span className="btn-row" style={{ gap: 6 }}>
-          <Pill tone={latOk ? "ok" : "bad"}>
+          {/* label 里写清「达标的是哪条指标」——
+              光念「回传 ≤200ms 达标」，读屏用户不知道说的是哪个数。 */}
+          <Pill
+            tone={latOk ? "ok" : "bad"}
+            live
+            label={`状态回传耗时 ${latOk ? "达标" : "超标"}`}
+          >
             回传 ≤{metrics.status_max_ms ?? 200}ms {latOk ? "达标" : "超标"}
           </Pill>
-          <Pill tone={hzOk ? "ok" : "bad"}>
+          <Pill
+            tone={hzOk ? "ok" : "bad"}
+            live
+            label={`采集频率 ${hzOk ? "达标" : "未达标"}`}
+          >
             采集 ≥{metrics.sample_min_hz ?? 10}Hz {hzOk ? "达标" : "未达标"}
           </Pill>
         </span>

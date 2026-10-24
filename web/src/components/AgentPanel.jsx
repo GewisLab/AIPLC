@@ -11,8 +11,8 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { api } from "../api.js";
-import { Empty, Panel, Pill } from "./Panel.jsx";
+import { api, pollWhenVisible } from "../api.js";
+import { Empty, Field, Panel, Pill } from "./Panel.jsx";
 
 function CodeBlock({ title, lines = [] }) {
   if (!lines.length) return null;
@@ -49,9 +49,14 @@ export function AgentPanel({ caps }) {
   const safetyRules = caps?.safety_rules ?? [];
 
   // 组件卸载时停掉轮询 —— 否则切页签后定时器还在跑，白白打后端
+  // 【⚠️ pollRef 存的是「停止函数」不是 timer id】
+  // pollWhenVisible 返回的清理函数同时做了两件事：
+  //   1. clearInterval 停掉定时器
+  //   2. removeEventListener 摘掉 visibilitychange 监听
+  // 所以必须调用它本身，不能用 clearInterval —— 否则监听会残留。
   useEffect(() => () => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      pollRef.current();
       pollRef.current = null;
     }
   }, []);
@@ -72,30 +77,29 @@ export function AgentPanel({ caps }) {
    * 【30 次 × 500ms = 15 秒上限】
    * 实测 GLM-4 网络调用波动 0.4~7.9 秒，15 秒足够覆盖；
    * 超时就放弃 —— 不能无限轮询。
+   *
+   * 【用 pollWhenVisible 而不是裸 setInterval】
+   * 页面切到后台时不再空转请求（答辩切 PPT 的真实场景）；
+   * 切回来立刻补一次。而且**隐藏期间不消耗 30 次预算** ——
+   * 隐藏不是「试了一次没成功」，不该白白吃掉等待大模型的次数。
    */
   function startParsePoll(q) {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      pollRef.current();
       pollRef.current = null;
     }
-    let n = 0;
-    pollRef.current = setInterval(async () => {
-      if (++n > 30) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
-        return;
-      }
+    pollRef.current = pollWhenVisible(async () => {
       try {
         const d = await api.agentParseResult(q);
         if (d.ready) {
-          clearInterval(pollRef.current);
+          pollRef.current?.();
           pollRef.current = null;
           setAiParse(d);
         }
       } catch {
         /* 轮询失败忽略 —— 后台结果拿不到不影响关键词结果可用 */
       }
-    }, 500);
+    }, 500, 30);
   }
 
   async function run() {
@@ -133,37 +137,34 @@ export function AgentPanel({ caps }) {
       }
     >
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
-        <div className="field" style={{ flex: 2, minWidth: 260 }}>
-          <label>自然语言工序描述</label>
+        <Field label="自然语言工序描述" style={{ flex: 2, minWidth: 260 }}>
           <input
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && run()}
             placeholder="例如：沿直径 100mm 圆形轨迹涂胶，速度 50mm/s"
           />
-        </div>
-        <div className="field">
-          <label>PLC 型号</label>
+        </Field>
+        <Field label="PLC 型号">
           <select value={plc} onChange={(e) => setPlc(e.target.value)}>
             {plcModels.map((m) => (
               <option key={m.key} value={m.key}>{m.name}</option>
             ))}
           </select>
-        </div>
-        <div className="field">
-          <label>机器人型号</label>
+        </Field>
+        <Field label="机器人型号">
           <select value={robot} onChange={(e) => setRobot(e.target.value)}>
             {robotModels.map((m) => (
               <option key={m.key} value={m.key}>{m.name}</option>
             ))}
           </select>
-        </div>
+        </Field>
         <button className="primary" onClick={run} disabled={busy}>
           {busy ? "生成中…" : "生成程序"}
         </button>
       </div>
 
-      {error ? <p className="err" style={{ marginTop: 10 }}>生成失败：{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ marginTop: 10 }}>生成失败：{error}</p> : null}
 
       {result ? (
         <>
@@ -268,7 +269,7 @@ export function AgentPanel({ caps }) {
         <div className="scroll" style={{ maxHeight: 260 }}>
           <table>
             <thead>
-              <tr><th>动作</th><th>说明</th><th>参数区间</th></tr>
+              <tr><th scope="col">动作</th><th scope="col">说明</th><th scope="col">参数区间</th></tr>
             </thead>
             <tbody>
               {actions.map((a) => (
@@ -297,7 +298,7 @@ export function AgentPanel({ caps }) {
           <div className="scroll" style={{ maxHeight: 200 }}>
             <table>
               <thead>
-                <tr><th>规则</th><th>说明</th><th>级别</th></tr>
+                <tr><th scope="col">规则</th><th scope="col">说明</th><th scope="col">级别</th></tr>
               </thead>
               <tbody>
                 {safetyRules.map((r, i) => (

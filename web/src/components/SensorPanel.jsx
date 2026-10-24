@@ -56,7 +56,7 @@ export function SensorPanel({ latest }) {
 
       <table style={{ marginTop: 12 }}>
         <thead>
-          <tr><th>信号</th><th>寄存器</th><th className="num">原始值</th><th>字节序</th></tr>
+          <tr><th scope="col">信号</th><th scope="col">寄存器</th><th className="num" scope="col">原始值</th><th scope="col">字节序</th></tr>
         </thead>
         <tbody>
           <tr><td>temp_1</td><td className="mono">HR 100~101</td><td className="num mono">{sensors.temp_1 ?? "—"}</td><td>ABCD</td></tr>

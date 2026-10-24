@@ -84,7 +84,7 @@ export function ConsistencyPanel() {
         </button>
       </div>
 
-      {error ? <p className="err" style={{ marginTop: 10 }}>{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ marginTop: 10 }}>{error}</p> : null}
 
       {summary ? (
         <div className="metrics-row" style={{ marginTop: 14 }}>
@@ -130,7 +130,7 @@ export function ConsistencyPanel() {
           <div className="scroll">
             <table>
               <thead>
-                <tr><th>信号</th><th>类型</th><th className="num">写入</th><th className="num">读回</th><th>结论</th></tr>
+                <tr><th scope="col">信号</th><th scope="col">类型</th><th className="num" scope="col">写入</th><th className="num" scope="col">读回</th><th scope="col">结论</th></tr>
               </thead>
               <tbody>
                 {result.checks.map((c, i) => (

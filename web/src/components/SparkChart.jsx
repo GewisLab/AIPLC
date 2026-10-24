@@ -30,8 +30,9 @@ import { useEffect, useRef } from "react";
  * @param unit    单位标注
  * @param height  画布逻辑高度（px）
  * @param maxPoints 实时曲线的横轴总格数（数据不足时曲线只画左侧一段）
+ * @param label   指标名称 —— 用于给读屏描述这张图画的是什么
  */
-export function SparkChart({ data, color, unit, height = 150, maxPoints = 60 }) {
+export function SparkChart({ data, color, unit, height = 150, maxPoints = 60, label = "指标" }) {
   const canvasRef = useRef(null);
   /**
    * 最新数据存 ref —— 画布的 effect 只在挂载时跑一次，
@@ -145,10 +146,23 @@ export function SparkChart({ data, color, unit, height = 150, maxPoints = 60 }) 
     scheduleRef.current?.();
   }, [data]);
 
+  /**
+   * 算给读屏用的描述文本。
+   * canvas 是纯像素，读屏一个字都读不到，
+   * 所以要把「这是什么 / 多少 / 什么范围」手动写进 aria-label。
+   */
+  const vals = (data ?? []).filter((v) => v !== null && v !== undefined);
+  const current = vals.length ? vals[vals.length - 1] : "无数据";
+  const rangeText = vals.length
+    ? `${Math.min(...vals)} ~ ${Math.max(...vals)}`
+    : "无数据";
+
   return (
     <canvas
       ref={canvasRef}
       style={{ width: "100%", height, display: "block" }}
+      role="img"
+      aria-label={`${label}实时曲线，单位 ${unit}，当前 ${current}，区间 ${rangeText}`}
     />
   );
 }

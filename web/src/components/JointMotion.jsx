@@ -72,7 +72,7 @@ export function JointMotion({ latest }) {
     >
       <table>
         <thead>
-          <tr><th>关节</th><th className="num">角度</th><th className="num">速度</th><th className="num">加速度</th></tr>
+          <tr><th scope="col">关节</th><th className="num" scope="col">角度</th><th className="num" scope="col">速度</th><th className="num" scope="col">加速度</th></tr>
         </thead>
         <tbody>
           {JOINT_NAMES.map((name, i) => (

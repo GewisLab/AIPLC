@@ -9,7 +9,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Empty, Metric, Panel, Pill } from "./Panel.jsx";
+import { Empty, Field, Metric, Panel, Pill } from "./Panel.jsx";
 
 const SAMPLE_TRAJECTORY = [
   [0, 0, 0, 0, 0, 0],
@@ -96,33 +96,35 @@ export function TrajectoryPanel() {
 
       <h2 style={{ marginTop: 6 }}>轨迹优化</h2>
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
-        <div className="field" style={{ width: 200 }}>
-          <label>机器人型号</label>
+        <Field label="机器人型号" style={{ width: 200 }}>
           <select value={modelKey} onChange={(e) => setModelKey(e.target.value)}>
             {list.map((m) => (
               <option key={m.model_key} value={m.model_key}>{m.name}</option>
             ))}
           </select>
-        </div>
-        <div className="field" style={{ flex: 1, minWidth: 280 }}>
-          <label>关节轨迹点（JSON，每点 [a1..a6]）</label>
+        </Field>
+        <Field
+          label="关节轨迹点（JSON，每点 [a1..a6]）"
+          style={{ flex: 1, minWidth: 280 }}
+          hint="例如 [[0,0,0,0,0,0],[10,20,30,40,50,60]]，每个点 6 个关节角，单位度"
+        >
           <textarea
             rows={4}
             value={pointsText}
             onChange={(e) => setPointsText(e.target.value)}
             style={{ fontFamily: "monospace", fontSize: 12 }}
           />
-        </div>
+        </Field>
         <button className="primary" onClick={run} disabled={busy}>
           {busy ? "优化中…" : "执行优化"}
         </button>
       </div>
 
-      {error ? <p className="err" style={{ marginTop: 10 }}>{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ marginTop: 10 }}>{error}</p> : null}
 
       {result ? (
         result.ok === false ? (
-          <p className="err" style={{ marginTop: 10 }}>
+          <p className="err" role="alert" style={{ marginTop: 10 }}>
             {result.stats?.error ?? "优化失败"}
           </p>
         ) : (
@@ -153,7 +155,7 @@ export function TrajectoryPanel() {
               <div className="scroll">
                 <table>
                   <thead>
-                    <tr><th>点</th><th>关节</th><th>类型</th><th>处理</th><th>说明</th></tr>
+                    <tr><th scope="col">点</th><th scope="col">关节</th><th scope="col">类型</th><th scope="col">处理</th><th scope="col">说明</th></tr>
                   </thead>
                   <tbody>
                     {result.issues.map((iss, i) => (
@@ -184,7 +186,7 @@ export function TrajectoryPanel() {
           <h2 style={{ marginTop: 18 }}>优化项与阈值</h2>
           <table>
             <thead>
-              <tr><th>优化项</th><th>判据</th></tr>
+              <tr><th scope="col">优化项</th><th scope="col">判据</th></tr>
             </thead>
             <tbody>
               {methods.checks.map((c) => (

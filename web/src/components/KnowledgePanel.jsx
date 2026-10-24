@@ -11,8 +11,8 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { api } from "../api.js";
-import { Empty, Panel, Pill } from "./Panel.jsx";
+import { api, pollWhenVisible } from "../api.js";
+import { Empty, Field, Panel, Pill } from "./Panel.jsx";
 
 export function KnowledgePanel() {
   const [kb, setKb] = useState(null);
@@ -29,9 +29,11 @@ export function KnowledgePanel() {
   }, []);
 
   // 组件卸载时停掉轮询
+  // 【⚠️ pollRef 存的是「停止函数」不是 timer id】
+  // 调用它才能同时清掉定时器和 visibilitychange 监听。
   useEffect(() => () => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      pollRef.current();
       pollRef.current = null;
     }
   }, []);
@@ -47,30 +49,28 @@ export function KnowledgePanel() {
    *
    * 【为什么要用原问题做 key】
    * 后端比对 last["question"] != question —— 只有原文一致才算命中。
+   *
+   * 【用 pollWhenVisible 而不是裸 setInterval】
+   * 页面切到后台时不再空转请求（答辩切 PPT 的真实场景），
+   * 切回来立刻补一次；隐藏期间不消耗 30 次预算。
    */
   function startAiPoll(question) {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      pollRef.current();
       pollRef.current = null;
     }
-    let n = 0;
-    pollRef.current = setInterval(async () => {
-      if (++n > 30) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
-        return;
-      }
+    pollRef.current = pollWhenVisible(async () => {
       try {
         const d = await api.knowledgeAiResult(question);
         if (d.ready) {
-          clearInterval(pollRef.current);
+          pollRef.current?.();
           pollRef.current = null;
           setAiAnswer(d);
         }
       } catch {
         /* 轮询失败忽略 —— 知识库答案已经可用了 */
       }
-    }, 500);
+    }, 500, 30);
   }
 
   async function ask() {
@@ -104,21 +104,20 @@ export function KnowledgePanel() {
       }
     >
       <div className="btn-row" style={{ alignItems: "flex-end" }}>
-        <div className="field" style={{ flex: 1, minWidth: 240 }}>
-          <label>自然语言提问</label>
+        <Field label="自然语言提问" style={{ flex: 1, minWidth: 240 }}>
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && ask()}
             placeholder="例如：电机过载报警怎么排查？"
           />
-        </div>
+        </Field>
         <button className="primary" onClick={ask} disabled={busy}>
           {busy ? "检索中…" : "提问"}
         </button>
       </div>
 
-      {error ? <p className="err" style={{ marginTop: 10 }}>检索失败：{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ marginTop: 10 }}>检索失败：{error}</p> : null}
 
       {answer ? (
         <div className="card" style={{ marginTop: 12, background: "var(--bg-card-hi)" }}>
@@ -164,7 +163,7 @@ export function KnowledgePanel() {
         <div className="scroll">
           <table>
             <thead>
-              <tr><th>#</th><th>分类</th><th>条目标题</th></tr>
+              <tr><th scope="col">#</th><th scope="col">分类</th><th scope="col">条目标题</th></tr>
             </thead>
             <tbody>
               {entries.map((e) => (

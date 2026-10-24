@@ -28,7 +28,7 @@ export function AddressTable({ addressMap }) {
         <div className="scroll" style={{ maxHeight: 380 }}>
           <table>
             <thead>
-              <tr><th>信号</th><th>类型</th><th>地址</th><th>方向</th><th>单位</th><th>说明</th></tr>
+              <tr><th scope="col">信号</th><th scope="col">类型</th><th scope="col">地址</th><th scope="col">方向</th><th scope="col">单位</th><th scope="col">说明</th></tr>
             </thead>
             <tbody>
               {rows.map((r, i) => (

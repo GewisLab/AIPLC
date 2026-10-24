@@ -31,6 +31,7 @@ export function HistoryChart({
   unit,
   height = 180,
   rangeHours = 1,   // 影响 X 轴标签格式（≥24h 显示日期）
+  label = "历史曲线",
 }) {
   const canvasRef = useRef(null);
 
@@ -182,6 +183,8 @@ export function HistoryChart({
     <canvas
       ref={canvasRef}
       style={{ width: "100%", height, display: "block" }}
+      role="img"
+      aria-label={`${label}，单位 ${unit}，共 ${points?.length ?? 0} 个数据点，时间范围最近 ${rangeHours} 小时`}
     />
   );
 }

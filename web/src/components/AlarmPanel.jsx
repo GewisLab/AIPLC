@@ -94,7 +94,16 @@ export function AlarmPanel({ status, onRefresh }) {
         </Pill>
       }
     >
-      <div className={`alarm-bar ${worst}`}>
+      {/*
+        role="alert" —— 报警级别变化必须**主动打断**读屏用户。
+        这和 role="status" 的区别：
+          status（礼貌型）：等读屏念完当前内容再播报，适合常规状态；
+          alert（断言型）：立刻打断并播报，适合报警这种「必须马上知道」的事。
+        监控系统的报警条必须用 alert，否则读屏用户在浏览其他面板时
+        根本不会知道机器已经过热了。
+        aria-live="assertive" 与 role="alert" 等价，显式写出来是为了让意图可读。
+      */}
+      <div className={`alarm-bar ${worst}`} role="alert" aria-live="assertive">
         {worst === "NORMAL"
           ? "所有链路正常，未检测到异常"
           : `当前最高级别：${alarm.worst_level}（${worst}）`}
@@ -115,13 +124,18 @@ export function AlarmPanel({ status, onRefresh }) {
           </button>
         ))}
       </div>
-      {msg ? <p className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>{msg}</p> : null}
+      {/* role="status"：注入故障/清空历史的结果反馈。
+          这类信息不紧急（不像报警要打断），用礼貌型播报，
+          等读屏念完手头内容再播，不打断用户。 */}
+      {msg ? (
+        <p className="muted" role="status" style={{ marginTop: 8, fontSize: 12.5 }}>{msg}</p>
+      ) : null}
 
       <h2 style={{ marginTop: 18 }}>诊断算法</h2>
       {rules?.algorithms?.length ? (
         <table>
           <thead>
-            <tr><th>算法</th><th>类别</th><th>说明</th></tr>
+            <tr><th scope="col">算法</th><th scope="col">类别</th><th scope="col">说明</th></tr>
           </thead>
           <tbody>
             {rules.algorithms.map((a) => (
@@ -147,7 +161,7 @@ export function AlarmPanel({ status, onRefresh }) {
         <div className="scroll">
           <table>
             <thead>
-              <tr><th>时间</th><th>级别</th><th>内容</th><th>持续</th></tr>
+              <tr><th scope="col">时间</th><th scope="col">级别</th><th scope="col">内容</th><th scope="col">持续</th></tr>
             </thead>
             <tbody>
               {history.map((h, i) => (

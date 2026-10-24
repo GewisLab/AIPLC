@@ -23,7 +23,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Empty, Panel, Pill } from "./Panel.jsx";
+import { Empty, Field, Panel, Pill } from "./Panel.jsx";
 
 const LEVEL_TONE = { OK: "ok", WARNING: "warn", ERROR: "bad" };
 const LEVEL_TEXT = { OK: "正常", WARNING: "有趋势预警", ERROR: "预测值越限" };
@@ -81,16 +81,14 @@ export function TrendPanel() {
       }
     >
       <div className="btn-row" style={{ alignItems: "flex-end", marginBottom: 12 }}>
-        <div className="field">
-          <label>时间范围</label>
+        <Field label="时间范围">
           <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
             {RANGES.map((r) => (
               <option key={r.hours} value={r.hours}>{r.label}</option>
             ))}
           </select>
-        </div>
-        <div className="field">
-          <label>预测未来（分钟）</label>
+        </Field>
+        <Field label="预测未来（分钟）">
           <select
             value={predictMinutes}
             onChange={(e) => setPredictMinutes(Number(e.target.value))}
@@ -99,7 +97,7 @@ export function TrendPanel() {
               <option key={m} value={m}>{m} 分钟</option>
             ))}
           </select>
-        </div>
+        </Field>
         <button className="primary" onClick={load} disabled={busy}>
           {busy ? "分析中…" : "开始分析"}
         </button>
@@ -116,7 +114,7 @@ export function TrendPanel() {
         </a>
       </div>
 
-      {error ? <p className="err" style={{ margin: "0 0 10px" }}>趋势分析失败：{error}</p> : null}
+      {error ? <p className="err" role="alert" style={{ margin: "0 0 10px" }}>趋势分析失败：{error}</p> : null}
 
       {data && !data.ok ? (
         <Empty text={data.error ?? "暂无足够历史数据做趋势分析"} />
@@ -160,7 +158,7 @@ export function TrendPanel() {
           <h2 style={{ marginTop: 18 }}>分析方法</h2>
           <table>
             <thead>
-              <tr><th>方法</th><th>做法</th><th>为什么用</th></tr>
+              <tr><th scope="col">方法</th><th scope="col">做法</th><th scope="col">为什么用</th></tr>
             </thead>
             <tbody>
               {methods.methods.map((m, i) => (
