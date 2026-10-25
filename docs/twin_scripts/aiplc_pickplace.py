@@ -33,7 +33,9 @@
 #   probe7/8 实测：工件 (-703.5, 1354.0, 0) mm、工位 (617.5, 0, 0) mm），
 #   再由 CalFromDragFrame 反解关节角。人工只需在 GUI 摆一次抓取姿态。
 #
-# 【Python 2 语法】内嵌解释器是 2.7：print 是语句、except X, e
+# 【Python 2 / 3 双兼容】内嵌解释器是 IronPython 2.7，
+#   但本脚本刻意只用两边都合法的语法，
+#   这样能在本地 Py3 用 mock 完整测控制流，不必每次开 GUI。
 # ==============================================================================
 
 import clr
@@ -100,23 +102,50 @@ def log(msg):
     except Exception:
         pass
     try:
-        print msg
+        # 写成 print(msg) 而不是 print msg：
+        # 前者在 Py2 与 Py3 下都合法（单参数时等价），
+        # 后者是 Py2 专有语法，Py3 下直接 SyntaxError。
+        # 保持双兼容才能在本地用 mock 测这段控制流。
+        print(msg)
     except Exception:
         pass
 
 
 def flush_log():
-    """日志落盘。逐行编码，遇中文不让整体失败。"""
-    try:
+    """
+    日志落盘。
+
+    ⚠️ 【2026-10-25 修正】原实现是：
         f = open(OUT, 'w')
+        f.write(line.encode('utf-8') + '\\n')
+    这在 **Python 3 下每行都失败** —— `bytes + str` 抛 TypeError，
+    于是 except 分支把每行写成 `(skip)`，日志里**全是 (skip)**，
+    一条有效信息都没有。（在 Py2 下 `str + str` 正常，所以此前没暴露。）
+
+    改成按字节写：把整行编码成 utf-8 字节，再拼上 b'\\n'。
+    **Py2 与 Py3 行为一致**，两边都能正确落盘中文日志。
+    """
+    try:
+        f = open(OUT, 'wb')
         for line in _LOG:
             try:
-                f.write(line.encode('utf-8') + '\n')
+                if not isinstance(line, bytes):
+                    line = line.encode('utf-8')
+                if not line.endswith(b'\n'):
+                    line = line + b'\n'
+                f.write(line)
             except Exception:
-                f.write('(skip)\n')
+                try:
+                    f.write(b'(undecodable)\n')
+                except Exception:
+                    pass
         f.close()
-    except Exception:
-        pass
+    except Exception as e:
+        # 落盘失败本身也要留痕 —— 否则「日志是空的」会让人以为是脚本没跑
+        try:
+            print('!! 日志落盘失败: %s' % e)
+        except Exception:
+            pass
 
 
 def fmt(v):
@@ -169,12 +198,12 @@ def find_tool_part(mgr):
             t = Common.GetCurrentToolRelFrame(mgr)
             if t is not None:
                 return t
-        except Exception, e:
+        except Exception as e:
             log('GetCurrentToolRelFrame err: %s' % e)
         lst = mgr.ToolFrameList
         if len(lst) > 0:
             return lst[0]
-    except Exception, e:
+    except Exception as e:
         log('ToolFrame err: %s' % e)
     return None
 
@@ -202,7 +231,7 @@ def read_joints_direct(mgr, robot, oset):
                     vals.append(0.0)
             if len(vals) > 0:
                 return vals
-    except Exception, e:
+    except Exception as e:
         log('  GetAllJoints err: %s' % e)
 
     # 路径 2：按命名找 Axis1~6
@@ -213,7 +242,7 @@ def read_joints_direct(mgr, robot, oset):
             if p is None:
                 return None
             vals.append(float(p.jointValue))
-        except Exception, e:
+        except Exception as e:
             log('  Axis%d jointValue err: %s' % (i, e))
             return None
     return vals
@@ -233,13 +262,13 @@ def move_joints(mgr, target, label):
         mgr.ReachJoints(target)
         ok = True
         log('  ReachJoints 已调用')
-    except Exception, e:
+    except Exception as e:
         log('  ReachJoints err: %s' % e)
         try:
             mgr.MoveTo(target)
             ok = True
             log('  MoveTo 已调用')
-        except Exception, e2:
+        except Exception as e2:
             log('  MoveTo err: %s' % e2)
 
     time.sleep(MOVE_SETTLE)
@@ -274,7 +303,7 @@ def move_tcp(mgr, tool, xyz_mm, label):
         log('  DragTcpFromDragFrame 已调用')
         time.sleep(MOVE_SETTLE)
         return True
-    except Exception, e:
+    except Exception as e:
         log('  笛卡尔驱动 err: %s' % e)
         return False
 
@@ -293,7 +322,7 @@ def grab(wp, tool):
                old.PartName if old is not None else 'None',
                tool.PartName))
         return True
-    except Exception, e:
+    except Exception as e:
         log('  grab err: %s' % e)
         return False
 
@@ -307,7 +336,7 @@ def release(wp, parent):
         wp.SetParent(parent)
         log('  release: %s parent -> %s' % (wp.PartName, parent.PartName))
         return True
-    except Exception, e:
+    except Exception as e:
         log('  release err: %s' % e)
         return False
 
@@ -318,7 +347,7 @@ def main():
     try:
         world, oset = get_scene()
         log('场景就绪')
-    except Exception, e:
+    except Exception as e:
         log('!! 场景访问失败: %s' % e)
         flush_log()
         result[0] = 'FAIL scene: %s' % e
@@ -330,6 +359,18 @@ def main():
         result[0] = 'FAIL no RobotManager'
         return
     log('RobotManager 就绪')
+
+    # 防御：确认拿到的确实是机器人管理器（能驱动关节），
+    # 而不是只挂了同名动作的其它对象。
+    # probe9 实测 ActionList 里的元素本身就是 RobotManager 实例，
+    # 但万一场景结构变了，这里能立刻报清楚，而不是让后面
+    # 每个动作都报「xxx object has no attribute」这种看不懂的错。
+    if not hasattr(mgr, 'ReachJoints') and not hasattr(mgr, 'SetJointsValue'):
+        log('!! 取到的对象不是 RobotManager（缺 ReachJoints/SetJointsValue）')
+        log('   实际类型: %s' % type(mgr))
+        flush_log()
+        result[0] = 'FAIL bad RobotManager'
+        return
 
     # ---- 场景自检 ----
     wp = oset.FindPartByName(WORKPIECE_NAME)
@@ -348,7 +389,7 @@ def main():
     # 工件是否可抓（IsGrasp 属性）
     try:
         log('工件 IsGrasp = %s' % wp.GetProperty('IsGrasp'))
-    except Exception, e:
+    except Exception as e:
         log('工件 IsGrasp 读取失败: %s' % e)
 
     # 仿真是否在跑（不跑的话关节驱动不会生效）
@@ -357,7 +398,7 @@ def main():
         S = Lab3dCore.Lab3dSimulation.Simulation.Self
         log('仿真 IsSimulating=%s HasStoped=%s'
             % (S.IsSimulating, S.HasStoped))
-    except Exception, e:
+    except Exception as e:
         log('仿真状态读取失败: %s' % e)
 
     cur = read_joints_direct(mgr, robot, oset)
@@ -371,7 +412,7 @@ def main():
         mb = mbmini.ModbusClient(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT)
         log('Modbus 已连接 %s:%d#%d'
             % (MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT))
-    except Exception, e:
+    except Exception as e:
         log('!! Modbus 连接失败: %s' % e)
         flush_log()
         result[0] = 'FAIL modbus: %s' % e
@@ -390,7 +431,7 @@ def main():
             regs = mb.read_hr(HR_CMD_CODE, 6)
             code = regs[0]
             trigger = mb.read_coil(COIL_CMD_EXECUTING)
-        except Exception, e:
+        except Exception as e:
             log('!! 轮询异常: %s' % e)
             time.sleep(1.0)
             try:
@@ -421,7 +462,7 @@ def main():
                     ok = move_joints(mgr, REL_HOME_JOINTS, '回原点')
                 else:
                     log('  未知命令码 %d，仅回写反馈' % code)
-            except Exception, e:
+            except Exception as e:
                 log('  执行异常: %s' % e)
 
             # 读回关节角，证明真的动了
@@ -440,12 +481,12 @@ def main():
             try:
                 mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
                 log('  反馈码 <- %d' % (code if ok else 0))
-            except Exception, e:
+            except Exception as e:
                 log('  反馈码写入失败: %s' % e)
 
             try:
                 mb.write_coil(COIL_CMD_EXECUTING, False)
-            except Exception, e:
+            except Exception as e:
                 log('  复位失败: %s' % e)
 
             flush_log()
@@ -458,7 +499,7 @@ def main():
 
 try:
     main()
-except Exception, e:
+except Exception as e:
     log('!! 致命异常: %s' % e)
     flush_log()
     result[0] = 'FATAL: %s' % e

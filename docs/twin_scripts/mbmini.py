@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-极简 Modbus TCP 客户端（**Python 2 专用**）
+极简 Modbus TCP 客户端（**Python 2 / 3 双兼容**）
 
-⚠️ 【2026-10-23 更正】本文件头原写「Python 2 / 3 双兼容」，**这是错的**。
-实测核查：本文件用了 2 处 `except Exception, e`（Py2 专有语法），
-在 Python 3 下会直接抛 SyntaxError，无法导入。
-之所以一直没人发现，是因为它只被 Sim IPT 内置的 IronPython 2.7 加载，
-那里跑 Py2 正好合适。
-⇒ 若将来要在 Py3 侧复用，需把 `except X, e` 改成 `except X as e`。
-   本次不改动，保持与运行环境一致（改了对 Py2 也无害，但没必要）。
+✅ 【2026-10-25 修正】本文件原写「Python 2 专用」，
+   现已把 2 处 `except Exception, e` 改为 `except Exception as e`，
+   **真正做到 Py2 / Py3 双兼容**。
+   为什么要改：改成双兼容后，搬运脚本的 Modbus 通信层
+   就能在**本地 Py3 环境**下用 mock 做完整控制流测试 ——
+   不用每次都开 Sim IPT GUI 才能验证逻辑。
+   `except X as e` 在 Python 2.6+ 与 3.x 都是合法语法，两边都不受影响。
 
 为什么自己写而不用 pymodbus：
   Sim IPT 内置的是 IronPython 2.7，跑在 Sim IPT 进程内，
@@ -81,7 +81,7 @@ class ModbusClient(object):
         s.settimeout(self.timeout)
         try:
             s.connect((self.host, self.port))
-        except Exception, e:
+        except Exception as e:
             try:
                 s.close()
             except Exception:
@@ -127,7 +127,7 @@ class ModbusClient(object):
         head = struct.pack('>HHHB', self._tid, 0, len(pdu) + 1, self.unit_id)
         try:
             self._sock.sendall(head + pdu)
-        except Exception, e:
+        except Exception as e:
             raise ModbusError("发送失败: %s" % e)
         rsp_head = self._recv_exact(7)
         tid, pid, length, uid = struct.unpack('>HHHB', rsp_head)
