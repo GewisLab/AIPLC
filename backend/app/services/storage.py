@@ -63,6 +63,43 @@ SAMPLE_INTERVAL = 1.0     # 存储频率 1Hz
 BATCH_SIZE = 60# 每 60 条或每 1 秒提交一次
 CLEANUP_INTERVAL = 3600   # 每小时清理一次过期数据
 
+# ============ 查询 limit 的合法区间 ============
+# limit 最终会进 `step = total / limit` 与 `range(limit)`，
+# 因此 0 会 ZeroDivisionError、负数会静默返回空点阵。
+#
+# ⚠️ 上限 50000 到底防的是什么，说准确：
+# SQL 层的 `fetchall()` 早把时间窗内的**全部行**读进了内存，
+# limit 限制的是**抽稀后返回给调用方的点数**，不是 SQL 读了多少行。
+# 所以 limit=10**9 的真实危害是：
+#   sampled = [rows[int(i * step)] for i in range(limit)]
+# 这一行会按 limit 的规模去构造列表（10 亿元素）→ 内存耗尽；
+# 夹到 50000 正是为了把这个构造规模限制住。
+# （顺带也限制了返回给前端/JSON 序列化的点数。）
+QUERY_LIMIT_MIN = 1
+QUERY_LIMIT_MAX = 50000
+
+
+def _normalize_limit(limit: Any) -> int:
+    """
+    把外部传入的 limit 夹到 [QUERY_LIMIT_MIN, QUERY_LIMIT_MAX]。
+
+    limit 是直接来自 HTTP 查询参数的外部输入
+    （`/api/history?limit=`、`/api/trend?limit=`），
+    FastAPI 只保证它是 int，不保证它是正数，所以这里必须自己夹。
+
+    非数字（None / "abc"）退化为 MIN，而不是抛异常 ——
+    监控页面在答辩现场不能因为一个手滑的 URL 参数整页白屏。
+
+    ⚠️ OverflowError 必须一并捕获：float('inf') / float('-inf') 能通过
+    int() 但会抛 OverflowError（float('nan') 则抛 ValueError）。
+    夹取的目的是「无论如何都给个合法数字」，任何异常都不该漏出去。
+    """
+    try:
+        n = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return QUERY_LIMIT_MIN
+    return max(QUERY_LIMIT_MIN, min(n, QUERY_LIMIT_MAX))
+
 # CSV 导出的最大行数，防止一次导出几百万行把内存打爆
 CSV_MAX_ROWS = 100000
 
@@ -389,6 +426,7 @@ class StorageService:
         """
         t0 = time.perf_counter()
         since = time.time() - hours * 3600
+        limit = _normalize_limit(limit)
 
         conn = self._connect()
         try:
@@ -438,6 +476,7 @@ class StorageService:
                     limit: int = 5000) -> dict:
         """按自定义时间区间查询（比按小时更灵活）。"""
         t0 = time.perf_counter()
+        limit = _normalize_limit(limit)
         conn = self._connect()
         try:
             rows = conn.execute(
