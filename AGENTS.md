@@ -399,7 +399,7 @@ D:\ai-robot-competition\
 | requests 2.34.2 | ✅ | |
 | pypdf 6.20.1 | ✅ | 用于提取官方规则 PDF |
 | **智谱 GLM-4** | ✅ **已接入** | 模型 `glm-4-flash`，Key 在 `.env`（已 gitignore 排除）。实测意图识别 9/9，响应 1.6s |
-| 数字孪生仿真软件 | ⚠️ **已安装，待对接** | **Sim IPT V3.3**，装在 `D:\机器人大赛\Sim IPT\Sim IPT\`，进程正在运行（PID 31688）。**Modbus 服务尚未启用**，详见「四·零」 |
+| 数字孪生仿真软件 | ✅ **已对接**（Step57 更新）| **Sim IPT V3.3**，装在 `D:\机器人大赛\Sim IPT\Sim IPT\`。**Modbus 已启用**：Sim IPT 作**主站**连我们的从站 1502，把六关节角写到 HR 0~11 |
 | 工业 AI 智能体 | ✅ **已接入** | `industrial_agent.py`，2 款 PLC（FX5U/S7-1200）+ 2 款机器人，程序生成 0.08~2.8ms，语法校验 100% |
 | MES 数智云系统 | ❌ 未下载 | 百度网盘 `pan.baidu.com/s/1nu2vRDhBnUShvsN800DrlQ` 提取码 `2jwi` |
 | 本机配置 | ✅ 达标 | Win11 26200 / R7 7745HX 8核16线程 / 内存 15.2GB / RTX5060 4GB / D盘可用580GB |
@@ -2374,7 +2374,7 @@ AGENTS.md 一直把它归为「阶段三」，没排上。
 （「完成度 20/32（62%）」「20/32（43%）」「24/32（62%）」同时存在），
 是历次追加没清干净导致的。已删除并重组。
 
-同时修掉 `比赛要求对照清单.md` 里两处 **UTF-8 乱码**（`🔴�`）。
+同时修掉 `比赛要求对照清单.md` 里两处 **UTF-8 乱码**（`🔴`）。
 
 ### ⚠️ 新增铁律
 
@@ -3112,3 +3112,134 @@ def _normalize_limit(limit: Any) -> int:
 2. `ParamLimitRule.HYSTERESIS` 未被任何代码引用。
 3. `test_modbus_conn.py` 步骤 5 与模拟器波动线程都写 HR 100，存在竞态；
    其提示文案仍称「波动线程只写空闲区 HR 8~13」，与实际不符。
+
+---
+
+## 【2026-10-23-Step57】孪生脚本闭环：修「8 个实例抢同一端口」+ 建立归因机制
+
+### 背景：为什么「孪生脚本从未跑通一次」
+
+初判是 API 问题（`JointValue` 恒 0、关节角需人工标定、工具索引疑有偏差）。
+**实测后推翻了三条中的两条**，真正的障碍在更下面一层。
+
+### 真正的根因：同端口跑了 8 个从站模拟器实例
+
+实机 `Get-CimInstance Win32_Process` 查出来：
+
+```
+502  端口: PID 30748 / 23112 / 31564 / 3860    ← 4 个实例
+1502 端口: PID 21408 / 13860 / 28908 / 30880    ← 4 个实例
+```
+
+跨连接实验（决定性）：
+
+```
+4 条连接同时连 1502，用第 1 条写 HR220=4242
+→ 其余 3 条全都读到 4242
+```
+
+⇒ 4 个实例**共享同一份数据区**（pymodbus 同址多进程）。
+所以命令**不会丢** —— 但每个实例各自跑一条 `command_worker`，
+**谁抢到 Coil5 上升沿谁回写 HR204** ⇒
+「反馈码是谁写的」变成随机事件，**闭环无法归因**。
+
+这比「命令丢失」更难查：表面上一切正常，只有归因对不上。
+它与「外部进程看不到活场景」叠加，就是「从未跑通」的原因。
+
+### 架构修正：Sim IPT 是 Modbus **主站**，我们才是从站
+
+⚠️ 此前 `docs/twin_scripts/sim_api.md` 与本文 Step57 初稿
+都写作「Sim IPT 作为 Modbus TCP 从站对外暴露寄存器」，**方向写反了**。
+
+| 事实 | 证据 |
+| --- | --- |
+| Sim IPT 是主站 | `3_start_twin_slave.bat` 注释 + 官方面板参数 FC 03 / Start 00000 / Quantity 12 |
+| 实机观察到 Sim IPT 主动连 1502 | `Get-NetTCPConnection -RemotePort 1502` 有 Established 连接 |
+
+正确拓扑：**Sim IPT（主站）──FC03读/FC06写──> 自研模拟器（从站，1502）**，
+平台也是主站，读写同一份寄存器。
+
+### 三处「卡点」重新判定
+
+| 原判定 | 重新判定 | 依据 |
+| --- | --- | --- |
+| `JointValue` 读出来恒 0 | ⚠️ **半误判** | 机器人本就处于**零位**（A1~A6 全 0 就是零位本身），不是读不到；`IsDragJoint=False` 说明是**受控轴**，本来就不该能拖 |
+| `ToolFrameList[0]` 取到 Tool_1 | ✅ **误判** | 场景里本就没有 Tool_0；`GetCurrentToolRelFrame` 也返回 Tool_1，两者同源，索引没错 |
+| 4 组关节角是猜的占位值 | 🔴 **真障碍** | 但可用笛卡尔坐标绕过（见下） |
+
+### 驱动方式：关节优先，笛卡尔兜底
+
+反射 `Lab3dCore.dll` 拿到真实签名（此前只有文档转述）：
+
+```
+Lab3dCore.Lab3dPart.Joint:
+  FIELD Double jointValue          ← 公开字段，直接可读写
+  FIELD Double zeroPosition / minJointLimit / maxJointLimit
+
+Lab3dCore.Lab3dPart.Common（全 static）:
+  Double[] GetTcpDragFrame(RobotManager, String, Part)
+  Void     DragTcpFromDragFrame(Double[], RobotManager, String, Part)
+  Double[] CalFromDragFrame(Double[], Part, Part, Part)
+
+Lab3dCore.Lab3dPart.Action.RobotManager:
+  Void     ReachJoints(IEnumerable) / MoveTo(Double[]) / SetJointsValue(IEnumerable)
+```
+
+⇒ **关节驱动比笛卡尔更简单可靠**（不涉及 16 元矩阵的单位与姿态约定），
+笛卡尔降级为兜底。笛卡尔的单位坑由官方 `hedrasimpath/settcpposition.py` 实证：
+平移分量要 **÷1000**（官方 API 吃米，内部矩阵是毫米）——这是「照抄 rj.* 没反应」的原因之一。
+
+### 验证判据的升级：从「脚本自证」到「物理可观测量」
+
+用户确认**平台侧可以观测到关节角的变化**。据此把举证定为：
+
+| 判据 | 含义 | 为什么这样定 |
+| --- | --- | --- |
+| **归因** | HR 210 从站受理计数下发前后**不变** | 从站没参与 ⇒ 反馈码只可能来自孪生侧，**机器可验证** |
+| **反馈** | HR 204 反馈码 == 命令码 | 赛题六步握手第 5 步在真实孪生侧闭环 |
+| **物理** | 六关节角 HR 0~11 **确实变了** | ★ 核心：平台侧观测到角度变化，**任何一方都无法伪造** |
+
+> 旧方案把举证定成「读 `pickplace_log.txt`」——那是**脚本自证**，
+> 说服力有限。日志已降级为辅助诊断。
+>
+> ⚠️ 修正一处自己的误判：曾读到 `A1=3.000` 一度以为是 Sim IPT 的实时回传，
+> **实为那批僵尸实例的残留数据**。清理后重测全 0。
+
+### 改动清单（5 个提交，13 文件 +1707 行）
+
+| 提交 | 内容 |
+| --- | --- |
+| `4fc751f` | 单实例锁（按**端口是否真被监听**判定）、`--no-command-worker`、HR 210 受理计数、`verify_twin_closed_loop.py`、`stop_all_slaves.bat`、`3b_start_twin_slave_nocmd.bat` |
+| `530b675` | 脚本改关节优先驱动（删掉 4 个猜的关节关键帧）、`check_twin_ready.py`、修 3 处端口识别误报 |
+| `9b26e33` | 操作手册补五步联调流程 |
+| `cb1c3ef` | stdout 改行缓冲、启动失败单独捕获 OSError 给可读提示、补两个一键 `.bat` |
+| `352b54d` | 手册改用一键 `.bat`（零基础操作员只双击脚本） |
+
+### 顺带修正的文档错误（6 处）
+
+| 文件 | 错误 |
+| --- | --- |
+| `AGENTS.md` §四·零 | 「Sim IPT 作为 Modbus TCP 从站」→ **主站**（本节已改）|
+| `sim_api.md` §三 | `Signalnew.GetSignalValue()` 实际**不存在**（probe9 实测 6 个 part 全无）|
+| `sim_api.md` §三之二 | `GetAllRobotManagerParts` 是功能类不是方法 |
+| `sim_api.md` §六 | 「探针 6 待跑」早已跑完，产物在 `D:/机器人大赛/` |
+| `sim_api.md` §场景树 | 「两台机器人」实为**子节点**（probe6 实测）|
+| `mbmini.py` 文件头 | 声称「Py2/3 双兼容」**是错的**（含 2 处 `except X, e`，Py3 下直接 SyntaxError）|
+
+### 场景文件归位
+
+`产线搭建2.hemz`（md5 `3606c296…`，3008228 字节）是**要搭的产线**，
+已复制到 `CAMData\Layout\`（md5 校验一致）。
+
+⚠️ 三个 `.hemz` 互不相同（`产线展示` 10-20 版 / Layout 里 10-19 版 / `产线搭建2` 10-20 23:16 版），
+**原文件不在 Layout 目录 ⇒ 现场打开布局下拉框选不到最新版**，会误开旧场景。
+
+### 遗留
+
+1. **孪生闭环的 2 步仍需在 Sim IPT GUI 内操作**（就绪检查 6/8）：
+   ① Sim IPT 连 1502 并点左下角【开始】（当前 HR 0~11 全 0 ⇒ 没在写）
+   ② 内置脚本编辑器运行 `PyCommand\aiplc_pickplace.py`
+2. **首轮若关节角需标定**，需在 GUI 摆一次抓取姿态（之后永久复用）。
+3. `pre-contest-locked` tag 尚未打（应在代码定稿后打，见 `docs/合规说明.md`）。
+4. 5 个提交尚未推送（本地 `master` 领先 `upstream/master` 5 个）。
+5. 审计遗留未动：H2 锁未用（协作前必修）、H3 停机锁存、M3/M7~M11/M13~M16。
