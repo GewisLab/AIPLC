@@ -393,9 +393,12 @@ def main():
         init_co[0] = cfg["material"]
 
         devices_ctx[sid] = ModbusDeviceContext(
-            di=ModbusSequentialDataBlock(1, init_di),
-            co=ModbusSequentialDataBlock(1, init_co),
-            hr=ModbusSequentialDataBlock(1, init_hr),
+            di=ModbusSequentialDataBlock(1, list(init_di)),
+            co=ModbusSequentialDataBlock(1, list(init_co)),
+            # ⚠️ hr 也要复制一份（原来直接传 init_hr）。
+            # ModbusSequentialDataBlock 内部持有传入 list 的引用，
+            # 共享同一份会让各从站的初值互相影响。
+            hr=ModbusSequentialDataBlock(1, list(init_hr)),
             ir=ModbusSequentialDataBlock(1, list(init_hr)),
         )
 
@@ -455,8 +458,22 @@ def main():
             t += 0.5
             try:
                 for idx, (sid, cfg) in enumerate(SLAVE_DEVICES.items()):
-                    # 相位按从站序号错开，三台曲线形状不同
-                    ph = t + idx * 3.0
+                    # ⚠️ 【2026-10-26 修正】相位必须同时由「从站 ID」和「端口」决定。
+                    #
+                    # 原实现是 `ph = t + idx * 3.0`，idx 是**进程内**的枚举序号。
+                    # 于是两个实例里序号相同的那台设备相位也相同：
+                    #   502  实例的 sid=1（PLC 控制单元）  idx=0
+                    #   1502 实例的 sid=1（数字孪生产线）  idx=0
+                    # ⇒ 两者初值相同、波动公式相同 ⇒ **读数逐位相同**
+                    # （实测 502#1 与 1502#1 温度差恒为 0.000000）。
+                    #
+                    # 后果不只是测试挂：设备档案里「PLC 控制单元」与
+                    # 「数字孪生产线」是**两台不同设备**，页面上的温度曲线
+                    # 却一模一样 —— 评委一眼就能看出数据是复制的。
+                    #
+                    # 修法：相位加上 sid 与 PORT 的确定性偏移，
+                    # 保证「不同端口 + 不同从站」三条曲线形状与数值都不同。
+                    ph = t + sid * 3.0 + PORT * 1.7
                     temp = cfg["temp"] + 3.0 * math.sin(ph / 10.0)
                     volt = cfg["volt"] + 2.0 * math.sin(ph / 5.0)
                     curr = cfg["curr"] + 0.8 * math.sin(ph / 3.0)

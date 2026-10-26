@@ -38,208 +38,35 @@ import time
 from pathlib import Path
 from typing import Any, List
 
+from pymodbus.client import ModbusTcpClient
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace.py"
 MBMINI = ROOT / "docs" / "twin_scripts" / "mbmini.py"
-
-# ============================================================
-# 一、mock Sim IPT 的 .NET 侧
-# ============================================================
-
-
-class _Joint:
-    """模拟 Lab3dCore.Lab3dPart.Joint（公开字段 jointValue）。"""
-
-    def __init__(self, name: str, value: float = 0.0):
-        self.PartName = name
-        self.jointValue = value
-        self.IsDragJoint = False
-
-
-class _Action:
-    def __init__(self, action_type: str, name: str):
-        self.ActionType = action_type
-        self.ActionName = name
-
-
-class _Part:
-    def __init__(self, name: str, full: str, parent: Any = None):
-        self.PartName = name
-        self.FullPartName = full
-        self.Parent = parent
-        self.ChildList: List[Any] = []
-        self.ActionList: List[Any] = []
-        self._props: dict = {}
-        # 记录脚本对它的操作，供断言用
-        self.calls: List[str] = []
-
-    def GetProperty(self, name: str) -> Any:
-        return self._props.get(name)
-
-    def SetProperty(self, name: str, value: Any) -> None:
-        self._props[name] = value
-
-    def SetParent(self, parent: Any) -> None:
-        self.calls.append(f"SetParent({getattr(parent, 'PartName', parent)})")
-        self.Parent = parent
-
-    def GetPositionInWorld(self) -> List[float]:
-        return [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0.0, 0.0, 0.0, 1.0]
-
-
-class _ToolFrame:
-    def __init__(self, name: str):
-        self.PartName = name
-
-
-class _RobotManager:
-    """
-    模拟 RobotManager：记录所有驱动调用。
-
-    ⚠️ 关键：它**同时**充当 ActionList 里的那个 action 对象。
-    probe9 实测 `action[0] name=RobotManager_0 type=RobotManager
-    class=<type 'RobotManager'>` —— 真实环境里 ActionList 的元素
-    **本身就是** RobotManager 实例，不是包着它的壳。
-    mock 必须忠实于这个行为，否则测出来的结论是假的。
-    """
-
-    def __init__(self):
-        self.ActionList: List[Any] = []
-        self.ActionType = "RobotManager"
-        self.ActionName = "RobotManager_0"
-        self.ToolFrameList = [_ToolFrame("Tool_1")]
-        self.BaseFrameList = []
-        self.calls: List[str] = []
-        self._joints = [_Joint(f"Axis{i}", 0.0) for i in range(1, 7)]
-        # 模拟：被驱动后关节角真的会变（真实 Sim IPT 里由物理引擎解算）
-        self._drive_count = 0
-
-    def GetAllJoints(self) -> List[_Joint]:
-        return self._joints
-
-    def GetJointsValue(self) -> List[float]:
-        return [j.jointValue for j in self._joints]
-
-    def ReachJoints(self, target: Any) -> None:
-        vals = list(target)
-        self.calls.append(f"ReachJoints({['%.1f' % v for v in vals]})")
-        for j, v in zip(self._joints, vals):
-            j.jointValue = float(v)
-        self._drive_count += 1
-
-    def MoveTo(self, target: Any) -> None:
-        self.calls.append("MoveTo")
-        self.ReachJoints(target)
-
-    def SetJointsValue(self, target: Any) -> None:
-        self.calls.append("SetJointsValue")
-        self.ReachJoints(target)
-
-
-class _Simulation:
-    IsSimulating = True
-    HasStoped = False
-
-
-class _Common:
-    """模拟 Lab3dCore.Lab3dPart.Common 的静态方法。"""
-
-    calls: List[str] = []
-
-    @staticmethod
-    def GetCurrentToolRelFrame(mgr: Any) -> Any:
-        return _ToolFrame("Tool_1")
-
-    @staticmethod
-    def GetTcpDragFrame(mgr: Any, name: str, rel: Any) -> List[float]:
-        _Common.calls.append(f"GetTcpDragFrame({name})")
-        return [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0.1, 0.2, 0.3, 1.0]
-
-    @staticmethod
-    def DragTcpFromDragFrame(frame: Any, mgr: Any, name: str,
-                            rel: Any) -> None:
-        _Common.calls.append(
-            "DragTcpFromDragFrame(%s, xyz=[%.3f, %.3f, %.3f])"
-            % (name, frame[12], frame[13], frame[14]))
-
-
-def _install_mocks() -> dict:
-    """装好 mock，返回场景对象表供断言。"""
-    import types
-
-    # ---- mock clr ----
-    clr_mod = types.ModuleType("clr")
-    clr_mod.AddReferenceByPartialName = lambda name: None
-    sys.modules["clr"] = clr_mod
-
-    # ---- 构造场景 ----
-    robot = _Part("IRB 2600-12/1.85", "IRB 2600-12/1.85")
-    mgr = _RobotManager()
-    # ⚠️ RobotManager 自身就是 ActionList 里的那个 action
-    # （probe9 实测：class=<type 'RobotManager'>），不是另包一层。
-    robot.ActionList.append(mgr)
-    robot.ActionList.append(_Action("ScriptAction", "ScriptAction"))
-    robot.ActionList.append(_Action("Signalnew", "Signalnew"))
-
-    tool = _Part("Tool_1", "IRB 2600-12/1.85::Tool_1")
-    workpiece = _Part("Cuboid_1", "Cuboid_1")
-    station = _Part("工作台", "工作台")
-    workpiece._props["IsGrasp"] = True
-    workpiece.Parent = station
-    tool.Parent = robot
-
-    for i in range(1, 7):
-        axis = _Part(f"Axis{i}", f"IRB 2600-12/1.85::Axis{i}")
-        axis.jointValue = 0.0
-        axis.Parent = robot
-        robot.ChildList.append(axis)
-
-    table = {
-        "IRB 2600-12/1.85::Axis1": robot.ChildList[0],
-        "IRB 2600-12/1.85::Axis2": robot.ChildList[1],
-        "IRB 2600-12/1.85::Axis3": robot.ChildList[2],
-        "IRB 2600-12/1.85::Axis4": robot.ChildList[3],
-        "IRB 2600-12/1.85::Axis5": robot.ChildList[4],
-        "IRB 2600-12/1.85::Axis6": robot.ChildList[5],
-    }
-
-    class _ObjectSet:
-        def FindPartByName(self, name: str) -> Any:
-            if name == "IRB 2600-12/1.85":
-                return robot
-            if name == "Cuboid_1":
-                return workpiece
-            if name == "工作台":
-                return station
-            if name == "Tool_1":
-                return tool
-            return table.get(name)
-
-    class _World:
-        def GetObjectSet(self) -> Any:
-            return _ObjectSet()
-
-    class _Lab3dPart:
-        World = types.SimpleNamespace(CurrentWorld=_World())
-        Common = _Common
-        Simulation = types.SimpleNamespace(Simulation=_Simulation())
-        Action = types.SimpleNamespace(RobotManager=_RobotManager)
-
-    lab3d = types.ModuleType("Lab3dCore")
-    lab3d.Lab3dPart = _Lab3dPart
-    sys.modules["Lab3dCore"] = lab3d
-
-    return {
-        "robot": robot, "mgr": mgr, "tool": tool,
-        "workpiece": workpiece, "station": station,
-    }
-
+# 单文件自包含版 —— **这是实际要粘贴进 Sim IPT 的那一份**
+# （Modbus 客户端已内联，不依赖 import mbmini）。
+# 2026-10-26：用户反馈带注入脚本的 .hemz 打不开，改为手工粘贴。
+# 而粘贴版是「独立一段文本」，必须单独跑一遍同样的控制流测试 ——
+# 拼装过程可能引入重复定义、语法错误或依赖缺失。
+SINGLE = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace_single.py"
 
 # ============================================================
 # 二、测试
 # ============================================================
+#
+# ⚠️ mock 全部放在子进程 _pickplace_runner.py 里，不在本文件。
+#   原因：脚本末尾调 main() 是死循环，同进程跑两版会互相抢命令，
+#   且二次安装 mock 会让已 import 的脚本持有旧引用 ⇒ 假失败。
+#   mock 只保留**一份定义**，避免两份代码漂移。
+#   （2026-10-26 踩过：runner 里漏了 ActionType 属性，
+#     报「机器人上没有 RobotManager 动作」，而父进程那份有。）
 
 _results: List[tuple] = []
+
+
+# 标签 → ASCII 文件名用（临时文件名的中文会踩 Windows 编码坑）
+_ASCII_TAG = {"双文件": "dual", "单文件": "single",
+              "single": "single"}
 
 
 def check(name: str, cond: bool, extra: str = "") -> bool:
@@ -251,6 +78,114 @@ def check(name: str, cond: bool, extra: str = "") -> bool:
     return bool(cond)
 
 
+def _patch_for_test(src: str, port: int) -> str:
+    """把脚本改成指向测试用的从站端口与临时日志路径。"""
+    src = src.replace("MODBUS_PORT = 1502", f"MODBUS_PORT = {port}")
+    src = src.replace(r"OUT = r'D:\机器人大赛\pickplace_log.txt'",
+                      r"OUT = r'C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log.txt'")
+    return src
+
+
+def _run_control_flow(script_path: Path, port: int, tag: str) -> bool:
+    """
+    对指定脚本跑一遍完整控制流验证。
+
+    ⚠️ 【为什么必须用独立子进程】
+    脚本末尾调 main()，而 main() 是**死循环**（轮询命令通道）。
+    在同一进程里跑两版会互相干扰：
+      · 第一个脚本线程永远不会停，仍在轮询同一个从站
+      · 第二个脚本启动时 sys.modules['Lab3dCore'] 被换成新的 mock，
+        但已 import 的脚本仍持有**旧引用** ——
+        于是动作记在旧 mock 上，断言却读新 mock ⇒ 假失败
+    （2026-10-26 实测踩过：单文件版 8 项里 6 项假 FAIL）
+    ⇒ 每版跑在自己的子进程里，各自独占端口与 mock。
+    """
+    print("=" * 70)
+    print(f"控制流验证 · {tag}  ({script_path.name})")
+    print("=" * 70)
+
+    # ---- 起本版专属的从站（独立端口，互不干扰）----
+    import subprocess
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "fallback" / "modbus_slave_simulator.py"),
+         str(port), "--no-command-worker"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        cli = ModbusTcpClient("127.0.0.1", port=port, timeout=2)
+        ready = False
+        for _ in range(30):
+            if cli.connect():
+                ready = True
+                break
+            time.sleep(0.3)
+        cli.close()
+        if not ready:
+            check(f"[{tag}] 从站 {port} 启动", False)
+            return False
+        check(f"[{tag}] 从站 {port} 已启动", True)
+    except Exception as e:  # noqa: BLE001
+        check(f"[{tag}] 从站 {port} 启动", False, f"{type(e).__name__}: {e}")
+        return False
+
+    # ---- 在子进程里跑脚本 ----
+    # ⚠️ 临时文件名必须用 ASCII —— 中文名在子进程传参时
+    #    踩过 FileNotFoundError（Windows 编码问题）。
+    tmp = Path(ROOT / "backend" / "tests"
+               / ("_tmp_pickplace_under_test_%s.py" % _ASCII_TAG[tag]))
+    src = _patch_for_test(script_path.read_text(encoding="utf-8"), port)
+    tmp.write_text(src, encoding="utf-8")
+
+    runner = Path(ROOT / "backend" / "tests" / "_pickplace_runner.py")
+    if not runner.exists():
+        check(f"[{tag}] runner 存在", False, f"缺少 {runner}")
+        return False
+
+    proc2 = subprocess.Popen(
+        [sys.executable, str(runner), str(tmp), str(port),
+         _ASCII_TAG[tag]],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    out, _ = proc2.communicate(timeout=90)
+    try:
+        proc2.kill()
+    except Exception:
+        pass
+
+    # 子进程把结果写成 JSON 落在临时文件里
+    res_file = Path(ROOT / "backend" / "tests"
+                    / ("_tmp_result_%s.json" % _ASCII_TAG[tag]))
+    results = []
+    if res_file.exists():
+        import json
+        try:
+            results = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception:
+            results = []
+        res_file.unlink()
+
+    if not results:
+        # 子进程崩了 —— 把它的输出打出来，便于定位
+        check(f"[{tag}] 子进程产出结果", False,
+              (out or "")[-800:] or "无输出")
+        return False
+
+    for name, ok, extra in results:
+        check(f"[{tag}] {name}", ok, extra)
+
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    print()
+    return all(ok for _, ok, _ in results)
+
+
 def main() -> int:
     print("=" * 70)
     print("孪生搬运脚本 · 本地控制流测试（mock Sim IPT）")
@@ -259,7 +194,7 @@ def main() -> int:
 
     # ---------- 1. 语法与双兼容 ----------
     print("【1】脚本语法（Py2/Py3 双兼容）")
-    for f in (SCRIPT, MBMINI):
+    for f in (SCRIPT, MBMINI, SINGLE):
         src = f.read_text(encoding="utf-8")
         try:
             import ast
@@ -271,160 +206,45 @@ def main() -> int:
             msg = str(e)
         check(f"{f.name} Py3 可解析", ok, msg)
 
-    py2_only = re.findall(r"except\s+[\w\.]+\s*,\s*\w+\s*:",
-                          SCRIPT.read_text(encoding="utf-8"))
-    check("pickplace 无 Py2 专有 except 语法", not py2_only,
-          f"发现 {len(py2_only)} 处" if py2_only else "")
+    for f in (SCRIPT, SINGLE):
+        src = f.read_text(encoding="utf-8")
+        py2_only = re.findall(r"except\s+[\w\.]+\s*,\s*\w+\s*:", src)
+        check(f"{f.name} 无 Py2 专有 except 语法", not py2_only,
+              f"发现 {len(py2_only)} 处" if py2_only else "")
+
+    # 单文件版必须真的自包含：不能依赖任何外部模块
+    single_src = SINGLE.read_text(encoding="utf-8")
+    check("单文件版无 import mbmini", "import mbmini" not in single_src)
+    check("单文件版含内联 ModbusClient", "class ModbusClient" in single_src)
+    # 拼接最容易出的错：重复定义
+    check("单文件版无重复 result 定义",
+          single_src.count('result = ["OK"') == 1,
+          f"出现 {single_src.count(chr(39)+chr(39))} 次" if False else "")
+    check("单文件版无重复 ModbusClient 类",
+          single_src.count("class ModbusClient") == 1)
     print()
 
-    # ---------- 2. 起一个真实的 1502 从站（命令通道不抢答） ----------
-    print("【2】起真实从站（1502，不抢答模式）")
-    from pymodbus.client import ModbusTcpClient
-
-    # 用 1503 端口，避免干扰现场的 1502
-    port = 1503
-    proc = None
-    try:
-        import subprocess
-        proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "fallback" / "modbus_slave_simulator.py"),
-             str(port), "--no-command-worker"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        cli = ModbusTcpClient("127.0.0.1", port=port, timeout=2)
-        ready = False
-        for _ in range(30):
-            if cli.connect():
-                ready = True
-                break
-            time.sleep(0.3)
-        check(f"从站已在 {port} 启动", ready)
-        if not ready:
-            return 1
-        cli.close()
-    except Exception as e:  # noqa: BLE001
-        check("从站启动", False, f"{type(e).__name__}: {e}")
-        return 1
+    # ---------- 2. 检查从站模拟器可用 ----------
+    # 注：每一版的控制流验证会**各自起一个专属从站**
+    # （1503 给双文件版、1504 给单文件版），避免两版互相抢命令。
+    print("【2】检查从站模拟器可启动")
+    sim = ROOT / "fallback" / "modbus_slave_simulator.py"
+    check("从站模拟器存在", sim.exists(), str(sim))
     print()
 
-    # ---------- 3. 装 mock 并加载脚本 ----------
-    print("【3】加载脚本（mock 掉 Sim IPT）")
-    scene = _install_mocks()
+    # ---------- 3~6. 对两版脚本各跑一遍完整控制流 ----------
+    # 双文件版（仓库源码形态）与单文件版（**实际粘贴进 Sim IPT 的那一份**）
+    # 必须分别验证 —— 拼装过程可能引入重复定义或依赖缺失。
+    # 两版跑在**独立子进程 + 独立端口**上，互不干扰。
+    print("【3】控制流验证 · 双文件版（仓库源码形态）")
+    _run_control_flow(SCRIPT, 1503, "双文件")
 
-    # 让脚本 import 我们的 mbmini（而不是去 Sim IPT 目录找）
-    sys.path.insert(0, str(MBMINI.parent))
+    print("【4】控制流验证 · 单文件版（完整注释）")
+    _run_control_flow(SINGLE, 1504, "single")
 
-    # 把端口改到测试端口
-    src = SCRIPT.read_text(encoding="utf-8")
-    src = src.replace("MODBUS_PORT = 1502", f"MODBUS_PORT = {port}")
-    src = src.replace(r"OUT = r'D:\机器人大赛\pickplace_log.txt'",
-                      r"OUT = r'C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log.txt'")
-    tmp = Path(ROOT / "backend" / "tests" / "_tmp_pickplace_under_test.py")
-    tmp.write_text(src, encoding="utf-8")
 
-    spec = importlib.util.spec_from_file_location("pickplace_under_test", tmp)
-    mod = importlib.util.module_from_spec(spec)
-    # 脚本末尾会调 main()（死循环），所以放到线程里跑
-    th = threading.Thread(target=lambda: _run_module(mod, spec), daemon=True)
-    th.start()
-    time.sleep(3.0)   # 等它连上从站并进入轮询循环
-    check("脚本已启动并进入轮询循环", True)
-    print()
 
-    # ---------- 4. 下发命令，看它怎么反应 ----------
-    print("【4】下发命令码 4001，观察脚本动作")
-    cli = ModbusTcpClient("127.0.0.1", port=port, timeout=3)
-    cli.connect()
-
-    before_calls = len(scene["mgr"].calls) + len(_Common.calls)
-    before_parent = scene["workpiece"].Parent.PartName
-
-    cli.write_register(200, 4001, device_id=1)
-    time.sleep(0.3)
-    cli.write_coil(5, True, device_id=1)
-
-    # 等脚本处理完（脚本里 MOVE_SETTLE=1.5s，四步动作 + 读回）
-    fb = 0
-    for _ in range(80):
-        fb = cli.read_holding_registers(204, count=1, device_id=1).registers[0]
-        if fb == 4001:
-            break
-        time.sleep(0.25)
-
-    check("反馈码已回写且等于命令码", fb == 4001, f"HR204 = {fb}（期望 4001）")
-
-    # 执行标志应被复位
-    trig = cli.read_coils(5, count=1, device_id=1).bits[0]
-    check("执行标志已复位", not trig, f"Coil5 = {int(trig)}")
-
-    # 从站不该受理（不抢答模式）
-    cnt = cli.read_holding_registers(210, count=1, device_id=1).registers[0]
-    check("从站未参与（HR210 计数不变）", cnt == 0, f"HR210 = {cnt}")
-    cli.close()
-    print()
-
-    # ---------- 5. 动作序列 ----------
-    print("【5】动作序列与读回验证")
-    mgr_calls = scene["mgr"].calls
-    common_calls = _Common.calls
-    all_calls = mgr_calls + common_calls
-
-    check("有驱动动作被调用", len(all_calls) > before_calls,
-          f"共 {len(all_calls)} 次：" + "; ".join(all_calls[:8]))
-
-    check("执行了「移到工件位」",
-          any("DragTcpFromDragFrame" in c for c in all_calls))
-    check("执行了「抓取」（工件父节点改成 Tool_1）",
-          any("SetParent" in c for c in scene["workpiece"].calls),
-          "; ".join(scene["workpiece"].calls))
-    check("执行了「移到工位」",
-          sum(1 for c in all_calls if "DragTcpFromDragFrame" in c) >= 2,
-          f"笛卡尔驱动 {sum(1 for c in all_calls if 'DragTcpFromDragFrame' in c)} 次")
-    check("执行了「回原点」（关节驱动）",
-          any("ReachJoints" in c or "MoveTo" in c for c in all_calls),
-          "; ".join(c for c in all_calls if "Joint" in c or "MoveTo" in c)[:120])
-
-    after_parent = scene["workpiece"].Parent.PartName
-    check("工件父节点已复原（放下成功）", after_parent == before_parent,
-          f"前={before_parent} 后={after_parent}")
-
-    # 关节角验证：
-    # ⚠️ 不能断言「关节角非 0」—— 回原位的目标就是 [0,0,0,0,0,0]，
-    #    驱动到零位后关节角**本来就该是 0**。
-    #    真正该验证的是「驱动调用把关节角写进去了」，
-    #    即 ReachJoints/MoveTo 被调用过且目标值正确。
-    joints = scene["mgr"].GetJointsValue()
-    check("回原点后关节角归零（目标本来就是零位）",
-          all(abs(v) < 0.001 for v in joints),
-          "A1~A6 = " + ", ".join("%.3f" % v for v in joints))
-    check("关节驱动确实写过目标值",
-          any("ReachJoints" in c or "MoveTo" in c for c in mgr_calls),
-          "; ".join(mgr_calls)[:120])
-    print()
-
-    # ---------- 6. 日志 ----------
-    print("【6】日志落盘")
-    logp = Path(r"C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log.txt")
-    if logp.exists():
-        txt = logp.read_text(encoding="utf-8", errors="replace")
-        check("日志文件已生成", len(txt) > 0, f"{len(txt)} 字符")
-        check("日志含「收到命令码 4001」", "收到命令码 4001" in txt)
-        check("日志含「最大关节变化」",
-              "最大关节变化" in txt,
-              next((l for l in txt.splitlines() if "最大关节变化" in l), ""))
-    else:
-        check("日志文件已生成", False, f"未找到 {logp}")
-    print()
-
-    # ---------- 清理 ----------
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
-    if proc is not None:
-        proc.terminate()
-
-    # ---------- 汇总 ----------
+    # ---------- 7. 汇总 ----------
     passed = sum(1 for _, ok, _ in _results if ok)
     total = len(_results)
     print("=" * 70)

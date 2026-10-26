@@ -1,4 +1,39 @@
 """
+⚠️⚠️ 【已作废 · 2026-10-26】本工具产出的场景 **Sim IPT 打不开** ⚠️⚠️
+
+【实测结论】
+用户反馈 `产线搭建2_带搬运脚本_标记.hemz` 在 Sim IPT 里**打不开**。
+排查发现两条独立的原因：
+
+① **ZIP 元数据与 .NET 原生写法不一致**
+   | 字段 | 原生（.NET 写的） | 本工具（Python 写的） |
+   |---|---|---|
+   | create_version | 51 | 20 |
+   | extract_version | 45 | 20 |
+   | extra 字段长度 | 20 字节 | 0 |
+   | flag_bits | 0x0000 | 0x0800（UTF-8 文件名标志）|
+   | external_attr | 0x00000000 | 0x01800000 |
+   Sim IPT 用 .NET 的 ZipArchive 解包，这些差异可能导致它拒收。
+
+② **更根本：`scriptCode` 在 msgpack 里不是顶层键**
+   我用 `msgpack.Unpacker` 遍历整棵树，**在两个文件里都没找到 `scriptCode`**。
+   而字节层扫描明确有 `scriptCode`（偏移 5344148）。
+   ⇒ 说明它在 **ext / bin 类型**里（.NET 的自定义类型封装），
+     默认的 msgpack 解码器不解这种类型 —— 所以「按 key 找值」这条路
+     **从根上行不通**，我之前那次替换改到了错误的层级。
+   ⇒ 字节级替换会破坏 .NET 反序列化所依赖的类型标记 ⇒ 文件打不开。
+
+【为什么保留这个文件】
+留着是为了记住**这条路的边界**：不是「改不动」，而是「改的方式不对」。
+若将来要重做，正确方向是**用 .NET 自己的 API 反序列化 → 改 → 重新序列化**
+（而不是在字节层拼 msgpack），这样类型标记由 .NET 自己保证。
+
+【替代方案（已采用）】
+**在 Sim IPT 内置脚本编辑器里粘贴脚本** ——
+脚本已改成单文件自包含版（Modbus 客户端内联，不依赖任何外部模块），
+用 `scripts/copy_pickplace.bat` 一键复制到剪贴板，Ctrl+V 即可。
+
+【原文（工具说明，保留供追溯）】
 把 Python 源码注入场景文件的 ScriptAction 节点（改源码，不改结构）
 
 【为什么需要这个】
@@ -30,6 +65,18 @@
   ③ 除 scriptCode 外的内容逐字节一致
 """
 from __future__ import annotations
+
+import sys
+
+if "--force" not in sys.argv:
+    print("[已作废] 本工具产出的场景在 Sim IPT 里打不开（2026-10-26 实测）。")
+    print("        原因：scriptCode 在 msgpack 里是 ext 类型，")
+    print("        按 key 找值这条路走不通，字节级替换破坏了类型标记。")
+    print("        替代方案：内置脚本编辑器粘贴，")
+    print("        用 scripts\\copy_pickplace.bat 一键复制。")
+    print("        确需强行运行请加 --force。")
+    sys.exit(1)
+
 
 import re
 import shutil

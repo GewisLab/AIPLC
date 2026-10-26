@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
+⚠️⚠️ 【已作废 · 2026-10-26】本流程产出的场景 **Sim IPT 打不开** ⚠️⚠️
+
+它依赖 `inject_scene_script.py`，而那个工具的字节级替换会破坏
+.msgpack 里 ext 类型的标记 ⇒ .NET 反序列化失败 ⇒ 文件打不开。
+（实测：用户反馈 `产线搭建2_带搬运脚本_标记.hemz` 打不开。）
+
+**替代方案**：在 Sim IPT 内置脚本编辑器里粘贴脚本 ——
+脚本是单文件自包含版，用 `scripts/copy_pickplace.bat` 一键复制到剪贴板。
+
+【原文（工具说明，保留供追溯）】
 一键生成「带搬运脚本的产线场景」
 
 【为什么需要】
@@ -13,7 +23,7 @@
 
 【产出】
   D:\机器人大赛\产线搭建2_带搬运脚本_标记.hemz
-  D:\机器人大赛\Sim IPT\Sim IPT\CAMData\Layout\  （同名副本）
+  D:\机器人大赛\Sim IPT\Sim IPT\CAMData\Layout\\  （同名副本）
 
 【什么时候需要重跑】
   改了 `docs/twin_scripts/aiplc_pickplace.py` 之后 —— 场景里存的是快照，
@@ -23,6 +33,17 @@
     .venv/Scripts/python.exe tools/build_twin_scene.py
 """
 from __future__ import annotations
+
+import sys
+
+if "--force" not in sys.argv:
+    print("[已作废] 本流程产出的场景在 Sim IPT 里打不开（2026-10-26 实测）。")
+    print("        原因：注入工具的字节级替换破坏了 msgpack 的 ext 类型标记。")
+    print("        替代方案：内置脚本编辑器粘贴，")
+    print("        用 scripts\\copy_pickplace.bat 一键复制。")
+    print("        确需强行运行请加 --force。")
+    sys.exit(1)
+
 
 import subprocess
 import sys

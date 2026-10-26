@@ -31,6 +31,7 @@ FAIL = 0
 # 【Step53-T2】记录被条件跳过、未真正执行的检查组。
 # 目的是让「没测」在汇总里显式可见，而不是伪装成全绿。
 SKIPPED: list = []
+FAILED: list = []
 _tmpdir = tempfile.mkdtemp(prefix="devprofile_")
 
 
@@ -41,6 +42,7 @@ def check(name, cond, detail=""):
         print(f"  [PASS] {name}")
     else:
         FAIL += 1
+        FAILED.append((name, detail))
         print(f"  [FAIL] {name}  {detail}")
 
 
@@ -366,8 +368,12 @@ if SKIPPED:
 print(f"结果: {PASS} 项通过, {FAIL} 项失败")
 if FAIL:
     print("未通过的项：")
-    for i in range(1):  # 失败项已在上面逐条打印
-        pass
+    # ⚠️ 【2026-10-26 修正】原来这里是 `for i in range(1): pass`
+    #    —— 硬编码只循环 1 次且什么都不打印，等于**把失败项信息吞了**。
+    #    表现是「43 项通过, 1 项失败」但「未通过的项：」下面是空的，
+    #    根本看不出是哪一项失败，只能靠肉眼翻上面的输出。
+    for name, detail in FAILED:
+        print(f"   - {name}  {detail}")
 print("=" * 56)
 
 # 清理临时目录
