@@ -41,7 +41,29 @@ import logging
 import re
 from typing import Optional
 
-from backend.app.services.industrial_agent import (
+# 【2026-10-26 打破循环依赖 —— 原issue #2 的 P2-1】
+#
+# 原来这里写的是：
+#     from backend.app.services.industrial_agent import (DEFAULT_PLC, PLC_DIALECTS)
+# 而 industrial_agent.py:454 又在**函数内**反向 import 本模块：
+#     from backend.app.services.logic_validator import (LogicValidator, standard_io_map)
+#
+# 于是形成真实环：
+#     logic_validator → industrial_agent → logic_validator
+#
+# 原来用「延迟导入」把它藏起来了（industrial_agent 里的注释也诚实地承认了
+# 「延迟导入避免循环依赖」）。但**藏起来不等于消除**：
+# 任何人在本模块顶层写 `from ... industrial_agent import *`，
+# 换个导入顺序就是 ImportError —— 依赖顺序成了隐式契约。
+#
+# 正解：型号数据本来就在 `agent_catalog.py`（这是它该待的地方），
+# 本模块直接从那里导入，环自然消失：
+#     logic_validator → agent_catalog   （单向，无环）
+#     industrial_agent → agent_catalog   （单向，无环）
+#
+# `industrial_agent` 仍然再导出这两个符号（外部既有导入路径不变），
+# 但本模块不再经过它 —— 依赖方向变成有向无环。
+from backend.app.services.agent_catalog import (
     DEFAULT_PLC,
     PLC_DIALECTS,
 )

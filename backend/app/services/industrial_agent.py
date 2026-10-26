@@ -52,7 +52,15 @@ from backend.app.services.ladder import (
     _fmt_params,
     _gen_tool_change,
 )
+# 【2026-10-26】提到顶层：原先这里没有它，industrial_agent.run() 内部
+# 用函数内延迟导入 logic_validator 来「避免循环依赖」。
+# 环断开后（型号数据统一在 agent_catalog.py）已无必要，
+# 提到顶层让模块依赖关系一眼可见，而不是藏在函数体里。
 from backend.app.services.llm_client import llm_client
+from backend.app.services.logic_validator import (
+    LogicValidator,
+    standard_io_map,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -897,17 +905,22 @@ class IndustrialAgent:
             # 4. 语法校验（助记符/操作数格式）
             vresult = LadderValidator.validate(prog["ladder"], plc=plc)
 
-            # 4b. 逻辑冲突 + IO 端口冲突校验（官方 2.2.1 明文要求）
-            # 语法正确 ≠ 程序能跑，工业现场的事故多是这两类。
-            # 延迟导入避免循环依赖：logic_validator 依赖本文件的 PLC_DIALECTS。
-            from backend.app.services.logic_validator import (
-                LogicValidator,
-                standard_io_map,
-            )
-            io_alloc = standard_io_map(plc=plc, action=parsed["action"])
-            lresult = LogicValidator.validate(
-                prog["ladder"], io_alloc.items, plc=plc,
-                action=parsed["action"], params=checked["params"])
+        # 4b. 逻辑冲突 + IO 端口冲突校验（官方 2.2.1 明文要求）
+        # 语法正确 ≠ 程序能跑，工业现场的事故多是这两类。
+        #
+        # 【2026-10-26 打破循环依赖 —— 原 issue #2 的 P2-1】
+        # 原来这里是**函数内延迟导入**，注释写着「延迟导入避免循环依赖」：
+        #     from backend.app.services.logic_validator import (...)
+        # 因为 logic_validator 顶层 import 了本模块的 PLC_DIALECTS，形成环。
+        #
+        # 现在环已断开（PLC_DIALECTS / DEFAULT_PLC 都在 agent_catalog.py，
+        # logic_validator 改为直接从那里导入），
+        # 所以这个延迟导入**不再必要** —— 已提到模块顶层，
+        # 让依赖关系一目了然，而不是藏在函数体里。
+        io_alloc = standard_io_map(plc=plc, action=parsed["action"])
+        lresult = LogicValidator.validate(
+            prog["ladder"], io_alloc.items, plc=plc,
+            action=parsed["action"], params=checked["params"])
 
         # 5. 耗时只统计到「程序可用」为止，这才是官方指标的含义
         elapsed_ms = (time.perf_counter() - t0) * 1000
