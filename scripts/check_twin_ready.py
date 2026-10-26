@@ -237,6 +237,41 @@ def check_scene(c: Checker) -> None:
               f"现场打开布局下拉框会选不到最新版，会误开旧场景。\n"
               f"请把 {src} 复制到 {LAYOUT_DIR}")
 
+    # ---- 场景里是否已存进搬运脚本（决定能否零操作演示）----
+    dst = LAYOUT_DIR / SCENE_NAME
+    if dst.exists():
+        try:
+            import zipfile
+            with zipfile.ZipFile(dst) as z:
+                inner = [n for n in z.namelist()
+                         if n.lower().endswith(".hemz")]
+                data = z.read(inner[0]) if inner else b""
+        except Exception as e:  # noqa: BLE001
+            c.add(False, "场景内已存进搬运脚本（可零操作演示）",
+                  f"读取场景失败: {type(e).__name__}: {e}")
+            return
+
+        # scriptCode 里的可打印片段
+        i = data.find(b"scriptCode")
+        seg = data[i:i + 40000] if i >= 0 else b""
+        printable = b" ".join(re.findall(rb"[ -~]{6,}", seg)).decode(
+            "ascii", "replace")
+
+        if "probe9" in printable:
+            c.add(False, "场景内已存进搬运脚本（可零操作演示）",
+                  "场景里存的仍是 probe9（旧的探针脚本）\n"
+                  "⇒ 答辩时仍需现场粘贴。\n"
+                  "想零操作：把搬运脚本粘进 ScriptAction 节点后【保存】场景。\n"
+                  "（详见 docs/操作手册.md 5.1·一·一 节）")
+        elif "AIPLC" in printable and "DragTcpFromDragFrame" in printable:
+            c.add(True, "场景内已存进搬运脚本（可零操作演示）",
+                  "✓ 场景里的 scriptCode 已是搬运脚本\n"
+                  "  ⇒ 答辩时打开场景即可，无需现场粘贴")
+        else:
+            c.add(False, "场景内已存进搬运脚本（可零操作演示）",
+                  "scriptCode 内容无法识别（既不是 probe9 也不是搬运脚本）\n"
+                  "建议用 tools/verify_scene.py 详细检查")
+
 
 def check_script(c: Checker) -> None:
     """检查搬运脚本是否已同步到 PyCommand，以及是否跑起来了。"""
