@@ -346,34 +346,58 @@ def flush_log():
 
     ⚠️ 【2026-10-26 再修正】用 UTF-8 落盘虽然内容正确，
     但答辩现场用 `type` / 记事本打开是**乱码**（PowerShell 按 GBK 读）。
-    实测日志文件本身是合法 UTF-8，但显示成 `鎼繍鑴氭湰`。
-    ⇒ 改为**写 GBK**（Windows 中文系统默认编码），
-      现场直接打开就是可读的中文。
+    ⇒ 改为**写 GBK**（Windows 中文系统默认编码）。
 
-    兼容写法：优先 GBK；若环境不支持（极少见）则退回 UTF-8。
+    ⚠️ 【2026-10-26 三修正】**IronPython 2.7 的 `str.encode()` 不接受
+    `errors=` 关键字参数** —— 传 `errors='replace'` 会抛 TypeError，
+    于是每行都进 except 分支 → 日志**全是 `(undecodable)`**，
+    一条有效信息都没有。
+    （实测：Sim IPT 里跑出来的日志 322 字节全是 `(undecodable)`。）
+    ⇒ 不再用 `errors=` 关键字，改为**逐级降级**：
+        unicode → encode(enc) → 出错则 encode('ascii','replace')
+        → 再出错则写一行 ASCII 占位（保留行号线索）。
     """
+    # 逐级降级的编码尝试：gbk（现场可读）→ utf-8（内容最全）→ ascii 占位
     for enc in ('gbk', 'utf-8'):
         try:
             f = open(OUT, 'wb')
-            for line in _LOG:
-                try:
-                    if not isinstance(line, bytes):
-                        line = line.encode(enc, errors='replace')
-                    if not line.endswith(b'\n'):
-                        line = line + b'\n'
-                    f.write(line)
-                except Exception:
-                    try:
-                        f.write(b'(undecodable)\n')
-                    except Exception:
-                        pass
-            f.close()
-            return
         except Exception:
             continue
+        ok = True
+        try:
+            for idx, line in enumerate(_LOG):
+                try:
+                    if isinstance(line, bytes):
+                        b = line
+                    else:
+                        try:
+                            # ⚠️ 不用 errors= 关键字（IronPython 2.7 不支持）
+                            b = line.encode(enc)
+                        except Exception:
+                            # 中文在 gbk 下编不过（少见）→ 退回 ascii 占位
+                            b = ('[enc-fail:%s] %s' % (enc, line)
+                                 ).encode('ascii', 'replace')
+                    if not b.endswith(b'\n'):
+                        b = b + b'\n'
+                    f.write(b)
+                except Exception:
+                    try:
+                        f.write(b'(write-failed line %d)\n' % idx)
+                    except Exception:
+                        ok = False
+                        break
+            f.close()
+            if ok:
+                return
+        except Exception:
+            try:
+                f.close()
+            except Exception:
+                pass
+
     # 两种编码都失败 —— 至少别让整个脚本崩在这里
     try:
-        print('!! 日志落盘失败：GBK 与 UTF-8 都不可用')
+        print('!! log flush failed: neither gbk nor utf-8 worked')
     except Exception:
         pass
 
@@ -563,16 +587,27 @@ def move_tcp(mgr, tool, xyz_mm, label):
     ⚠️ 单位：官方示例 settcpposition.py 里对平移分量做了 /= 1000
        （官方 API 吃米，内部矩阵是毫米），这里照做。
 
+    ⚠️ 【2026-10-26】**每个可能阻塞的 API 调用前后都落盘**。
+       `GetTcpDragFrame` / `DragTcpFromDragFrame` 若在某些场景下
+       长时间阻塞（比如等解算器），后面的日志就全写不出来 ——
+       现场只看到「点了没反应」，无从判断卡在哪一步。
+       先落盘「即将调用」，再调用，再落盘「已返回」，
+       就能从日志精确看出卡在哪个 API。
+
     返回是否成功。
     """
     log('[motion] %s 笛卡尔目标=%s' % (label, fmt(xyz_mm)))
+    flush_log()
     try:
         import Lab3dCore
         Common = Lab3dCore.Lab3dPart.Common
         rel = tool if tool is not None else None
+        log('  即将调用 GetTcpDragFrame...')
+        flush_log()
         frame = Common.GetTcpDragFrame(mgr, 'Tool_1', rel)
         if frame is None or len(frame) < 16:
             log('  GetTcpDragFrame 返回异常: %s' % fmt(frame))
+            flush_log()
             return False
         log('  当前拖拽帧平移 = [%s, %s, %s]'
             % (fmt(frame[12]), fmt(frame[13]), fmt(frame[14])))
@@ -580,12 +615,16 @@ def move_tcp(mgr, tool, xyz_mm, label):
         frame[12] = float(xyz_mm[0]) / 1000.0
         frame[13] = float(xyz_mm[1]) / 1000.0
         frame[14] = float(xyz_mm[2]) / 1000.0
+        log('  即将调用 DragTcpFromDragFrame...')
+        flush_log()
         Common.DragTcpFromDragFrame(frame, mgr, 'Tool_1', rel)
         log('  DragTcpFromDragFrame 已调用')
+        flush_log()
         time.sleep(MOVE_SETTLE)
         return True
     except Exception as e:
         log('  笛卡尔驱动 err: %s' % e)
+        flush_log()
         return False
 
 
@@ -625,6 +664,14 @@ def release(wp, parent):
 # ------------------------------------------------------------------ 主流程
 def main():
     log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
+    # ⚠️ 【2026-10-26】**第一时间落盘**。
+    #   为什么：脚本里几个 Sim IPT 的 API 调用（尤其 GetTcpDragFrame /
+    #   DragTcpFromDragFrame）若在某些场景下长时间阻塞，
+    #   后面所有日志都写不出来 ⇒ 现场只看到「点了没反应」，
+    #   完全无从判断卡在哪一步。
+    #   先写一条"我开始了"，至少能区分「脚本没跑」与「跑到一半卡住」。
+    flush_log()
+
     try:
         world, oset = get_scene()
         log('场景就绪')
