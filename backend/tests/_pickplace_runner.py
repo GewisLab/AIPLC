@@ -88,7 +88,11 @@ class _RobotManager:
         #    （父进程那份 mock 有，这里初版漏了 —— 踩过。）
         self.ActionType = "RobotManager"
         self.ActionName = "RobotManager_0"
-        self.ToolFrameList = [_ToolFrame("Tool_1")]
+        # ⚠️ 【2026-10-26】必须忠实于真实环境：GUI 实测发现
+        #    `GetCurrentToolRelFrame` 返回的是 **Base_1（基座）**，
+        #    不是 Tool_1。ToolFrameList 里同时有基座与工具。
+        #    mock 若只放 Tool_1，就测不出「脚本会不会误拿基座当挂载点」。
+        self.ToolFrameList = [_ToolFrame("Base_1"), _ToolFrame("Tool_1")]
         self.BaseFrameList = []
         self.calls = []
         self._joints = [_Joint("Axis%d" % i, 0.0) for i in range(1, 7)]
@@ -123,6 +127,9 @@ class _Common:
 
     @staticmethod
     def GetCurrentToolRelFrame(mgr):
+        # ⚠️ 真实环境返回的是 **Base_1**（基座）—— GUI 实测确认。
+        #    脚本必须自己排除基座、挑出 Tool_1。
+        #    mock 若返回 Tool_1，就测不出这个 bug。
         return mgr.ToolFrameList[0]
 
     @staticmethod
@@ -213,6 +220,30 @@ def _install_mocks():
 # ============================================================
 
 
+def _pick_free_port(start=1520, tries=40):
+    """
+    找一个空闲端口。
+
+    ⚠️ 【2026-10-26】原来测试固定用 1503/1504。
+    上一轮测试的子进程若没及时退出（Windows 端口释放有延迟），
+    下一轮启动同端口的从站会失败 ⇒ 表现为「单独跑通过、
+    连续跑失败」这种极难定位的现象（实测踩过）。
+    ⇒ 改成动态找空闲端口。
+    """
+    import socket as _s
+    for p in range(start, start + tries):
+        s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError("找不到空闲端口（从 %d 起试了 %d 个）"
+                       % (start, tries))
+
+
 def main():
     script_path = Path(sys.argv[1])
     port = int(sys.argv[2])
@@ -231,23 +262,37 @@ def main():
 
     from pymodbus.client import ModbusTcpClient
 
-    spec = importlib.util.spec_from_file_location("pickplace_under_test",
-                                                  script_path)
-    mod = importlib.util.module_from_spec(spec)
-    # 脚本末尾会调 main()（死循环），放线程里跑
-    th = threading.Thread(target=lambda: _exec(mod, spec), daemon=True)
-    th.start()
-    time.sleep(3.0)
-
     cli = ModbusTcpClient("127.0.0.1", port=port, timeout=3)
     cli.connect()
 
     before_calls = len(scene["mgr"].calls) + len(_Common.calls)
     before_parent = scene["workpiece"].Parent.PartName
 
+    # ⚠️ 【2026-10-26】脚本改成**单次执行**模式（原为死循环轮询，
+    #    会把 Sim IPT 的 GUI 主线程堵死 —— 界面直接卡住）。
+    #    ⇒ 时序必须反过来：**先下发命令，再启动脚本**。
+    #    若先启动脚本，它读到「无命令」就立刻退出了。
     cli.write_register(200, 4001, device_id=1)
     time.sleep(0.3)
     cli.write_coil(5, True, device_id=1)
+
+    # ⚠️ 启动脚本**之前**删掉旧日志 ——
+    #    否则读到的是上一轮的残留，会让断言在「脚本根本没跑」时
+    #    也看起来通过（假阳性）。日志路径带 tag，两版互不覆盖。
+    logp = Path(r"C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log_%s.txt"
+                % tag)
+    if logp.exists():
+        try:
+            logp.unlink()
+        except OSError:
+            pass
+
+    spec = importlib.util.spec_from_file_location("pickplace_under_test",
+                                                  script_path)
+    mod = importlib.util.module_from_spec(spec)
+    # 单次执行模式下脚本会自己返回，这里用线程只是防止它意外挂住
+    th = threading.Thread(target=lambda: _exec(mod, spec), daemon=True)
+    th.start()
 
     fb = 0
     for _ in range(80):
@@ -264,6 +309,10 @@ def main():
     cnt = cli.read_holding_registers(210, count=1, device_id=1).registers[0]
     check("从站未参与（HR210 计数不变）", cnt == 0, "HR210 = %d" % cnt)
     cli.close()
+
+    # 单次执行模式：脚本必须**自己返回**，不能一直挂着
+    check("脚本已自行退出（单次执行，不阻塞 GUI）",
+          not th.is_alive(), "线程仍在运行 = 死循环回归了")
 
     all_calls = scene["mgr"].calls + _Common.calls
     check("有驱动动作被调用", len(all_calls) > before_calls,
@@ -289,9 +338,20 @@ def main():
           all(abs(v) < 0.001 for v in joints),
           "A1~A6 = " + ", ".join("%.3f" % v for v in joints))
 
-    logp = Path(r"C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log.txt")
+    # logp 已在启动脚本前定义并清理过
     if logp.exists():
-        txt = logp.read_text(encoding="utf-8", errors="replace")
+        # ⚠️ 【2026-10-26】脚本现在写 **GBK**（现场直接打开就是可读中文），
+        #    但历史上也写过 UTF-8 ⇒ 两种都要能读。
+        raw = logp.read_bytes()
+        txt = ""
+        for enc in ("gbk", "utf-8"):
+            try:
+                txt = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            txt = raw.decode("utf-8", errors="replace")
         check("日志文件已生成", len(txt) > 0, "%d 字符" % len(txt))
         check("日志含「收到命令码 4001」", "收到命令码 4001" in txt)
         check("日志含「最大关节变化」", "最大关节变化" in txt,

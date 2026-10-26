@@ -240,30 +240,76 @@ def check_scene(c: Checker) -> None:
 
 def check_script(c: Checker) -> None:
     """检查搬运脚本是否已同步到 PyCommand，以及是否跑起来了。"""
-    pycmd = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand\aiplc_pickplace.py")
-    repo = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace.py"
-    if not pycmd.exists():
-        c.add(False, "搬运脚本已部署到 PyCommand",
-              f"找不到 {pycmd}\n"
-              f"请把 {repo} 复制过去")
-    elif repo.exists() and pycmd.read_bytes() != repo.read_bytes():
-        c.add(False, "搬运脚本已部署到 PyCommand",
-              "PyCommand 里的版本与仓库不一致，请重新复制")
-    else:
-        c.add(True, "搬运脚本已部署到 PyCommand", str(pycmd))
+    # ⚠️ 【2026-10-26】实际粘进 Sim IPT 编辑器的是**单文件版**
+    #    （aiplc_pickplace_single.py，Modbus 客户端内联）。
+    #    双文件版是仓库源码形态，不是粘贴用的那份 ——
+    #    所以这里检查**两版**都到位。
+    pycmd_dir = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
+    for name in ("aiplc_pickplace_single.py", "aiplc_pickplace.py"):
+        pycmd = pycmd_dir / name
+        repo = ROOT / "docs" / "twin_scripts" / name
+        label = ("粘贴用单文件版" if "single" in name else "双文件版")
+        if not pycmd.exists():
+            c.add(False, f"搬运脚本已部署到 PyCommand（{label}）",
+                  f"找不到 {pycmd}\n请把 {repo} 复制过去")
+        elif not repo.exists():
+            c.add(False, f"搬运脚本已部署到 PyCommand（{label}）",
+                  f"仓库里没有 {repo}")
+        elif pycmd.read_bytes() != repo.read_bytes():
+            c.add(False, f"搬运脚本已部署到 PyCommand（{label}）",
+                  f"PyCommand 里的 {name} 与仓库不一致，请重新复制")
+        else:
+            c.add(True, f"搬运脚本已部署到 PyCommand（{label}）", str(pycmd))
+
+    # 单文件版必须自包含 —— 它是粘贴用的那份，不能依赖外部模块
+    single = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace_single.py"
+    if single.exists():
+        src = single.read_text(encoding="utf-8")
+        issues = []
+        if "import mbmini" in src:
+            issues.append("仍 import mbmini（粘贴后不在 PyCommand 目录，会失败）")
+        if "class ModbusClient" not in src:
+            issues.append("缺少内联的 ModbusClient")
+        for i, ln in enumerate(src.split("\n")):
+            st = ln.strip()
+            if st.startswith("while True"):
+                issues.append("第 %d 行有 while True 死循环（会卡死 GUI）" % (i + 1))
+        if issues:
+            c.add(False, "单文件版自包含性检查", "\n".join(issues))
+        else:
+            c.add(True, "单文件版自包含性检查",
+                  "无外部依赖 / 无死循环 ✓")
 
     # 脚本是否跑过：看日志文件
     if PICKPLACE_LOG.exists():
-        try:
-            txt = PICKPLACE_LOG.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            txt = ""
-        running_hint = "Modbus 已连接" in txt or "轮询" in txt
+        # ⚠️ 【2026-10-26】日志现在是 **GBK**（现场直接打开就是可读中文），
+        #    历史上也写过 UTF-8 ⇒ 两种都要能读。
+        raw = PICKPLACE_LOG.read_bytes()
+        txt = ""
+        for enc in ("gbk", "utf-8"):
+            try:
+                txt = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            txt = raw.decode("utf-8", errors="replace")
+
+        # ⚠️ 脚本改成**单次执行**后，日志特征也变了：
+        #    原来找「轮询」，现在找「Modbus 已连接」——
+        #    它出现在「有命令」与「无命令」两条路径上。
+        running_hint = ("Modbus 已连接" in txt
+                        or "收到命令码" in txt
+                        or "当前没有待执行命令" in txt)
         if running_hint:
+            tail = txt.strip().splitlines()[-1] if txt.strip() else "(空)"
+            # 额外提示：仿真没开的话关节不会动
+            extra = ""
+            if "仿真未在运行" in txt or "HasStoped=True" in txt:
+                extra = ("\n  ⚠️ 日志显示仿真未在运行 —— "
+                         "关节驱动不会生效，机器人不会真的动。")
             c.add(True, "搬运脚本已运行（看日志）",
-                  f"{PICKPLACE_LOG}\n"
-                  + "  末尾: " + (txt.strip().splitlines()[-1]
-                                if txt.strip() else "(空)"))
+                  f"{PICKPLACE_LOG}\n  末尾: {tail}{extra}")
         else:
             c.add(False, "搬运脚本已运行（看日志）",
                   f"{PICKPLACE_LOG} 存在但内容不像运行日志。\n"

@@ -69,6 +69,29 @@ _ASCII_TAG = {"双文件": "dual", "单文件": "single",
               "single": "single"}
 
 
+def _pick_free_port(start=1520, tries=40):
+    """
+    找一个空闲端口。
+
+    ⚠️ 【2026-10-26】原来测试固定用 1503/1504。
+    Windows 端口释放有延迟，上一轮测试的子进程若没及时退出，
+    下一轮起同端口从站会失败 ⇒ 表现为「单独跑通过、连续跑失败」
+    这种极难定位的现象（实测踩过）⇒ 改成动态分配。
+    """
+    import socket as _s
+    for p in range(start, start + tries):
+        s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError("找不到空闲端口（从 %d 起试了 %d 个）"
+                       % (start, tries))
+
+
 def check(name: str, cond: bool, extra: str = "") -> bool:
     _results.append((name, bool(cond), extra))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}")
@@ -78,11 +101,18 @@ def check(name: str, cond: bool, extra: str = "") -> bool:
     return bool(cond)
 
 
-def _patch_for_test(src: str, port: int) -> str:
-    """把脚本改成指向测试用的从站端口与临时日志路径。"""
+def _patch_for_test(src: str, port: int, tag: str = "") -> str:
+    """
+    把脚本改成指向测试用的从站端口与临时日志路径。
+
+    ⚠️ 日志路径**每版必须独立**（带 tag 后缀）。
+    两版顺序跑时共用同一个日志文件 ⇒ 后一版覆盖前一版 ⇒
+    断言可能读到别人的内容 ⇒ 偶发失败（实测踩过一次 39/40）。
+    """
     src = src.replace("MODBUS_PORT = 1502", f"MODBUS_PORT = {port}")
+    log_name = "aiplc_test_log_%s.txt" % (_ASCII_TAG.get(tag, tag) or "x")
     src = src.replace(r"OUT = r'D:\机器人大赛\pickplace_log.txt'",
-                      r"OUT = r'C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log.txt'")
+                      r"OUT = r'C:\Users\hmhlo\AppData\Local\Temp\%s'" % log_name)
     return src
 
 
@@ -91,17 +121,21 @@ def _run_control_flow(script_path: Path, port: int, tag: str) -> bool:
     对指定脚本跑一遍完整控制流验证。
 
     ⚠️ 【为什么必须用独立子进程】
-    脚本末尾调 main()，而 main() 是**死循环**（轮询命令通道）。
-    在同一进程里跑两版会互相干扰：
-      · 第一个脚本线程永远不会停，仍在轮询同一个从站
-      · 第二个脚本启动时 sys.modules['Lab3dCore'] 被换成新的 mock，
+    脚本末尾调 main()。在同一个进程里跑两版会互相干扰：
+      · mock 二次安装时 sys.modules['Lab3dCore'] 被换成新的，
         但已 import 的脚本仍持有**旧引用** ——
         于是动作记在旧 mock 上，断言却读新 mock ⇒ 假失败
     （2026-10-26 实测踩过：单文件版 8 项里 6 项假 FAIL）
     ⇒ 每版跑在自己的子进程里，各自独占端口与 mock。
+
+    ⚠️ 【端口必须动态选】
+    原来固定用 1503/1504。Windows 端口释放有延迟，
+    上一轮测试的子进程若没及时退出，下一轮起同端口从站会失败
+    ⇒ 表现为「单独跑通过、连续跑失败」这种极难定位的现象（实测踩过）。
+    ⇒ 传进来的 port 由调用方动态分配。
     """
     print("=" * 70)
-    print(f"控制流验证 · {tag}  ({script_path.name})")
+    print(f"控制流验证 · {tag}  ({script_path.name})  端口 {port}")
     print("=" * 70)
 
     # ---- 起本版专属的从站（独立端口，互不干扰）----
@@ -133,7 +167,7 @@ def _run_control_flow(script_path: Path, port: int, tag: str) -> bool:
     #    踩过 FileNotFoundError（Windows 编码问题）。
     tmp = Path(ROOT / "backend" / "tests"
                / ("_tmp_pickplace_under_test_%s.py" % _ASCII_TAG[tag]))
-    src = _patch_for_test(script_path.read_text(encoding="utf-8"), port)
+    src = _patch_for_test(script_path.read_text(encoding="utf-8"), port, tag)
     tmp.write_text(src, encoding="utf-8")
 
     runner = Path(ROOT / "backend" / "tests" / "_pickplace_runner.py")
@@ -225,8 +259,8 @@ def main() -> int:
     print()
 
     # ---------- 2. 检查从站模拟器可用 ----------
-    # 注：每一版的控制流验证会**各自起一个专属从站**
-    # （1503 给双文件版、1504 给单文件版），避免两版互相抢命令。
+    # 注：每一版的控制流验证会**各自起一个专属从站**，
+    # 端口**动态分配**（固定端口在连续跑时会互相踩 —— 实测踩过）。
     print("【2】检查从站模拟器可启动")
     sim = ROOT / "fallback" / "modbus_slave_simulator.py"
     check("从站模拟器存在", sim.exists(), str(sim))
@@ -237,10 +271,10 @@ def main() -> int:
     # 必须分别验证 —— 拼装过程可能引入重复定义或依赖缺失。
     # 两版跑在**独立子进程 + 独立端口**上，互不干扰。
     print("【3】控制流验证 · 双文件版（仓库源码形态）")
-    _run_control_flow(SCRIPT, 1503, "双文件")
+    _run_control_flow(SCRIPT, _pick_free_port(), "双文件")
 
-    print("【4】控制流验证 · 单文件版（完整注释）")
-    _run_control_flow(SINGLE, 1504, "single")
+    print("【4】控制流验证 · 单文件版（实际粘贴形态）")
+    _run_control_flow(SINGLE, _pick_free_port(), "single")
 
 
 

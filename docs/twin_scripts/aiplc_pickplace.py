@@ -67,7 +67,8 @@ ROBOT_NAME = 'IRB 2600-12/1.85'
 WORKPIECE_NAME = 'Cuboid_1'
 STATION_NAME = '工作台'
 
-POLL_INTERVAL = 0.2      # 命令轮询间隔（秒）
+POLL_INTERVAL = 0.2      # 【已废弃】原死循环轮询用的间隔。
+                         # 2026-10-26 起脚本改为单次执行（死循环会堵死 GUI），不再需要。
 MOVE_SETTLE = 1.5        # 每次运动后等待时间（秒）
 
 # ------------------------------------------------------------------ 目标位姿
@@ -122,30 +123,38 @@ def flush_log():
     于是 except 分支把每行写成 `(skip)`，日志里**全是 (skip)**，
     一条有效信息都没有。（在 Py2 下 `str + str` 正常，所以此前没暴露。）
 
-    改成按字节写：把整行编码成 utf-8 字节，再拼上 b'\\n'。
-    **Py2 与 Py3 行为一致**，两边都能正确落盘中文日志。
+    ⚠️ 【2026-10-26 再修正】用 UTF-8 落盘虽然内容正确，
+    但答辩现场用 `type` / 记事本打开是**乱码**（PowerShell 按 GBK 读）。
+    实测日志文件本身是合法 UTF-8，但显示成 `鎼繍鑴氭湰`。
+    ⇒ 改为**写 GBK**（Windows 中文系统默认编码），
+      现场直接打开就是可读的中文。
+
+    兼容写法：优先 GBK；若环境不支持（极少见）则退回 UTF-8。
     """
-    try:
-        f = open(OUT, 'wb')
-        for line in _LOG:
-            try:
-                if not isinstance(line, bytes):
-                    line = line.encode('utf-8')
-                if not line.endswith(b'\n'):
-                    line = line + b'\n'
-                f.write(line)
-            except Exception:
-                try:
-                    f.write(b'(undecodable)\n')
-                except Exception:
-                    pass
-        f.close()
-    except Exception as e:
-        # 落盘失败本身也要留痕 —— 否则「日志是空的」会让人以为是脚本没跑
+    for enc in ('gbk', 'utf-8'):
         try:
-            print('!! 日志落盘失败: %s' % e)
+            f = open(OUT, 'wb')
+            for line in _LOG:
+                try:
+                    if not isinstance(line, bytes):
+                        line = line.encode(enc, errors='replace')
+                    if not line.endswith(b'\n'):
+                        line = line + b'\n'
+                    f.write(line)
+                except Exception:
+                    try:
+                        f.write(b'(undecodable)\n')
+                    except Exception:
+                        pass
+            f.close()
+            return
         except Exception:
-            pass
+            continue
+    # 两种编码都失败 —— 至少别让整个脚本崩在这里
+    try:
+        print('!! 日志落盘失败：GBK 与 UTF-8 都不可用')
+    except Exception:
+        pass
 
 
 def fmt(v):
@@ -188,23 +197,74 @@ def get_robot_manager(oset):
 
 
 def find_tool_part(mgr):
-    """找工具坐标系（抓取时工件要挂到它下面）。"""
-    try:
-        # GetCurrentToolRelFrame 是权威来源（probe9 实测返回 Tool_1），
-        # 比 ToolFrameList[0] 更明确 —— 后者的索引含义依赖场景。
+    """
+    找工具坐标系（抓取时工件要挂到它下面）。
+
+    ⚠️ 【2026-10-26 修正】必须排除基座坐标系！
+    实测（GUI 跑通后日志）：`GetCurrentToolRelFrame(mgr)` 返回的是
+    **`Base_1`（机器人基座）**，不是 `Tool_1`。
+    若拿基座当挂载点，工件会挂到机器人身上而不是法兰上，
+    抓取动作在物理上就是错的。
+
+    ⇒ 判定规则：**名字里含 'tool' 的才是工具坐标系**，
+      基座（含 'base'）一律排除。
+      `ToolFrameList` 里通常同时有 Base 与 Tool，按名字挑才靠谱。
+    """
+    candidates = []
+
+    def collect(part):
+        """把一个 part 记进候选列表（带来源标记）。"""
+        if part is None:
+            return
         try:
-            import Lab3dCore
-            Common = Lab3dCore.Lab3dPart.Common
-            t = Common.GetCurrentToolRelFrame(mgr)
-            if t is not None:
-                return t
-        except Exception as e:
-            log('GetCurrentToolRelFrame err: %s' % e)
+            name = part.PartName
+        except Exception:
+            name = str(part)
+        candidates.append((name, part, 'tool'))
+
+    # 来源 1：ToolFrameList（权威的工具坐标系清单）
+    try:
         lst = mgr.ToolFrameList
-        if len(lst) > 0:
-            return lst[0]
+        for i in range(len(lst)):
+            collect(lst[i])
     except Exception as e:
-        log('ToolFrame err: %s' % e)
+        log('  ToolFrameList err: %s' % e)
+
+    # 来源 2：GetCurrentToolRelFrame（当前工具，可能就是基座）
+    try:
+        import Lab3dCore
+        Common = Lab3dCore.Lab3dPart.Common
+        t = Common.GetCurrentToolRelFrame(mgr)
+        if t is not None:
+            try:
+                nm = t.PartName
+            except Exception:
+                nm = str(t)
+            candidates.append((nm, t, 'current'))
+    except Exception as e:
+        log('  GetCurrentToolRelFrame err: %s' % e)
+
+    if not candidates:
+        log('  找不到任何坐标系候选')
+        return None
+
+    for nm, part, src in candidates:
+        log('  坐标系候选 [%s] %s' % (src, nm))
+
+    # 优先挑名字里含 tool 的（不区分大小写）
+    for nm, part, src in candidates:
+        low = nm.lower()
+        if 'tool' in low and 'base' not in low:
+            log('  选定工具坐标系: %s (来源 %s)' % (nm, src))
+            return part
+
+    # 退而求其次：排除基座后取第一个
+    for nm, part, src in candidates:
+        if 'base' not in nm.lower():
+            log('  无 Tool_* 候选，退用非基座坐标系: %s (来源 %s)' % (nm, src))
+            return part
+
+    log('  !! 只有基座坐标系，没有工具坐标系 —— 抓取挂载点不可信')
     return None
 
 
@@ -422,79 +482,117 @@ def main():
     PICK_XYZ = (-703.54, 1354.02, GRASP_HEIGHT)
     PLACE_XYZ = (617.50, 0.00, PLACE_HEIGHT)
 
-    last_trigger = False
-    log('进入命令轮询循环...')
+    # ⚠️ 【2026-10-26 重大修正】原来是 `while True:` 死循环轮询，
+    #    结果把 Sim IPT 的 **GUI 主线程堵死** —— 界面直接卡住。
+    #    （实测：进程 Responding=True 但 CPU 持续 100%、内存涨到 1.3GB，
+    #      日志最后一行停在「进入命令轮询循环...」）
+    #
+    #    官方脚本全部是 `main()` 跑一次就 return：
+    #      ABBStandard.py / HANSLASERHexV6.py 末尾都是 `main()`，
+    #      里面的 while True 是**生成给机器人控制器执行的代码字符串**，
+    #      不是 Python 脚本自己在跑。
+    #    反射 ScriptBase 也没有定时器钩子（只有 Init 与销毁回调）。
+    #
+    #    ⇒ 脚本必须**单次执行**：检查一次命令通道 → 有命令就做完 → 退出。
+    #    持续闭环由**平台侧 ↔ 自研从站的六步握手**承担（已实测通），
+    #    孪生的真实动作作为加分演示，答辩时手动跑一次。
+    log('读取命令通道（单次执行模式）...')
     flush_log()
 
-    while True:
+    try:
+        regs = mb.read_hr(HR_CMD_CODE, 6)
+        code = regs[0]
+        trigger = mb.read_coil(COIL_CMD_EXECUTING)
+    except Exception as e:
+        log('!! 读命令通道失败: %s' % e)
+        flush_log()
+        result[0] = 'FAIL read cmd: %s' % e
+        return
+
+    log('  命令码 HR%d = %d，触发位 Coil%d = %s'
+        % (HR_CMD_CODE, code, COIL_CMD_EXECUTING, trigger))
+
+    if not trigger or code == 0:
+        # 没有待执行的命令 —— 报告现状后正常退出，**不阻塞 GUI**
+        log('')
+        log('当前没有待执行命令（触发位=%s，命令码=%d）' % (trigger, code))
+        log('若要演示搬运：')
+        log('  ① 平台侧下发命令（写 HR%d=%d 后拉高 Coil%d）'
+            % (HR_CMD_CODE, CMD_PICK_PLACE, COIL_CMD_EXECUTING))
+        log('  ② 再点一次【运行】')
+        log('')
+        log('场景自检：')
+        log('  工件 %s（IsGrasp=%s）父节点=%s'
+            % (wp.PartName,
+               wp.GetProperty('IsGrasp') if True else '?',
+               orig_parent.PartName if orig_parent is not None else 'None'))
+        log('  工具坐标系 = %s'
+            % (tool.PartName if tool is not None else 'None'))
+        log('  当前关节角 = %s' % fmt(cur))
         try:
-            regs = mb.read_hr(HR_CMD_CODE, 6)
-            code = regs[0]
-            trigger = mb.read_coil(COIL_CMD_EXECUTING)
+            import Lab3dCore
+            S = Lab3dCore.Lab3dSimulation.Simulation.Self
+            log('  仿真 IsSimulating=%s HasStoped=%s'
+                % (S.IsSimulating, S.HasStoped))
+            if not S.IsSimulating or S.HasStoped:
+                log('  ⚠️ 仿真未在运行 —— 关节驱动不会生效，')
+                log('     请在 Sim IPT 界面点【开始/运行】启动仿真')
         except Exception as e:
-            log('!! 轮询异常: %s' % e)
-            time.sleep(1.0)
-            try:
-                mb = mbmini.ModbusClient(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT)
-            except Exception:
-                pass
-            continue
+            log('  仿真状态读取失败: %s' % e)
+        flush_log()
+        result[0] = 'idle code=%d trigger=%s' % (code, trigger)
+        return
 
-        # 上升沿 = 新命令
-        if trigger and (not last_trigger) and code != 0:
-            log('')
-            log('>>> 收到命令码 %d' % code)
-            ok = False
-            try:
-                if code == CMD_PICK_PLACE:
-                    # ① 移到工件位
-                    ok1 = move_tcp(mgr, tool, PICK_XYZ, '移动到工件')
-                    # ② 抓取
-                    ok2 = grab(wp, tool)
-                    # ③ 移到工位
-                    ok3 = move_tcp(mgr, tool, PLACE_XYZ, '移动到工位')
-                    # ④ 放下
-                    ok4 = release(wp, orig_parent)
-                    # ⑤ 回原点
-                    move_joints(mgr, REL_HOME_JOINTS, '返回原位')
-                    ok = ok1 and ok2 and ok3 and ok4
-                elif code == CMD_GO_HOME:
-                    ok = move_joints(mgr, REL_HOME_JOINTS, '回原点')
-                else:
-                    log('  未知命令码 %d，仅回写反馈' % code)
-            except Exception as e:
-                log('  执行异常: %s' % e)
+    # ---- 有命令：执行一次完整动作链 ----
+    log('')
+    log('>>> 收到命令码 %d' % code)
+    ok = False
+    try:
+        if code == CMD_PICK_PLACE:
+            # ① 移到工件位
+            ok1 = move_tcp(mgr, tool, PICK_XYZ, '移动到工件')
+            # ② 抓取
+            ok2 = grab(wp, tool)
+            # ③ 移到工位
+            ok3 = move_tcp(mgr, tool, PLACE_XYZ, '移动到工位')
+            # ④ 放下
+            ok4 = release(wp, orig_parent)
+            # ⑤ 回原点
+            ok5 = move_joints(mgr, REL_HOME_JOINTS, '返回原位')
+            ok = ok1 and ok2 and ok3 and ok4 and ok5
+        elif code == CMD_GO_HOME:
+            ok = move_joints(mgr, REL_HOME_JOINTS, '回原点')
+        else:
+            log('  未知命令码 %d，仅回写反馈' % code)
+    except Exception as e:
+        log('  执行异常: %s' % e)
 
-            # 读回关节角，证明真的动了
-            after = read_joints_direct(mgr, robot, oset)
-            log('  执行后关节角 = %s' % fmt(after))
-            if cur is not None and after is not None:
-                delta = 0.0
-                for i in range(min(len(cur), len(after))):
-                    d = abs(cur[i] - after[i])
-                    if d > delta:
-                        delta = d
-                log('  最大关节变化 = %.3f 度' % delta)
-                if delta < 0.05 and ok:
-                    log('  [!] 关节几乎没变（<0.05度），可能驱动未生效')
+    # 读回关节角，证明真的动了
+    after = read_joints_direct(mgr, robot, oset)
+    log('  执行后关节角 = %s' % fmt(after))
+    if cur is not None and after is not None:
+        delta = 0.0
+        for i in range(min(len(cur), len(after))):
+            d = abs(cur[i] - after[i])
+            if d > delta:
+                delta = d
+        log('  最大关节变化 = %.3f 度' % delta)
+        if delta < 0.05 and ok:
+            log('  [!] 关节几乎没变（<0.05度）—— 可能仿真未启动或驱动未生效')
 
-            try:
-                mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
-                log('  反馈码 <- %d' % (code if ok else 0))
-            except Exception as e:
-                log('  反馈码写入失败: %s' % e)
+    try:
+        mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
+        log('  反馈码 <- %d' % (code if ok else 0))
+    except Exception as e:
+        log('  反馈码写入失败: %s' % e)
 
-            try:
-                mb.write_coil(COIL_CMD_EXECUTING, False)
-            except Exception as e:
-                log('  复位失败: %s' % e)
+    try:
+        mb.write_coil(COIL_CMD_EXECUTING, False)
+    except Exception as e:
+        log('  复位失败: %s' % e)
 
-            flush_log()
-            result[0] = 'done cmd=%d ok=%s' % (code, ok)
-            cur = after
-
-        last_trigger = trigger
-        time.sleep(POLL_INTERVAL)
+    flush_log()
+    result[0] = 'done cmd=%d ok=%s' % (code, ok)
 
 
 try:
