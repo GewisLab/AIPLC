@@ -256,6 +256,27 @@ def main() -> int:
           f"出现 {single_src.count(chr(39)+chr(39))} 次" if False else "")
     check("单文件版无重复 ModbusClient 类",
           single_src.count("class ModbusClient") == 1)
+
+    # ---------- 1·二 模拟 IronPython 编码限制做回归 ----------
+    # ⚠️ 【2026-10-26 实测】IronPython 2.7 **不支持 gbk 编码**：
+    #    u'中文'.encode('gbk') -> LookupError: unknown encoding: gbk
+    #    后果：日志每行 encode 都失败 ⇒ 全是 (undecodable)
+    #          ⇒ 现场表现「点了启动没反应」（脚本其实执行了）。
+    # ⇒ 日志写入的**首选编码必须是 utf-8**，且**不能**以 gbk 开头。
+    #    这条断言就是防止有人改回去。
+    for f in (SCRIPT, SINGLE):
+        src = f.read_text(encoding="utf-8")
+        m = re.search(r"for\s+enc\s+in\s*\(([^)]*)\)", src)
+        encs = [x.strip().strip("'\"") for x in m.group(1).split(",")] if m else []
+        check(f"{f.name} 日志编码首选 utf-8",
+              bool(encs) and encs[0] == "utf-8",
+              f"实际顺序 {encs}")
+        check(f"{f.name} 日志编码链含 utf-8",
+              "utf-8" in encs, f"实际 {encs}")
+        # 日志写入必须用二进制模式（open(w) 在 IronPython 下因
+        # 默认编码 ascii 而失败）
+        check(f"{f.name} 日志用 open(OUT, 'wb') 写二进制",
+              "open(OUT, 'wb')" in src)
     print()
 
     # ---------- 2. 检查从站模拟器可用 ----------

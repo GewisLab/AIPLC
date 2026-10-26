@@ -341,63 +341,97 @@ def flush_log():
         f = open(OUT, 'w')
         f.write(line.encode('utf-8') + '\\n')
     这在 **Python 3 下每行都失败** —— `bytes + str` 抛 TypeError，
-    于是 except 分支把每行写成 `(skip)`，日志里**全是 (skip)**，
-    一条有效信息都没有。（在 Py2 下 `str + str` 正常，所以此前没暴露。）
+    于是 except 分支把每行写成 `(skip)`，日志里**全是 (skip)**。
 
-    ⚠️ 【2026-10-26 再修正】用 UTF-8 落盘虽然内容正确，
-    但答辩现场用 `type` / 记事本打开是**乱码**（PowerShell 按 GBK 读）。
-    ⇒ 改为**写 GBK**（Windows 中文系统默认编码）。
+    ⚠️ 【2026-10-26 三修正】**IronPython 2.7 不支持 `gbk` 编码**。
+    实测（probe_encoding.py，IronPython 2.7.10）：
+        u'中文'.encode('gbk')  ->  LookupError: unknown encoding: gbk
+    而 `utf-8` **完全可用**（实测写入 862 字节，0 个 undecodable）。
+    ⇒ 之前用 gbk 落盘 ⇒ 每行 encode 抛 LookupError ⇒
+      except 分支写 `(undecodable)` ⇒
+      **日志 322 字节全是 (undecodable)，一条有效信息都没有**
+      ⇒ 现场表现就是「点了启动没反应」（脚本其实执行了）。
 
-    ⚠️ 【2026-10-26 三修正】**IronPython 2.7 的 `str.encode()` 不接受
-    `errors=` 关键字参数** —— 传 `errors='replace'` 会抛 TypeError，
-    于是每行都进 except 分支 → 日志**全是 `(undecodable)`**，
-    一条有效信息都没有。
-    （实测：Sim IPT 里跑出来的日志 322 字节全是 `(undecodable)`。）
-    ⇒ 不再用 `errors=` 关键字，改为**逐级降级**：
-        unicode → encode(enc) → 出错则 encode('ascii','replace')
-        → 再出错则写一行 ASCII 占位（保留行号线索）。
+    ⇒ 修法：**只用 utf-8**，并按「能编码就用、不能就 ASCII 占位」降级。
+    ⚠️ 绝不能把 `gbk` 放在首位 —— 它会让**每一行**都失败，
+      退化成全占位符（正是这次的故障）。
+
+    ⚠️ 另：`open(path,'w')` 文本模式在 IronPython 下会因默认编码
+      ascii 而失败（实测 UnicodeEncodeError）⇒ 必须用 `open(path,'wb')`。
+
+    ⚠️ 现场可读性：UTF-8 文件用记事本打开通常正常；
+      若 PowerShell 按 GBK 显示会乱码，那是**显示端**的问题，
+      文件本身内容正确（可用 `type` 或任意 UTF-8 查看器核对）。
     """
-    # 逐级降级的编码尝试：gbk（现场可读）→ utf-8（内容最全）→ ascii 占位
-    for enc in ('gbk', 'utf-8'):
+    # 逐个编码尝试：**只有当某一编码能把所有行都编出来时才算成功**。
+    # ⚠️ 【2026-10-26 修正】原先的逻辑是「每行编不出来就写 ASCII 占位，
+    #    然后直接 return」—— 那会导致**第一项编码不可用时永远退不到下一项**。
+    #    反向验证实测：把 gbk 放首位后，日志变成
+    #    `[enc:gbk] 中文` 的 ASCII 占位（中文变 ?），
+    #    而不是退到 utf-8 写正常中文。
+    #    ⇒ 正确做法：**整篇都用同一个编码**，
+    #      某个编码编不完整篇就换下一个；
+    #      所有编码都不行才逐行 ASCII 占位。
+    lines = list(_LOG)
+    for enc in ('utf-8', 'gb18030', 'gbk'):
+        try:
+            encoded = []
+            for line in lines:
+                if isinstance(line, bytes):
+                    encoded.append(line)
+                    continue
+                try:
+                    encoded.append(line.encode(enc))
+                except Exception:
+                    encoded.append(None)   # 标记：这行编不出来
+        except Exception:
+            continue
+
+        if any(b is None for b in encoded):
+            # 这个编码编不完整篇 → 换下一个
+            continue
+
         try:
             f = open(OUT, 'wb')
         except Exception:
             continue
-        ok = True
         try:
-            for idx, line in enumerate(_LOG):
-                try:
-                    if isinstance(line, bytes):
-                        b = line
-                    else:
-                        try:
-                            # ⚠️ 不用 errors= 关键字（IronPython 2.7 不支持）
-                            b = line.encode(enc)
-                        except Exception:
-                            # 中文在 gbk 下编不过（少见）→ 退回 ascii 占位
-                            b = ('[enc-fail:%s] %s' % (enc, line)
-                                 ).encode('ascii', 'replace')
-                    if not b.endswith(b'\n'):
-                        b = b + b'\n'
-                    f.write(b)
-                except Exception:
-                    try:
-                        f.write(b'(write-failed line %d)\n' % idx)
-                    except Exception:
-                        ok = False
-                        break
+            for b in encoded:
+                if not b.endswith(b'\n'):
+                    b = b + b'\n'
+                f.write(b)
             f.close()
-            if ok:
-                return
+            return
         except Exception:
             try:
                 f.close()
             except Exception:
                 pass
 
-    # 两种编码都失败 —— 至少别让整个脚本崩在这里
+    # 所有编码都不行 —— 逐行用 ASCII 占位，至少保住结构与行号
     try:
-        print('!! log flush failed: neither gbk nor utf-8 worked')
+        f = open(OUT, 'wb')
+        for idx, line in enumerate(lines):
+            try:
+                if isinstance(line, bytes):
+                    b = line
+                else:
+                    b = ('[enc-fail] %s' % line).encode('ascii', 'replace')
+                if not b.endswith(b'\n'):
+                    b = b + b'\n'
+                f.write(b)
+            except Exception:
+                try:
+                    f.write(b'(write-failed line %d)\n' % idx)
+                except Exception:
+                    pass
+        f.close()
+    except Exception:
+        pass
+
+    # 全部失败 —— 至少别让整个脚本崩在这里
+    try:
+        print('!! log flush failed: no usable encoding')
     except Exception:
         pass
 

@@ -356,6 +356,18 @@ def main():
         check("日志含「收到命令码 4001」", "收到命令码 4001" in txt)
         check("日志含「最大关节变化」", "最大关节变化" in txt,
               next((l for l in txt.splitlines() if "最大关节变化" in l), ""))
+        # ⚠️ 【2026-10-26】这条是**本次故障的直接判据**。
+        #    IronPython 2.7 不支持 gbk ⇒ 若日志编码链把 gbk 放首位，
+        #    每行 encode 都抛 LookupError ⇒ 全文退化成 (undecodable)
+        #    ⇒ 现场「点了启动没反应」（脚本其实执行了）。
+        #    日志里出现 (undecodable) 就说明编码链坏了。
+        check("日志无 (undecodable) 占位（编码链可用）",
+              "(undecodable)" not in txt,
+              "出现 %d 处 —— 编码链首位可能是不可用的编码"
+              % txt.count("(undecodable)"))
+        check("日志含中文（确认中文真的写进去了）",
+              "场景就绪" in txt or "机器人" in txt or "工件" in txt,
+              "前 3 行: " + " | ".join(txt.strip().splitlines()[:3]))
     else:
         check("日志文件已生成", False, "未找到 %s" % logp)
 
