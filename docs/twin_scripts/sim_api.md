@@ -238,10 +238,42 @@ IRB 2600-12/1.85
 - ⚠️ **工件叫 `Cuboid_1`**，父节点是 `工作台`，网格在 `Cuboid_1::Cuboid_1`
 - ⚠️ `oset.FindPartByName` **只认全路径名**：
   `'IRB 2600-12/1.85::Axis1'` ✅ / `'Axis1'` ❌ 返回 None
-- 实测坐标（mm）：
-  - `Cuboid_1` 世界坐标 = **(-703.54, 1354.02, 0.00)**
+- 实测坐标（mm，探针 3 于 2026-10-26 23:09 复核）：
+  - 机器人基座 `IRB 2600-12/1.85` 世界坐标 = **(-316.40, 0.00, 0.00)**
+  - `Cuboid_1` 世界坐标 = **(-703.5414, 1354.0158, 0.00)**
+  - `工作台` 世界坐标 = **(617.4833, 0.00, 0.00)**
+  - `Tool_1` 世界坐标 = (678.5034, -266.5836, 1460.00)
   - `Conveyor_2` 世界坐标 = (133.34, -1320.45, 0.00)
   - `Cuboid_1` 相对 `工作台` = (-1321.02, 1354.02, 0.00)
+
+### ★★ 坐标系真相（探针 3 算术验证，非推测）
+
+| 调用 | 平移 (mm) | 含义 |
+|---|---|---|
+| `GetTcpDragFrame(mgr,'Tool_1',None)` | [678.5034, -266.5836, 1460.0] | 与 `Tool_1.GetPositionInWorld()` **完全相同** ⇒ **世界系** |
+| `GetTcpDragFrame(mgr,'Tool_1',Base_1)` | [994.9036, -266.5836, 1460.0] | 差值 = [316.4002, 0, 0] = −基座平移 ⇒ **基座系** |
+
+⇒ **第三参数是参考系**（传 `Base_1` 得到基座系坐标，传 `None` 得到世界系）。
+
+**相对基座的坐标（脚本里该用这套）**：
+- 工件 `Cuboid_1` = **(-387.1412, 1354.0158, 0.00)**
+- 工位 `工作台` = **(933.8835, 0.00, 0.00)**
+
+⇒ **单位是毫米**（臂展 1.85m，TCP 高 1460mm 才合理；若是米则 1460m 荒谬）。
+
+⚠️⚠️ **单位陷阱（现场故障根因）**：
+官方示例 `settcpposition.py` / `getmatrix.py` 里的 `mat[12] /= 1000`、`*= 1000`
+是给 **`rj`（HedraSim）通道**用的 —— **那套是米**。
+`Lab3dCore.Common` 这套**吃的是毫米**。
+两套混用 ⇒ 坐标被缩小 1000 倍 ⇒ 机器人几乎不动 ⇒ 现场表现就是「点了启动没反应」。
+⇒ **Common 路径的平移分量不要除 1000。**
+
+⚠️ **IronPython 不会把 list 自动转 Double[]**：
+`CalFromDragFrame` 实测报 `TypeError: expected Array[float], got list`
+⇒ 必须显式 `System.Array[float]([...])`。
+
+⚠️ **`Joint` part 没有 `jointValue` 属性**（探针 3 实测 `AttributeError`）
+⇒ 读关节角用 `mgr.GetJointsValue()`；`GetAllJoints()` 返回对象的真实成员名待探针 4 反射确认。
 
 ### 仿真状态
 ```
@@ -253,22 +285,63 @@ S.add_OnStep(Trigger) / add_EachStepFinishing / add_AfterPhysicsStep / add_Befor
 
 ---
 
-## 四、抓取搬运的正确实现（不依赖 rj）
+## 四、抓取搬运的正确实现
 
-官方用 `simcSetObjectParent(工件, TCP)`，我们改用等价的两步：
+### 4.1 官方有两条路，先看哪条能用
+
+**路线 A：`rj` 全局对象（官方示例主用）**
+官方 `hedrasimpath/PickPlaceForm.py`（完整搬运示例）、`settcpposition.py`、
+`_robotsimpath/reachtarget.py` / `getcurrentjoint.py` / `setcurrentjoint.py` 全走这套：
 
 ```python
-# 抓取：把工件的父节点改成工具/TCP
-workpiece.Parent = toolPart
-# 位置随父节点自动跟随
-Part.SetRelativePosition(workpiece, toolPart, [0, 0, 0])
-
-# 放下：父节点改回世界
-workpiece.Parent = worldPart
+rj.simcGetObjectMatrix(name)              # 读矩阵
+rj.simcSetIKObjectMatrix(rj.strDummyTarget, mat)   # ★ 驱动 TCP（笛卡尔）
+rj.simcGetJointsPosition()                # 读关节
+rj.simcSetJointsPosition(joints)          # 写关节
+rj.simcSetObjectParent(obj, parent)       # 抓取（官方是设 parent）
 ```
 
-**与官方做法语义一致**（官方是设 parent，我们是改 parent），
-但用的是 Lab3dCore 的公开 API，不碰缺失的 HedraSim。
+⚠️ 官方脚本每个都 `import HedraSim`，**但本机没有 `HedraSim.dll`**（已核实）
+⇒ 官方脚本在本机一行都跑不了。
+⇒ 但 `rj` 是**宿主注入到脚本全局命名空间**的裸名（官方脚本没 import 它就直接用），
+**所以 `rj` 仍有可能可用** —— 探针 4 的 Q1/Q2/Q3 就是查这个。
+
+**路线 B：`Lab3dCore.Lab3dPart.PartUtility.RobotUtil`（官方封装，推荐）**
+从 `Lab3dCore.xml` 反射出来的完整文档：
+
+| 方法 | 说明 |
+|---|---|
+| `MoveTcpTarget(mgr, tcpTarget, exJoints)` | 按 TCP 目标**直线**移动 |
+| `MoveJointsWithTcpTarget(mgr, tcp, ex)` | 按 TCP 目标**关节**方式移动 |
+| `ReachTcpTarget(mgr, tcp, ex)` | 按 TCP 目标移动 |
+| `MoveJoints(mgr, joints, ex)` / `ReachJoints(mgr, joints, ex)` | 关节驱动 |
+| `GetJointsValueFromTcpTarget(mgr, tcp, ex)` | TCP 目标 → 关节角（**纯计算**） |
+| `GetTcpTargetFromJointsValue(mgr, joints, ex)` | 关节角 → TCP 目标（**纯计算**） |
+| `GetCurrentBase(mgr)` / `GetCurrentTool(mgr)` | 当前基座 / 工具坐标系部件 |
+| `GetToolToFlangePos(mgr, name)` | 工具相对法兰的偏移 |
+
+★★ 文档明确写着：**「如果仿真未开启，会自动开启仿真，操作完成后再关闭仿真」**
+⇒ **这套 API 自带仿真开关**，比手工控制 Sim IPT 的开始/停止可靠得多。
+
+⚠️ 但 **TCP 目标数组的长度与单位文档里没写** ⇒ 探针 4 用**闭环判定**钉死：
+`关节角 → GetTcpTargetFromJointsValue → 平移 +δ → GetJointsValueFromTcpTarget → 看关节角变没变`。
+变了 ⇒ 格式与单位都对。（只调纯计算 API，不产生运动。）
+
+### 4.2 抓取：改父节点
+```python
+workpiece.SetParent(toolPart)     # 抓取：挂到工具/末端
+workpiece.SetParent(worldPart)    # 放下：挂回世界
+```
+官方 `PickPlaceForm.py` 用的是 `rj.simcSetObjectParent("Cuboid0", rj.strDummyTarget)`，
+语义一致（都是设 parent）。
+
+⚠️⚠️ **挂载点存疑，探针 4 的 Q7 在查**：
+探针 3 显示 `Tool_1` ~ `Tool_16` 的 `GetPositionInWorld()` **全部相同**
+（都是 [678.5034, -266.5836, 1460.0]）⇒ 这些工具坐标系**当前都挂在默认位姿、
+没有挂到机器人末端**。若把工件 `SetParent` 到一个不随机器人运动的 part，
+视觉上就是「工件不跟着走」—— **抓取是假的**。
+⇒ 必须先找到真正的末端件（`Flange` / `TCP` / 机器人子树里的末端 part）。
+
 
 ---
 

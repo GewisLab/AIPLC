@@ -135,10 +135,15 @@ class _Common:
     @staticmethod
     def GetTcpDragFrame(mgr, name, rel):
         _Common.calls.append("GetTcpDragFrame %s" % name)
+        # ⚠️ 【2026-10-26 探针3 实测】单位是**毫米**。
+        #    真实值：None(世界系) = [678.5034, -266.5836, 1460.0]
+        #           Base_1(基座系) = [994.9036, -266.5836, 1460.0]
+        #    mock 必须用**毫米量级** —— 若 mock 给 0.1/0.2/0.3，
+        #    脚本会误判成「米制」，单位自标定就测不出真问题。
         return [1.0, 0, 0, 0,
                 0, 1.0, 0, 0,
                 0, 0, 1.0, 0,
-                0.1, 0.2, 0.3, 1.0]
+                994.9036, -266.5836, 1460.0, 1.0]
 
     @staticmethod
     def DragTcpFromDragFrame(frame, mgr, name, rel):
@@ -150,9 +155,109 @@ class _Common:
         return [0.0] * 6
 
 
+class _RobotUtil:
+    """
+    mock `Lab3dCore.Lab3dPart.PartUtility.RobotUtil`。
+
+    ⚠️【2026-10-26】新版脚本走**官方 RobotUtil API**，且用**运行时自标定**
+    来确定 TCP 目标数组的格式与单位。
+    ⇒ mock 必须忠实模拟真实契约，否则测的是假象：
+      · TCP 目标数组 = **6 元** [x,y,z,rx,ry,rz]
+      · 平移单位 = **毫米**（探针3：TCP 在基座系 x=994.9mm）
+      · GetJointsValueFromTcpTarget：平移变了 ⇒ 关节角必须变
+        （真实 IK 必然如此；mock 不变的话自标定会判「无效」）
+    """
+
+    calls = []
+
+    # 当前 TCP 目标（6 元，毫米）
+    _tcp = [994.9036, -266.5836, 1460.0, 0.0, 0.0, 0.0]
+
+    @staticmethod
+    def GetTcpTargetFromJointsValue(mgr, joints, ex):
+        _RobotUtil.calls.append("GetTcpTargetFromJointsValue")
+        return list(_RobotUtil._tcp)
+
+    @staticmethod
+    def GetJointsValueFromTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("GetJointsValueFromTcpTarget")
+        # 平移变了 ⇒ 关节角必须跟着变（否则自标定会误判「无效」）
+        base = _RobotUtil._tcp
+        dx = float(tcp[0]) - base[0]
+        dy = float(tcp[1]) - base[1]
+        dz = float(tcp[2]) - base[2]
+        # 造一个与平移成比例的关节角变化，量级合理（度）
+        return [dx * 0.05, dy * 0.05, dz * 0.05, 0.0, 0.0, 0.0]
+
+    @staticmethod
+    def MoveTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("MoveTcpTarget %s" % ([round(float(x), 3) for x in tcp],))
+        mgr.calls.append("MoveTcpTarget")
+        # 真实 IK 会让 TCP 到达目标 ⇒ 更新当前 TCP 目标
+        _RobotUtil._tcp = [float(x) for x in tcp]
+
+    @staticmethod
+    def MoveJoints(mgr, joints, ex):
+        _RobotUtil.calls.append("MoveJoints")
+        mgr.calls.append("MoveJoints")
+        # 真实 IK 会让关节到达目标 ⇒ mock 必须同步更新关节值，
+        # 否则「回原点后关节角归零」这条断言永远是假失败。
+        for j, v in zip(mgr._joints, list(joints)):
+            j.jointValue = float(v)
+
+    @staticmethod
+    def MoveJointsWithTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("MoveJointsWithTcpTarget")
+        mgr.calls.append("MoveJointsWithTcpTarget")
+
+    @staticmethod
+    def ReachTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("ReachTcpTarget")
+        mgr.calls.append("ReachTcpTarget")
+
+    @staticmethod
+    def ReachJoints(mgr, joints, ex):
+        _RobotUtil.calls.append("ReachJoints")
+        mgr.calls.append("ReachJoints")
+
+    @staticmethod
+    def GetCurrentBase(mgr):
+        return _RobotUtil._base
+
+    @staticmethod
+    def GetCurrentTool(mgr):
+        return _RobotUtil._tool
+
+    @staticmethod
+    def GetConfig(mgr):
+        return 0
+
+    @staticmethod
+    def GetCurentToolIndex(mgr):
+        return 0
+
+    @staticmethod
+    def GetCurentBaseIndex(mgr):
+        return 0
+
+    @staticmethod
+    def GetToolToFlangePos(mgr, name):
+        return [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0.0, 0.0, 0.0, 1.0]
+
+    @staticmethod
+    def GetBaseToRootPos(mgr, name):
+        return [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0.0, 0.0, 0.0, 1.0]
+
+
 class _Simulation:
+    # ⚠️ 忠实于探针3 实测：默认仿真**未运行**。
+    #    但官方 RobotUtil.MoveTcpTarget 文档说「如果仿真未开启，会自动开启仿真」
+    #    ⇒ mock 里让它保持 IsSimulating=True 更贴近「脚本运行时的真实状态」，
+    #    且能验证脚本不依赖仿真已被手动开启。
     IsSimulating = True
     HasStoped = False
+    IsPaused = False
+    Interval = 0.05
 
 
 def _install_mocks():
@@ -161,6 +266,32 @@ def _install_mocks():
     clr_mod = types.ModuleType("clr")
     clr_mod.AddReferenceByPartialName = lambda name: None
     sys.modules["clr"] = clr_mod
+
+    # ⚠️【2026-10-26】IronPython 里 `System` 模块**是存在的**，
+    #    `System.Array[float]([...])` 用来造真正的 Double[]。
+    #    mock 必须提供它 —— 否则脚本的 mkarr() 降级成 list，
+    #    测的就不是「真实路径」了。
+    #    注意：真 IronPython 的 Array[float] 元素是 double，
+    #    mock 用 float 等价。
+    system_mod = types.ModuleType("System")
+
+    class _DoubleArray(list):
+        """代表 System.Array[float]（可索引、可迭代，元素是 float）。"""
+
+        def __init__(self, vals):
+            list.__init__(self, [float(v) for v in vals])
+
+    class _ArrayGeneric(object):
+        """代表 System.Array[T] 这个泛型类型 —— 可被下标取值后调用。"""
+
+        def __getitem__(self, key):
+            if key is float:
+                return _DoubleArray
+            raise KeyError(key)
+
+    system_mod.Array = _ArrayGeneric()
+    system_mod.Double = float
+    sys.modules["System"] = system_mod
 
     robot = _Part("IRB 2600-12/1.85", "IRB 2600-12/1.85")
     mgr = _RobotManager()
@@ -174,6 +305,12 @@ def _install_mocks():
     workpiece._props["IsGrasp"] = True
     workpiece.Parent = station
     tool.Parent = robot
+
+    # ⚠️ 末端挂载点：真实环境里 Tool_1~Tool_16 的世界坐标**全都相同**
+    #    （探针3 实测），说明它们没挂到机器人末端。
+    #    官方认定的当前工具用 GetCurrentTool 返回 —— mock 给 Tool_1。
+    _RobotUtil._tool = tool
+    _RobotUtil._base = _Part("Base_1", "IRB 2600-12/1.85::Base_1")
 
     for i in range(1, 7):
         axis = _Part("Axis%d" % i, "IRB 2600-12/1.85::Axis%d" % i)
@@ -206,9 +343,17 @@ def _install_mocks():
         Common = _Common
         Simulation = types.SimpleNamespace(Simulation=_Simulation())
         Action = types.SimpleNamespace(RobotManager=_RobotManager)
+        # ⚠️【2026-10-26】新版脚本走官方 RobotUtil ⇒ mock 必须提供
+        PartUtility = types.SimpleNamespace(RobotUtil=_RobotUtil)
+
+    # ⚠️ 脚本读仿真状态走 `Lab3dCore.Lab3dSimulation.Simulation.Self`
+    #    （不是 Lab3dPart.Simulation）—— 探针3 用的就是这个路径。
+    class _Lab3dSimulation:
+        Simulation = types.SimpleNamespace(Self=_Simulation())
 
     lab3d = types.ModuleType("Lab3dCore")
     lab3d.Lab3dPart = _Lab3dPart
+    lab3d.Lab3dSimulation = _Lab3dSimulation
     sys.modules["Lab3dCore"] = lab3d
 
     return {"robot": robot, "mgr": mgr, "tool": tool,
@@ -259,13 +404,19 @@ def main():
 
     scene = _install_mocks()
     _Common.calls.clear()
+    _RobotUtil.calls.clear()
+    # ⚠️【2026-10-26】_tcp 是**类级可变状态**，上一轮的 MoveTcpTarget
+    #    会把它改掉 ⇒ 下一轮自标定的起点就变了 ⇒ 跨轮串味。
+    #    每个 runner 是独立子进程，但同一进程内若重跑脚本就会中招。
+    _RobotUtil._tcp = [994.9036, -266.5836, 1460.0, 0.0, 0.0, 0.0]
 
     from pymodbus.client import ModbusTcpClient
 
     cli = ModbusTcpClient("127.0.0.1", port=port, timeout=3)
     cli.connect()
 
-    before_calls = len(scene["mgr"].calls) + len(_Common.calls)
+    before_calls = (len(scene["mgr"].calls) + len(_Common.calls)
+                    + len(_RobotUtil.calls))
     before_parent = scene["workpiece"].Parent.PartName
 
     # ⚠️ 【2026-10-26】脚本改成**单次执行**模式（原为死循环轮询，
@@ -314,20 +465,71 @@ def main():
     check("脚本已自行退出（单次执行，不阻塞 GUI）",
           not th.is_alive(), "线程仍在运行 = 死循环回归了")
 
-    all_calls = scene["mgr"].calls + _Common.calls
+    all_calls = scene["mgr"].calls + _Common.calls + _RobotUtil.calls
     check("有驱动动作被调用", len(all_calls) > before_calls,
           "共 %d 次：%s" % (len(all_calls), "; ".join(all_calls[:8])))
-    check("执行了「移到工件位」",
-          any("DragTcpFromDragFrame" in c for c in all_calls))
-    check("执行了「抓取」（工件父节点改成 Tool_1）",
+    # ⚠️【2026-10-26】新版脚本优先走**官方 RobotUtil.MoveTcpTarget**
+    #    （自带仿真开关），失败才退回 Common.DragTcpFromDragFrame。
+    #    两条路都算「驱动到位」。
+    n_movetcp = sum(1 for c in all_calls if "MoveTcpTarget" in c)
+    n_drag = sum(1 for c in all_calls if "DragTcpFromDragFrame" in c)
+    check("执行了「移到工件位」（TCP 驱动）",
+          (n_movetcp + n_drag) >= 1,
+          "MoveTcpTarget %d 次 / DragTcpFromDragFrame %d 次" % (n_movetcp, n_drag))
+    check("执行了「抓取」（工件父节点改成末端挂载点）",
           any("SetParent" in c for c in scene["workpiece"].calls),
           "; ".join(scene["workpiece"].calls))
-    check("执行了「移到工位」",
-          sum(1 for c in all_calls if "DragTcpFromDragFrame" in c) >= 2,
-          "笛卡尔驱动 %d 次"
-          % sum(1 for c in all_calls if "DragTcpFromDragFrame" in c))
+    check("执行了「移到工位」（TCP 驱动 >= 2 次）",
+          (n_movetcp + n_drag) >= 2,
+          "MoveTcpTarget %d 次 / DragTcpFromDragFrame %d 次" % (n_movetcp, n_drag))
     check("执行了「回原点」（关节驱动）",
-          any("ReachJoints" in c or "MoveTo" in c for c in all_calls))
+          any("ReachJoints" in c or "MoveTo" in c or "MoveJoints" in c
+              for c in all_calls))
+
+    # ⚠️★【2026-10-26 新增】**目标坐标必须落在基座系的正确数值上**。
+    #    这是防「坐标系搞错」的最后一道闸：
+    #    · 若脚本误用**世界系**坐标 → 值会是 (-703.54, 1354.02, …)
+    #    · 若脚本误把毫米当米（除 1000）→ 值会是 (-0.387, 1.354, …)
+    #    · 正确值（基座系、毫米）= (-387.1412, 1354.0158, 0)
+    #    mock 的 MoveTcpTarget 记录了完整目标数组 ⇒ 可直接核对。
+    #    ⚠️ 之前「最大关节变化 = 0.000 度」是**假信号**
+    #       （mock 的 TCP 驱动不改关节角），不能拿它当闭环证据。
+    tcp_targets = []
+    for c in _RobotUtil.calls:
+        if c.startswith("MoveTcpTarget ["):
+            body = c[c.index("[") + 1:c.rindex("]")]
+            try:
+                tcp_targets.append([float(x) for x in body.split(",")])
+            except ValueError:
+                pass
+    check("调用了 MoveTcpTarget（官方 RobotUtil 路径）",
+          len(tcp_targets) > 0,
+          "共 %d 次" % len(tcp_targets))
+
+    if tcp_targets:
+        # 第一个 TCP 目标应是「工件上方」= (-387.1412, 1354.0158, 250)
+        t0 = tcp_targets[0]
+        want0 = [-387.1412, 1354.0158, 250.0]
+        ok0 = (len(t0) >= 3
+               and abs(t0[0] - want0[0]) < 0.5
+               and abs(t0[1] - want0[1]) < 0.5
+               and abs(t0[2] - want0[2]) < 0.5)
+        check("首个 TCP 目标 = 工件上方（基座系/毫米）",
+              ok0, "实际 %s 期望 %s" % (t0[:3], want0))
+        check("TCP 目标是**毫米量级**（不是米）",
+              max(abs(t0[0]), abs(t0[1])) > 50.0,
+              "max|x,y| = %.3f —— 若 <50 说明被误除 1000 了"
+              % max(abs(t0[0]), abs(t0[1])))
+
+        # 最后一个 TCP 目标应是「工位放置位」= (933.8835, 0, 30)
+        tl = tcp_targets[-1]
+        wantl = [933.8835, 0.0, 30.0]
+        okl = (len(tl) >= 3
+               and abs(tl[0] - wantl[0]) < 0.5
+               and abs(tl[1] - wantl[1]) < 0.5
+               and abs(tl[2] - wantl[2]) < 0.5)
+        check("末个 TCP 目标 = 工位放置位（基座系/毫米）",
+              okl, "实际 %s 期望 %s" % (tl[:3], wantl))
 
     after_parent = scene["workpiece"].Parent.PartName
     check("工件父节点已复原（放下成功）", after_parent == before_parent,

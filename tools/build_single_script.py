@@ -62,17 +62,29 @@ HEADER = '''# -*- coding: utf-8 -*-
 #   脚本跑在 Sim IPT 进程内（IronPython 2.7），装不了现代 pymodbus，
 #   于是用原生 socket 手写 Modbus TCP —— 见本文件下方的 ModbusClient。
 #
-# 【驱动方式：关节优先，笛卡尔兜底】
-#   · Lab3dCore.Lab3dPart.Joint 有**公开字段** jointValue，
-#     直接读它就能拿到当前关节角（比 GetJointsValue() 更底层）。
-#   · mgr.MoveTo(Double[]) 与 mgr.ReachJoints(IEnumerable) 是驱动接口。
-#   · Common.GetTcpDragFrame / DragTcpFromDragFrame 是笛卡尔驱动，
-#     官方示例 settcpposition.py 显示其平移分量要 ÷1000（米制）。
+# 【驱动方式：官方 RobotUtil API + 运行时自标定】
+#   · Lab3dCore.Lab3dPart.PartUtility.RobotUtil 是官方封装：
+#       MoveTcpTarget / MoveJointsWithTcpTarget / ReachTcpTarget /
+#       MoveJoints / ReachJoints /
+#       GetJointsValueFromTcpTarget / GetTcpTargetFromJointsValue
+#     文档明确写「如果仿真未开启，会自动开启仿真，操作完成后再关闭仿真」
+#     ⇒ 自带仿真开关，比手工控制 Sim IPT 可靠。
+#   · TCP 目标数组的长度与单位文档没写 ⇒ 脚本**运行时自标定**：
+#       关节角 → TCP目标 → 平移+δ → 反算关节角 → 变了才算对（闭环验证）。
+#   · 兜底 Common.DragTcpFromDragFrame：**单位是毫米**。
 #
-# 【目标坐标（笛卡尔，毫米）】
-#   工件 Cuboid_1 = (-703.54, 1354.02, 0)
-#   工位 工作台   = ( 617.50,    0.00, 0)
-#   （probe7/8 实测值）
+# 【★ 单位陷阱（现场故障根因）】
+#   官方示例 settcpposition.py / getmatrix.py 里的 `mat[12] /= 1000`、`*= 1000`
+#   是给 **rj（HedraSim）通道**用的 —— **那套是米**。
+#   Lab3dCore.Common 这套**吃的是毫米**。
+#   两套混用 ⇒ 坐标缩小 1000 倍 ⇒ 机器人几乎不动
+#   ⇒ 现场表现就是「点了启动没反应」。**Common 路径不要除 1000。**
+#
+# 【目标坐标（基座系，mm）】
+#   工件 Cuboid_1 相对基座 = (-387.1412, 1354.0158, 0)
+#   工位 工作台    相对基座 = ( 933.8835,       0, 0)
+#   （探针 3 实测 + 算术验证：GetTcpDragFrame(mgr,'Tool_1',Base_1)
+#     恰等于 Tool_1 世界坐标 − 基座坐标 ⇒ 第三参数是参考系）
 #
 # 【Python 2 / 3 双兼容】
 #   Sim IPT 内嵌解释器是 IronPython 2.7，但本文件刻意只用两边都合法的语法

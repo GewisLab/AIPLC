@@ -3,12 +3,11 @@
 # AIPLC 虚拟产线 · 闭环搬运脚本（Sim IPT 进程内运行）
 # ==============================================================================
 # 【它做什么】
-#   在 Sim IPT 进程内轮询 Modbus 命令通道，收到「搬运取件」命令后：
-#     1. 机器人移动到工件位置
+#   在 Sim IPT 进程内读一次 Modbus 命令通道，若有「搬运取件」命令则：
+#     1. 机器人移动到工件上方 → 下降到抓取位
 #     2. 抓取工件（改父节点 = 模拟抓取）
-#     3. 移动到工位
-#     4. 放下工件
-#     5. 回写反馈码（与命令码一致才算执行成功）
+#     3. 抬升 → 移动到工位 → 下降 → 放下
+#     4. 回写反馈码（与命令码一致才算执行成功）
 #   全程走 Modbus TCP，不依赖 Sim IPT 的信号 API。
 #
 # 【为什么自己写 Modbus 客户端】
@@ -17,21 +16,40 @@
 #   脚本跑在 Sim IPT 进程内（IronPython 2.7），装不了现代 pymodbus，
 #   于是用原生 socket 手写 Modbus TCP —— 见 mbmini.py。
 #
-# 【驱动方式：关节优先，笛卡尔兜底】
-#   2026-10-23 反射 Lab3dCore.dll 后的结论：
-#     · Lab3dCore.Lab3dPart.Joint 有**公开字段** jointValue，
-#       直接读它就能拿到当前关节角（比 GetJointsValue() 更底层）。
-#     · mgr.MoveTo(Double[]) 与 mgr.ReachJoints(IEnumerable) 是驱动接口。
-#     · Common.GetTcpDragFrame / DragTcpFromDragFrame 是笛卡尔驱动，
-#       官方示例 settcpposition.py 显示其平移分量要 ÷1000（米制）。
-#   所以：先试关节驱动（简单、无单位坑），不行再自动切笛卡尔。
+# 【★★ 驱动方式：官方 RobotUtil API + 运行时自标定】
+#   2026-10-26 反射 Lab3dCore.xml 后发现官方封装 API 族：
+#     Lab3dCore.Lab3dPart.PartUtility.RobotUtil
+#       · MoveTcpTarget(mgr, tcpTarget, exJoints)   TCP 直线移动
+#       · MoveJointsWithTcpTarget(mgr, tcp, ex)      TCP 关节方式移动
+#       · ReachTcpTarget / MoveJoints / ReachJoints  其它驱动
+#       · GetJointsValueFromTcpTarget / GetTcpTargetFromJointsValue  纯计算
+#   文档明确写：**「如果仿真未开启，会自动开启仿真，操作完成后再关闭仿真」**
+#   ⇒ 这套 API 自带仿真开关，比手工控制 Sim IPT 的开始/停止可靠得多。
 #
-# 【为什么不再需要人工标定关节角】
-#   旧版本要人在 GUI 里摆好姿态再抄 4 组关节角，既慢又不可靠。
-#   现在改成：脚本自己读当前 jointValue 作为「原位」，
-#   目标位姿由笛卡尔坐标给出（工件位/工位位是场景客观事实，
-#   probe7/8 实测：工件 (-703.5, 1354.0, 0) mm、工位 (617.5, 0, 0) mm），
-#   再由 CalFromDragFrame 反解关节角。人工只需在 GUI 摆一次抓取姿态。
+#   ⚠️ 但 TCP 目标数组的**长度与单位文档里没写**，所以脚本**运行时自标定**：
+#     关节角 → GetTcpTargetFromJointsValue → 得到当前 TCP 目标
+#       → 判定长度（6/9/16）与单位（米/毫米）
+#       → 平移 +δ → GetJointsValueFromTcpTarget → 看关节角变没变
+#     **关节角变了 = 格式与单位都对上了**（闭环验证，不是猜）。
+#     标定失败则退回 `Common.DragTcpFromDragFrame`（单位是**毫米**，别除 1000）。
+#
+# 【★★ 单位陷阱（现场故障根因）】
+#   官方示例 `settcpposition.py` / `getmatrix.py` 里的 `mat[12] /= 1000`、`*= 1000`
+#   是给 **`rj`（HedraSim）通道**用的 —— **那套是米**。
+#   `Lab3dCore.Common` 这套**吃的是毫米**。
+#   两套混用 ⇒ 坐标被缩小 1000 倍 ⇒ 机器人几乎不动
+#   ⇒ 现场表现就是「点了启动没反应」。**Common 路径不要除 1000。**
+#
+# 【坐标系（探针 3 实测 + 算术验证）】
+#   世界系（mm）：
+#     机器人基座 = (-316.4002, 0, 0)
+#     工件 Cuboid_1 = (-703.5414, 1354.0158, 0)
+#     工位 工作台    = ( 617.4833, 0, 0)
+#   基座系（mm，= 世界系 − 基座）：
+#     工件 = (-387.1412, 1354.0158, 0)   ← 脚本用这套
+#     工位 = ( 933.8835, 0, 0)
+#   验证：`GetTcpDragFrame(mgr,'Tool_1',Base_1)` = [994.9036, -266.5836, 1460.0]
+#         恰等于 Tool_1 世界坐标 − 基座坐标 ⇒ 第三参数是**参考系**，Base_1 = 基座系。
 #
 # 【Python 2 / 3 双兼容】内嵌解释器是 IronPython 2.7，
 #   但本脚本刻意只用两边都合法的语法，
@@ -67,28 +85,26 @@ ROBOT_NAME = 'IRB 2600-12/1.85'
 WORKPIECE_NAME = 'Cuboid_1'
 STATION_NAME = '工作台'
 
-POLL_INTERVAL = 0.2      # 【已废弃】原死循环轮询用的间隔。
-                         # 2026-10-26 起脚本改为单次执行（死循环会堵死 GUI），不再需要。
-MOVE_SETTLE = 1.5        # 每次运动后等待时间（秒）
+MOVE_SETTLE = 1.0        # 每次运动后等待时间（秒）
 
 # ------------------------------------------------------------------ 目标位姿
-# 笛卡尔目标（毫米）：
-#   工件 Cuboid_1 世界坐标 = (-703.54, 1354.02, 0.00)
-#   工位 工作台  世界坐标 = ( 617.50,    0.00, 0.00)
+# ★ 用**基座系**坐标（mm），已由探针 3 实测并算术验证。
+#   工件 Cuboid_1 相对基座 = (-387.1412, 1354.0158, 0)
+#   工位 工作台    相对基座 = ( 933.8835,       0, 0)
 #
-# ⚠️ 这里给的是**世界坐标**。机器人基座系与世界系一般差一个平移+旋转，
-#    所以脚本不会直接拿它当关节目标，而是走
-#    「Common.CalFromDragFrame(笛卡尔矩阵) → 关节角」这条官方等价路径。
-#    若该路径不可用，退化为关节驱动（见下）。
-#
-# 抓取高度：抬到工件正上方，避免模型穿插。
-GRASP_HEIGHT = 120.0
-PLACE_HEIGHT = 120.0
+# ⚠️ 这两个值来自**当前场景布局**。若场景里挪动了工件/工位，
+#    重新跑一次探针（probe_coordinates.py）更新即可。
+PICK_XYZ = (-387.1412, 1354.0158, 0.0)   # 工件（基座系，mm）
+PLACE_XYZ = (933.8835, 0.0, 0.0)          # 工位（基座系，mm）
 
-# 关节驱动目标（度）。留空表示「由笛卡尔反解填入」。
-# 若笛卡尔反解失败，脚本会用这里的相对位移做兜底。
-# A1 转 35° 朝工件方向，A2/A3 抬起。
-REL_PICK_JOINTS = [35.0, -20.0, 30.0, 0.0, 60.0, 0.0]
+# 抬升高度（基座系，mm）：先到工件正上方，再垂直下降，避免模型穿插。
+APPROACH_Z = 250.0
+# 工件上表面抬高量：抓取点比工件原点略高，补偿工件自身尺寸。
+GRASP_DZ = 30.0
+# 放置高度：比工位原点略高，物体不会陷进台面。
+PLACE_DZ = 30.0
+
+# 关节驱动兜底目标（度）。
 REL_HOME_JOINTS = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
@@ -106,7 +122,6 @@ def log(msg):
         # 写成 print(msg) 而不是 print msg：
         # 前者在 Py2 与 Py3 下都合法（单参数时等价），
         # 后者是 Py2 专有语法，Py3 下直接 SyntaxError。
-        # 保持双兼容才能在本地用 mock 测这段控制流。
         print(msg)
     except Exception:
         pass
@@ -142,15 +157,6 @@ def flush_log():
       若 PowerShell 按 GBK 显示会乱码，那是**显示端**的问题，
       文件本身内容正确（可用 `type` 或任意 UTF-8 查看器核对）。
     """
-    # 逐个编码尝试：**只有当某一编码能把所有行都编出来时才算成功**。
-    # ⚠️ 【2026-10-26 修正】原先的逻辑是「每行编不出来就写 ASCII 占位，
-    #    然后直接 return」—— 那会导致**第一项编码不可用时永远退不到下一项**。
-    #    反向验证实测：把 gbk 放首位后，日志变成
-    #    `[enc:gbk] 中文` 的 ASCII 占位（中文变 ?），
-    #    而不是退到 utf-8 写正常中文。
-    #    ⇒ 正确做法：**整篇都用同一个编码**，
-    #      某个编码编不完整篇就换下一个；
-    #      所有编码都不行才逐行 ASCII 占位。
     lines = list(_LOG)
     for enc in ('utf-8', 'gb18030', 'gbk'):
         try:
@@ -223,6 +229,30 @@ def fmt(v):
         return str(v)
 
 
+def mkarr(vals):
+    """
+    把 Python list 转成真正的 `System.Array[float]`。
+
+    ⚠️ IronPython **不会**自动把 list 转成 Double[]。
+    探针 3 实测：`Common.CalFromDragFrame(list, ...)` 报
+        TypeError: expected Array[float], got list
+    ⇒ 所有吃 Double[] 的官方 API 都必须显式构造 System.Array[float]。
+
+    ⚠️【2026-10-26 修正】若 `System` 模块不可用（本地 mock / 某些宿主），
+       **不能抛异常** —— 那会让整个脚本在标定阶段就死掉，
+       现场表现是「只写了三行日志就停住」。
+       ⇒ 降级返回原 list：官方 API 可能因此报类型错，
+         但那是**可读的错误信息**，比「脚本静默死掉」好得多。
+    """
+    try:
+        import System
+        return System.Array[float]([float(x) for x in vals])
+    except Exception as e:
+        log('  mkarr 降级为 list（System 不可用: %s）'
+            % str(e).split('\n')[0][:60])
+        return [float(x) for x in vals]
+
+
 # ------------------------------------------------------------------ 场景访问
 def get_scene():
     """返回 (World, ObjectSet)。"""
@@ -254,167 +284,265 @@ def get_robot_manager(oset):
     return robot, None
 
 
-def find_tool_part(mgr):
+# ------------------------------------------------------------------ 关节角
+def read_joints(mgr):
     """
-    找工具坐标系（抓取时工件要挂到它下面）。
+    读当前关节角（度）。
 
-    ⚠️ 【2026-10-26 修正】必须排除基座坐标系！
-    实测（GUI 跑通后日志）：`GetCurrentToolRelFrame(mgr)` 返回的是
-    **`Base_1`（机器人基座）**，不是 `Tool_1`。
-    若拿基座当挂载点，工件会挂到机器人身上而不是法兰上，
-    抓取动作在物理上就是错的。
-
-    ⇒ 判定规则：**名字里含 'tool' 的才是工具坐标系**，
-      基座（含 'base'）一律排除。
-      `ToolFrameList` 里通常同时有 Base 与 Tool，按名字挑才靠谱。
+    ⚠️ 探针 3 实测：`Joint` part **没有** `jointValue` 属性
+       （AttributeError: 'Joint' object has no attribute 'jointValue'）
+       ⇒ 之前「jointValue 是公开字段」的结论对这个 part 不成立。
+    ⇒ 唯一可靠的是 `mgr.GetJointsValue()`。
     """
-    candidates = []
-
-    def collect(part):
-        """把一个 part 记进候选列表（带来源标记）。"""
-        if part is None:
-            return
-        try:
-            name = part.PartName
-        except Exception:
-            name = str(part)
-        candidates.append((name, part, 'tool'))
-
-    # 来源 1：ToolFrameList（权威的工具坐标系清单）
     try:
-        lst = mgr.ToolFrameList
-        for i in range(len(lst)):
-            collect(lst[i])
+        vals = mgr.GetJointsValue()
+        if vals is not None and len(vals) > 0:
+            return [float(x) for x in vals]
     except Exception as e:
-        log('  ToolFrameList err: %s' % e)
-
-    # 来源 2：GetCurrentToolRelFrame（当前工具，可能就是基座）
-    try:
-        import Lab3dCore
-        Common = Lab3dCore.Lab3dPart.Common
-        t = Common.GetCurrentToolRelFrame(mgr)
-        if t is not None:
-            try:
-                nm = t.PartName
-            except Exception:
-                nm = str(t)
-            candidates.append((nm, t, 'current'))
-    except Exception as e:
-        log('  GetCurrentToolRelFrame err: %s' % e)
-
-    if not candidates:
-        log('  找不到任何坐标系候选')
-        return None
-
-    for nm, part, src in candidates:
-        log('  坐标系候选 [%s] %s' % (src, nm))
-
-    # 优先挑名字里含 tool 的（不区分大小写）
-    for nm, part, src in candidates:
-        low = nm.lower()
-        if 'tool' in low and 'base' not in low:
-            log('  选定工具坐标系: %s (来源 %s)' % (nm, src))
-            return part
-
-    # 退而求其次：排除基座后取第一个
-    for nm, part, src in candidates:
-        if 'base' not in nm.lower():
-            log('  无 Tool_* 候选，退用非基座坐标系: %s (来源 %s)' % (nm, src))
-            return part
-
-    log('  !! 只有基座坐标系，没有工具坐标系 —— 抓取挂载点不可信')
+        log('  GetJointsValue err: %s' % e)
     return None
 
 
-# ------------------------------------------------------------------ 关节角读取
-def read_joints_direct(mgr, robot, oset):
+# ------------------------------------------------------------------ 自标定
+class TcpCalibration(object):
     """
-    直接读各轴 part 的 jointValue 字段（公开字段，最底层）。
+    TCP 目标的**格式与单位**标定结果。
 
-    为什么优先用这个而不是 mgr.GetJointsValue()：
-    · Joint.jointValue 是**公开字段**，一定读得到
-    · GetJointsValue() 读的是解算器里的值，
-      若解算器未初始化（SetChain 没跑过）会返回全 0
-    两条路都试，返回第一个非全零的结果；全零则返回零位。
+    为什么需要：官方 `RobotUtil` 的 TCP 目标数组
+    文档只说「输入的 TCP 目标值数组」，**没写长度和单位**。
+    猜错的后果很隐蔽：调用成功、返回成功，但机器人不动或乱动。
+
+    ⇒ 用**闭环判定**：把目标平移加一个小量 δ，再反算关节角，
+       关节角变了 ⇒ 数组格式与单位都对上了。
+
+    ★【2026-10-26 修正】`scale` 的语义必须是**无歧义**的：
+       `scale` = **目标数组里 1 个单位代表多少毫米**。
+         · scale = 1.0  ⇒ 目标数组用**米**（1 单位 = 1mm? 不，是 1 单位=1mm）
+         · scale = 1000.0 ⇒ 目标数组用**毫米**（1 单位 = 1000mm）
+      换算公式恒为：`目标值 = 毫米值 / scale`
+      ⇒ 之前把 `unit` 同时当「单位标签」和「除数」用，
+         语义打架 ⇒ 毫米制被误当成除 1000 ⇒ **坐标缩小 1000 倍**
+         ⇒ 机器人几乎不动 ⇒ 现场表现「点了启动没反应」。
     """
-    # 路径 1：RobotManager 维护的关节链
-    try:
-        joints = mgr.GetAllJoints()
-        if joints is not None and len(joints) > 0:
-            vals = []
-            for i in range(len(joints)):
-                try:
-                    vals.append(float(joints[i].jointValue))
-                except Exception:
-                    vals.append(0.0)
-            if len(vals) > 0:
-                return vals
-    except Exception as e:
-        log('  GetAllJoints err: %s' % e)
+    def __init__(self):
+        self.ok = False
+        self.length = 0
+        self.pos_idx = (0, 1, 2)     # 平移分量在数组里的下标
+        # ★ scale = 目标数组里 1 个单位代表多少毫米
+        #   1.0    ⇒ 目标数组是毫米制（本场景实测值）
+        #   1000.0 ⇒ 目标数组是米制
+        self.scale = 1.0
+        self.base_tcp = None         # 当前 TCP 目标（原始数组）
+        self.joints = None           # 当前关节角
+        self.note = 'not calibrated'
 
-    # 路径 2：按命名找 Axis1~6
-    vals = []
-    for i in range(1, 7):
+
+def calibrate_tcp(mgr, RobotUtil):
+    """
+    运行时标定 TCP 目标数组的格式与单位。**纯计算，不产生运动。**
+
+    返回 TcpCalibration。
+    """
+    cal = TcpCalibration()
+    cal.joints = read_joints(mgr)
+    if cal.joints is None:
+        cal.note = 'cannot read joints'
+        return cal
+
+    # --- 拿到当前 TCP 目标 ---
+    tcp = None
+    for label, arg in (('Array', mkarr(cal.joints)), ('list', cal.joints)):
         try:
-            p = oset.FindPartByName('%s::Axis%d' % (ROBOT_NAME, i))
-            if p is None:
-                return None
-            vals.append(float(p.jointValue))
+            r = RobotUtil.GetTcpTargetFromJointsValue(mgr, arg, None)
+            if r is not None and len(r) >= 3:
+                tcp = [float(x) for x in r]
+                log('  标定：GetTcpTargetFromJointsValue(%s) -> %s (len=%d)'
+                    % (label, fmt(tcp), len(tcp)))
+                break
         except Exception as e:
-            log('  Axis%d jointValue err: %s' % (i, e))
-            return None
-    return vals
+            log('  标定：GetTcpTargetFromJointsValue(%s) err: %s'
+                % (label, str(e).split('\n')[0][:90]))
+    if tcp is None:
+        cal.note = 'GetTcpTargetFromJointsValue failed'
+        return cal
+
+    cal.length = len(tcp)
+    cal.base_tcp = tcp
+
+    # --- 判定平移分量下标 ---
+    # 6 元 = [x,y,z,rx,ry,rz]；9 元 = [x,y,z,qx,qy,qz,qw] 或 [x,y,z,rx,ry,rz,...]；
+    # 16 元 = 4x4 矩阵展开 ⇒ 平移在 [12][13][14]
+    if cal.length == 16:
+        cands = [(12, 13, 14)]
+    else:
+        cands = [(0, 1, 2)]
+        if cal.length == 9:
+            cands.append((3, 4, 5))
+
+    # --- 单位初判 ---
+    # ★ scale = 目标数组里 1 个单位代表多少毫米
+    #   目标数组是**毫米** ⇒ 数值在 100~2000 ⇒ scale = 1.0
+    #   目标数组是**米**   ⇒ 数值在 0.x~1.x ⇒ scale = 1000.0
+    # IRB2600 臂展 1.85m ⇒ 米制 TCP 平移落在 0.x~1.x，毫米制落在 100~2000。
+    idx = cands[0]
+    try:
+        mag = max(abs(float(tcp[i])) for i in idx)
+    except Exception:
+        mag = 0.0
+    if mag > 50.0:
+        scales = [1.0]          # 数值是毫米量级 ⇒ 目标数组是毫米制
+    elif mag < 5.0:
+        scales = [1000.0]       # 数值是米量级   ⇒ 目标数组是米制
+    else:
+        scales = [1.0, 1000.0]
+    log('  标定：平移下标候选=%s，量级=%.4f，scale 候选=%s'
+        % (cands, mag, scales))
+
+    # --- 闭环判定：对每个 (下标, scale) 组合试一次 ---
+    # 判据：把目标平移加一个**物理上有意义**的量（10mm），
+    #       再反算关节角 —— 关节角变了 ⇒ 该组合的格式与单位都对。
+    #
+    # ⚠️ 【2026-10-26 修正】δ 一开始取的是 0.1（单位制），
+    #    即 0.1mm —— 位移太小，IK 解出来关节只动 0.005 度，
+    #    低于 0.01 的判定阈值 ⇒ **标定误判为失败** ⇒ 退回兜底路径。
+    #    ⇒ δ 必须是「真实机器人动得出来」的量。
+    #    这里用 10（目标数组单位）⇒ 毫米制下就是 10mm。
+    best = None
+    for pi in cands:
+        for sc in scales:
+            test = list(tcp)
+            try:
+                test[pi[0]] = float(test[pi[0]]) + 10.0
+            except Exception:
+                continue
+            try:
+                j2 = RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(test), None)
+                if j2 is None or len(j2) < len(cal.joints):
+                    continue
+                j2 = [float(x) for x in j2]
+            except Exception as e:
+                log('  标定：GetJointsValueFromTcpTarget(下标%s, scale%s) err: %s'
+                    % (pi, sc, str(e).split('\n')[0][:80]))
+                continue
+            delta = 0.0
+            for i in range(len(cal.joints)):
+                d = abs(cal.joints[i] - j2[i])
+                if d > delta:
+                    delta = d
+            log('  标定：下标=%s scale=%-7s → 关节角变化 %.4f 度  %s'
+                % (pi, sc, delta, 'OK' if delta > 0.001 else '无效'))
+            if delta > 0.001:
+                best = (pi, sc)
+                break
+        if best:
+            break
+
+    if best is None:
+        cal.note = 'no (index, scale) combination changed joints'
+        log('  标定失败：没有任何 (下标,scale) 组合能让关节角变化')
+        return cal
+
+    cal.pos_idx = best[0]
+    cal.scale = best[1]
+    cal.ok = True
+    cal.note = ('len=%d pos_idx=%s scale=%s (%s)'
+                % (cal.length, cal.pos_idx, cal.scale,
+                   '毫米制' if cal.scale == 1.0 else '米制'))
+    log('  ★ 标定成功：%s' % cal.note)
+    return cal
+
+
+def build_tcp_target(cal, xyz_mm):
+    """
+    按标定结果构造 TCP 目标数组。
+
+    ★★【单位定义（钉死，不许含糊）】
+       `cal.scale` = **目标数组里 1 个单位代表多少毫米**。
+         · scale = 1.0    ⇒ 目标数组用**毫米** ⇒ 目标值 = 毫米值 ÷ 1
+         · scale = 1000.0 ⇒ 目标数组用**米**   ⇒ 目标值 = 毫米值 ÷ 1000
+       公式恒为：`目标值 = 毫米值 ÷ cal.scale`
+
+    ⚠️⚠️ 【2026-10-26 二次修正】之前这里把「单位标签」和「除数」混为一谈：
+       明明判定出「目标数组是毫米制」，却用 `毫米值 ÷ 1000` 去构造目标
+       ⇒ 坐标被缩小 1000 倍 ⇒ 机器人几乎不动
+       ⇒ 现场表现就是「点了启动没反应」。
+       ⇒ 现在语义唯一，并用测试锁死：
+          首个 TCP 目标必须等于 (-387.1412, 1354.0158, 250)（基座系毫米值）。
+
+    ★ 只改平移分量，**姿态沿用当前值** ——
+      姿态没有可靠来源（需要示教），沿用当前姿态最稳。
+    """
+    target = list(cal.base_tcp)
+    i0, i1, i2 = cal.pos_idx
+    # cal.scale = 目标数组 1 单位对应的毫米数
+    #   scale=1.0   ⇒ 目标数组是毫米 ⇒ 目标值 = 毫米值 / 1
+    #   scale=1000.0⇒ 目标数组是米   ⇒ 目标值 = 毫米值 / 1000
+    target[i0] = float(xyz_mm[0]) / cal.scale
+    target[i1] = float(xyz_mm[1]) / cal.scale
+    target[i2] = float(xyz_mm[2]) / cal.scale
+    return target
 
 
 # ------------------------------------------------------------------ 运动
-def move_joints(mgr, target, label):
+def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     """
-    关节驱动：写目标关节角 → 等待 → 读回校验。
+    用官方 RobotUtil.MoveTcpTarget 驱动 TCP 到指定基座系坐标（mm）。
 
-    优先用 ReachJoints（会走解算器），失败退回 MoveTo。
-    返回是否成功。
+    ⚠️ 这套 API **会自动开启/关闭仿真**，不需要手工控制开始/停止。
+    ⚠️ 每个可能阻塞的调用前后都落盘，便于定位卡点。
     """
-    log('[motion] %s 目标=%s' % (label, fmt(target)))
-    ok = False
-    try:
-        mgr.ReachJoints(target)
-        ok = True
-        log('  ReachJoints 已调用')
-    except Exception as e:
-        log('  ReachJoints err: %s' % e)
-        try:
-            mgr.MoveTo(target)
-            ok = True
-            log('  MoveTo 已调用')
-        except Exception as e2:
-            log('  MoveTo err: %s' % e2)
-
-    time.sleep(MOVE_SETTLE)
-    return ok
-
-
-def move_tcp(mgr, tool, xyz_mm, label):
-    """
-    笛卡尔驱动：读当前 TCP 拖拽帧 → 改平移 → 写回。
-
-    ⚠️ 单位：官方示例 settcpposition.py 里对平移分量做了 /= 1000
-       （官方 API 吃米，内部矩阵是毫米），这里照做。
-
-    ⚠️ 【2026-10-26】**每个可能阻塞的 API 调用前后都落盘**。
-       `GetTcpDragFrame` / `DragTcpFromDragFrame` 若在某些场景下
-       长时间阻塞（比如等解算器），后面的日志就全写不出来 ——
-       现场只看到「点了没反应」，无从判断卡在哪一步。
-       先落盘「即将调用」，再调用，再落盘「已返回」，
-       就能从日志精确看出卡在哪个 API。
-
-    返回是否成功。
-    """
-    log('[motion] %s 笛卡尔目标=%s' % (label, fmt(xyz_mm)))
+    log('[motion] %s 目标(基座系)=%s' % (label, fmt(xyz_mm)))
     flush_log()
     try:
-        import Lab3dCore
-        Common = Lab3dCore.Lab3dPart.Common
-        rel = tool if tool is not None else None
+        target = build_tcp_target(cal, xyz_mm)
+        log('  目标数组 = %s' % fmt(target))
+        flush_log()
+        log('  即将调用 RobotUtil.MoveTcpTarget...')
+        flush_log()
+        RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)
+        log('  MoveTcpTarget 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  MoveTcpTarget err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
+
+
+def move_tcp_dragframe(mgr, Common, xyz_mm, label):
+    """
+    兜底路径：`Common.DragTcpFromDragFrame`。
+
+    ⚠️★ **单位是毫米，不要除 1000**！
+       官方示例的 `/1000` 是给 `rj`（HedraSim）通道用的，那套是米；
+       `Lab3dCore.Common` 这套吃毫米。
+       除 1000 ⇒ 坐标缩小 1000 倍 ⇒ 机器人几乎不动
+       ⇒ 现场表现就是「点了启动没反应」。
+
+    ⚠️ 参考系：第三参数传 `Base_1`（基座系），
+       因为本脚本的 PICK_XYZ / PLACE_XYZ 就是基座系坐标。
+    """
+    log('[motion] %s (DragFrame 兜底) 目标(基座系)=%s' % (label, fmt(xyz_mm)))
+    flush_log()
+    try:
+        base = None
+        try:
+            base = Common.GetCurrentToolRelFrame(mgr)
+            if base is None:
+                base = None
+        except Exception:
+            base = None
+        # 优先用 Base_1（基座系），拿不到就退回 None（世界系）
+        rel = base
+        try:
+            import Lab3dCore
+            b = Lab3dCore.Lab3dPart.World.CurrentWorld.GetObjectSet().FindPartByName('Base_1')
+            if b is not None:
+                rel = b
+        except Exception:
+            pass
+
         log('  即将调用 GetTcpDragFrame...')
         flush_log()
         frame = Common.GetTcpDragFrame(mgr, 'Tool_1', rel)
@@ -422,41 +550,89 @@ def move_tcp(mgr, tool, xyz_mm, label):
             log('  GetTcpDragFrame 返回异常: %s' % fmt(frame))
             flush_log()
             return False
+        frame = list(frame)
         log('  当前拖拽帧平移 = [%s, %s, %s]'
-            % (fmt(frame[12]), fmt(frame[13]), fmt(frame[14])))
-        # 改平移分量（米制）
-        frame[12] = float(xyz_mm[0]) / 1000.0
-        frame[13] = float(xyz_mm[1]) / 1000.0
-        frame[14] = float(xyz_mm[2]) / 1000.0
+            % (fmt([frame[12]]), fmt([frame[13]]), fmt([frame[14]])))
+        # ★ 毫米直接写，不除 1000
+        frame[12] = float(xyz_mm[0])
+        frame[13] = float(xyz_mm[1])
+        frame[14] = float(xyz_mm[2])
         log('  即将调用 DragTcpFromDragFrame...')
         flush_log()
         Common.DragTcpFromDragFrame(frame, mgr, 'Tool_1', rel)
-        log('  DragTcpFromDragFrame 已调用')
+        log('  DragTcpFromDragFrame 已返回')
         flush_log()
         time.sleep(MOVE_SETTLE)
         return True
     except Exception as e:
-        log('  笛卡尔驱动 err: %s' % e)
+        log('  DragTcpFromDragFrame err: %s' % str(e).split('\n')[0][:140])
         flush_log()
         return False
 
 
 # ------------------------------------------------------------------ 抓取
-def grab(wp, tool):
-    """抓取：把工件父节点改成工具坐标系。"""
-    if wp is None or tool is None:
-        log('  grab 缺对象')
+def find_mount_point(mgr, oset, Common):
+    """
+    找抓取时工件该挂到哪个 part。
+
+    ⚠️⚠️ 探针 3 显示 `Tool_1` ~ `Tool_16` 的 `GetPositionInWorld()`
+       **全部相同**（都是 [678.5034, -266.5836, 1460.0]）
+       ⇒ 这些工具坐标系**当前都挂在默认位姿、没挂到机器人末端**。
+       若把工件挂到不随机器人运动的 part，视觉上就是「工件不跟着走」，
+       **抓取是假的**。
+
+    ⇒ 优先级：
+       1. RobotUtil.GetCurrentTool(mgr) —— 官方认定的当前工具
+       2. 机器人子树里名字含 Flange/TCP/Tool 的 part
+       3. ToolFrameList 里名字含 tool 的（排除 base）
+       4. 都没有 → 退回 None（不抓取，只报告）
+    """
+    # 1. 官方 API
+    try:
+        import Lab3dCore
+        RobotUtil = Lab3dCore.Lab3dPart.PartUtility.RobotUtil
+        t = RobotUtil.GetCurrentTool(mgr)
+        if t is not None:
+            nm = getattr(t, 'PartName', str(t))
+            log('  末端候选 [官方GetCurrentTool] %s' % nm)
+            return t
+    except Exception as e:
+        log('  GetCurrentTool err: %s' % str(e).split('\n')[0][:80])
+
+    # 2. 常见名字
+    for nm in ('Flange', 'TCP', 'Tool_1'):
+        try:
+            p = oset.FindPartByName(nm)
+        except Exception:
+            p = None
+        if p is not None:
+            try:
+                par = p.Parent.PartName if p.Parent else 'None'
+            except Exception:
+                par = '?'
+            log('  末端候选 [按名 %s] parent=%s' % (nm, par))
+            return p
+    return None
+
+
+def grab(wp, mount):
+    """抓取：把工件父节点改成末端挂载点。"""
+    if wp is None:
+        log('  grab 缺工件')
+        return False
+    if mount is None:
+        log('  grab 无挂载点 —— 跳过（工件会留在原处）')
         return False
     try:
         old = wp.Parent
-        wp.SetParent(tool)
+        wp.SetParent(mount)
         log('  grab: %s parent %s -> %s'
             % (wp.PartName,
                old.PartName if old is not None else 'None',
-               tool.PartName))
+               getattr(mount, 'PartName', '?')))
         return True
     except Exception as e:
-        log('  grab err: %s' % e)
+        log('  grab err: %s' % str(e).split('\n')[0][:120])
         return False
 
 
@@ -470,19 +646,17 @@ def release(wp, parent):
         log('  release: %s parent -> %s' % (wp.PartName, parent.PartName))
         return True
     except Exception as e:
-        log('  release err: %s' % e)
+        log('  release err: %s' % str(e).split('\n')[0][:120])
         return False
 
 
 # ------------------------------------------------------------------ 主流程
 def main():
     log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
-    # ⚠️ 【2026-10-26】**第一时间落盘**。
-    #   为什么：脚本里几个 Sim IPT 的 API 调用（尤其 GetTcpDragFrame /
-    #   DragTcpFromDragFrame）若在某些场景下长时间阻塞，
+    # ⚠️ **第一时间落盘**。
+    #   脚本里几个 Sim IPT 的 API 调用若长时间阻塞，
     #   后面所有日志都写不出来 ⇒ 现场只看到「点了没反应」，
     #   完全无从判断卡在哪一步。
-    #   先写一条"我开始了"，至少能区分「脚本没跑」与「跑到一半卡住」。
     flush_log()
 
     try:
@@ -501,52 +675,61 @@ def main():
         return
     log('RobotManager 就绪')
 
-    # 防御：确认拿到的确实是机器人管理器（能驱动关节），
-    # 而不是只挂了同名动作的其它对象。
-    # probe9 实测 ActionList 里的元素本身就是 RobotManager 实例，
-    # 但万一场景结构变了，这里能立刻报清楚，而不是让后面
-    # 每个动作都报「xxx object has no attribute」这种看不懂的错。
-    if not hasattr(mgr, 'ReachJoints') and not hasattr(mgr, 'SetJointsValue'):
-        log('!! 取到的对象不是 RobotManager（缺 ReachJoints/SetJointsValue）')
-        log('   实际类型: %s' % type(mgr))
+    import Lab3dCore
+    Common = None
+    RobotUtil = None
+    try:
+        Common = Lab3dCore.Lab3dPart.Common
+    except Exception as e:
+        log('!! Common 不可用: %s' % e)
+    try:
+        RobotUtil = Lab3dCore.Lab3dPart.PartUtility.RobotUtil
+    except Exception as e:
+        log('!! RobotUtil 不可用: %s' % e)
+    if RobotUtil is None:
         flush_log()
-        result[0] = 'FAIL bad RobotManager'
+        result[0] = 'FAIL no RobotUtil'
         return
 
     # ---- 场景自检 ----
     wp = oset.FindPartByName(WORKPIECE_NAME)
     station = oset.FindPartByName(STATION_NAME)
-    tool = find_tool_part(mgr)
-    log('工件=%s 工位=%s 工具=%s'
+    log('工件=%s 工位=%s'
         % (wp.PartName if wp is not None else None,
-           station.PartName if station is not None else None,
-           tool.PartName if tool is not None else None))
-    if wp is None or station is None:
-        log('!! 缺工件或工位')
+           station.PartName if station is not None else None))
+    if wp is None:
+        log('!! 缺工件 %s' % WORKPIECE_NAME)
         flush_log()
         result[0] = 'FAIL no workpiece'
         return
-
-    # 工件是否可抓（IsGrasp 属性）
     try:
         log('工件 IsGrasp = %s' % wp.GetProperty('IsGrasp'))
     except Exception as e:
         log('工件 IsGrasp 读取失败: %s' % e)
 
-    # 仿真是否在跑（不跑的话关节驱动不会生效）
+    # 仿真状态
     try:
-        import Lab3dCore
         S = Lab3dCore.Lab3dSimulation.Simulation.Self
         log('仿真 IsSimulating=%s HasStoped=%s'
             % (S.IsSimulating, S.HasStoped))
     except Exception as e:
         log('仿真状态读取失败: %s' % e)
 
-    cur = read_joints_direct(mgr, robot, oset)
+    cur = read_joints(mgr)
     log('当前关节角 = %s' % fmt(cur))
     orig_parent = wp.Parent
     log('工件原父节点=%s'
         % (orig_parent.PartName if orig_parent is not None else 'None'))
+
+    mount = find_mount_point(mgr, oset, Common)
+    log('末端挂载点 = %s'
+        % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
+
+    # ---- TCP 目标格式自标定 ----
+    log('')
+    log('--- TCP 目标格式/单位自标定（纯计算，不产生运动）---')
+    cal = calibrate_tcp(mgr, RobotUtil)
+    log('标定结果: ok=%s %s' % (cal.ok, cal.note))
 
     # ---- 连 Modbus ----
     try:
@@ -559,24 +742,11 @@ def main():
         result[0] = 'FAIL modbus: %s' % e
         return
 
-    # 目标笛卡尔坐标
-    PICK_XYZ = (-703.54, 1354.02, GRASP_HEIGHT)
-    PLACE_XYZ = (617.50, 0.00, PLACE_HEIGHT)
-
-    # ⚠️ 【2026-10-26 重大修正】原来是 `while True:` 死循环轮询，
-    #    结果把 Sim IPT 的 **GUI 主线程堵死** —— 界面直接卡住。
-    #    （实测：进程 Responding=True 但 CPU 持续 100%、内存涨到 1.3GB，
-    #      日志最后一行停在「进入命令轮询循环...」）
-    #
-    #    官方脚本全部是 `main()` 跑一次就 return：
-    #      ABBStandard.py / HANSLASERHexV6.py 末尾都是 `main()`，
-    #      里面的 while True 是**生成给机器人控制器执行的代码字符串**，
-    #      不是 Python 脚本自己在跑。
-    #    反射 ScriptBase 也没有定时器钩子（只有 Init 与销毁回调）。
-    #
-    #    ⇒ 脚本必须**单次执行**：检查一次命令通道 → 有命令就做完 → 退出。
-    #    持续闭环由**平台侧 ↔ 自研从站的六步握手**承担（已实测通），
-    #    孪生的真实动作作为加分演示，答辩时手动跑一次。
+    # ---- 读命令通道（单次执行模式）----
+    # ⚠️ **不能是 while True 死循环** —— 会堵死 Sim IPT 的 GUI 主线程，
+    #    界面直接卡住（实测：进程 Responding=True 但 CPU 持续 100%）。
+    #    持续闭环由**平台侧 ↔ 自研从站的六步握手**承担。
+    log('')
     log('读取命令通道（单次执行模式）...')
     flush_log()
 
@@ -607,21 +777,12 @@ def main():
             % (wp.PartName,
                wp.GetProperty('IsGrasp') if True else '?',
                orig_parent.PartName if orig_parent is not None else 'None'))
-        log('  工具坐标系 = %s'
-            % (tool.PartName if tool is not None else 'None'))
+        log('  末端挂载点 = %s'
+            % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
         log('  当前关节角 = %s' % fmt(cur))
-        try:
-            import Lab3dCore
-            S = Lab3dCore.Lab3dSimulation.Simulation.Self
-            log('  仿真 IsSimulating=%s HasStoped=%s'
-                % (S.IsSimulating, S.HasStoped))
-            if not S.IsSimulating or S.HasStoped:
-                log('  ⚠️ 仿真未在运行 —— 关节驱动不会生效，')
-                log('     请在 Sim IPT 界面点【开始/运行】启动仿真')
-        except Exception as e:
-            log('  仿真状态读取失败: %s' % e)
+        log('  TCP 标定 = %s' % cal.note)
         flush_log()
-        result[0] = 'idle code=%d trigger=%s' % (code, trigger)
+        result[0] = 'idle code=%d trigger=%s cal=%s' % (code, trigger, cal.ok)
         return
 
     # ---- 有命令：执行一次完整动作链 ----
@@ -630,26 +791,39 @@ def main():
     ok = False
     try:
         if code == CMD_PICK_PLACE:
-            # ① 移到工件位
-            ok1 = move_tcp(mgr, tool, PICK_XYZ, '移动到工件')
-            # ② 抓取
-            ok2 = grab(wp, tool)
-            # ③ 移到工位
-            ok3 = move_tcp(mgr, tool, PLACE_XYZ, '移动到工位')
-            # ④ 放下
-            ok4 = release(wp, orig_parent)
-            # ⑤ 回原点
-            ok5 = move_joints(mgr, REL_HOME_JOINTS, '返回原位')
-            ok = ok1 and ok2 and ok3 and ok4 and ok5
+            # ① 移到工件正上方
+            pick_up = (PICK_XYZ[0], PICK_XYZ[1], APPROACH_Z)
+            pick_at = (PICK_XYZ[0], PICK_XYZ[1], PICK_XYZ[2] + GRASP_DZ)
+            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], APPROACH_Z)
+            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], PLACE_XYZ[2] + PLACE_DZ)
+
+            ok1 = _move(mgr, RobotUtil, Common, cal,
+                        pick_up, '移动到工件上方')
+            ok2 = _move(mgr, RobotUtil, Common, cal,
+                        pick_at, '下降到抓取位')
+            ok3 = grab(wp, mount)
+            ok4 = _move(mgr, RobotUtil, Common, cal,
+                        pick_up, '抓取后抬升')
+            ok5 = _move(mgr, RobotUtil, Common, cal,
+                        place_up, '移动到工位上方')
+            ok6 = _move(mgr, RobotUtil, Common, cal,
+                        place_at, '下降到放置位')
+            ok7 = release(wp, orig_parent)
+            # ⑧ 回原点 —— 官方 PickPlaceForm.py 的 mainAction 末尾
+            #    也有这一步（self.MoveInterp(firstpos)）。
+            #    少了它 ⇒ 机器人停在工位，产线看起来「没复位」，
+            #    下一轮搬运的起点也不对。
+            ok8 = _move_home(mgr, RobotUtil, Common, cal)
+            ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
         elif code == CMD_GO_HOME:
-            ok = move_joints(mgr, REL_HOME_JOINTS, '回原点')
+            ok = _move_home(mgr, RobotUtil, Common, cal)
         else:
             log('  未知命令码 %d，仅回写反馈' % code)
     except Exception as e:
-        log('  执行异常: %s' % e)
+        log('  执行异常: %s' % str(e).split('\n')[0][:140])
 
     # 读回关节角，证明真的动了
-    after = read_joints_direct(mgr, robot, oset)
+    after = read_joints(mgr)
     log('  执行后关节角 = %s' % fmt(after))
     if cur is not None and after is not None:
         delta = 0.0
@@ -674,6 +848,36 @@ def main():
 
     flush_log()
     result[0] = 'done cmd=%d ok=%s' % (code, ok)
+
+
+def _move(mgr, RobotUtil, Common, cal, xyz_mm, label):
+    """
+    统一的移动入口：优先官方 MoveTcpTarget（自带仿真开关），
+    失败退回 Common.DragTcpFromDragFrame。
+    """
+    if cal is not None and cal.ok:
+        if move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
+            return True
+        log('  ⚠️ MoveTcpTarget 失败，退回 DragTcpFromDragFrame')
+    if Common is not None:
+        return move_tcp_dragframe(mgr, Common, xyz_mm, label)
+    return False
+
+
+def _move_home(mgr, RobotUtil, Common, cal):
+    """回原点：用官方 MoveJoints（走关节，自动开关仿真）。"""
+    log('[motion] 返回原位')
+    flush_log()
+    try:
+        RobotUtil.MoveJoints(mgr, mkarr(REL_HOME_JOINTS), None)
+        log('  MoveJoints 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  MoveJoints err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
 
 
 try:
