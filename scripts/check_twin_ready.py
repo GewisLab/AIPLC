@@ -318,8 +318,12 @@ def check_script(c: Checker) -> None:
     else:
         c.add(False, "搬运脚本已运行（看日志）",
               f"{PICKPLACE_LOG} 不存在 —— 脚本一次都没跑成功过。\n"
-              "请在 Sim IPT 内置脚本编辑器里打开 PyCommand\\aiplc_pickplace.py "
-              "并运行（菜单 文件/保存/运行）。")
+              "⚠️ 注意：这个文件是**脚本运行时才生成**的，"
+              "没跑过就不存在（不是路径写错）。\n"
+              "在 Sim IPT 内置脚本编辑器里打开 PyCommand\\aiplc_pickplace.py "
+              "并运行（菜单 文件/保存/运行）。\n"
+              "想实时看它写到哪一步：双击 scripts\\open_pickplace_log.bat "
+              "（加 --watch 参数可实时刷新）。")
 
 
 def main() -> int:
