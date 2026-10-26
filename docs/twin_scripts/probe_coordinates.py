@@ -29,8 +29,15 @@ r"""
 【怎么用】
 在 Sim IPT 里打开本文件 → 【启动】→ 读 probe_coord.txt
 """
-import clr
 import sys
+
+# ⚠️ 【2026-10-26】`import clr` **必须放在函数里**，不能放模块顶层。
+#    原因：`clr` 是 Sim IPT 注入的模块，只在它的进程里存在。
+#    放顶层 ⇒ 模块加载就抛 ModuleNotFoundError，
+#    main() 根本没被调用 ⇒ **连 finally 的落盘保护都执行不到**，
+#    探针白跑一趟（本地实测复现过）。
+#    放进 _main_body() 后，导入失败会被外层 except 捕获，
+#    已收集的信息仍能落盘。
 
 OUT = r'D:\机器人大赛\probe_coord.txt'
 R = []
@@ -64,23 +71,84 @@ def safe(label, fn):
 
 
 def main():
+    """探针主体。**任何异常都必须在 _write() 之前被捕获**。
+
+    ⚠️ 【2026-10-26 教训】第一版没有整体 try/except，
+    结果第一行就撞上不存在的 API（GetAllModelName），
+    异常直接抛出去 ⇒ **已收集的信息全丢**，
+    只在 Sim IPT 的输出窗格里看到一行 traceback，
+    文件里什么都没有 ⇒ 白跑一趟。
+
+    ⇒ 现在整个主体包在 try/except 里，
+    出错也把**已收集到的部分**写进文件 ——
+    探针的价值就在于「哪怕只测通一半，也比什么都没有强」。
+    """
+    try:
+        _main_body()
+    except Exception as e:  # noqa: BLE001
+        rec('')
+        rec('!! PROBE ABORTED: %s: %s' % (type(e).__name__, str(e)[:200]))
+        rec('!! 上面已收集到的内容仍然有效。')
+    finally:
+        _write()
+
+
+def _main_body():
     rec('=== probe3: coordinates for pick-place ===')
     rec('')
 
+    # ⚠️ import clr 必须在这里（不能放模块顶层）—— 理由见 OUT 上方的注释
+    import clr
     clr.AddReferenceByPartialName('Lab3dCore')
     import Lab3dCore
-    Common = Lab3dCore.Lab3dPart.Common
+
+    # ⚠️ Common 取不到**不能中止整个探针** ——
+    #    它只在后面几段用到，而前面几段（基座坐标、工具坐标系、关节角）
+    #    是完全独立、且很可能成功的。
+    #    探针的价值在于「哪怕只测通一半，也比什么都没有强」。
+    try:
+        Common = Lab3dCore.Lab3dPart.Common
+    except Exception as e:
+        Common = None
+        rec('  [WARN] Lab3dPart.Common 取不到: %s' % str(e)[:80])
+        rec('         涉及 Common 的几段会跳过，其余照常')
+
+    # World 与 ObjectSet 是**必需**的 —— 没有它们读不到任何 part，
+    # 这里失败就该中止（但错误信息会写进文件，不会白跑）。
     W = Lab3dCore.Lab3dPart.World.CurrentWorld
     oset = W.GetObjectSet()
 
     rec('[1] scene objects')
-    rec('  model count = %d' % len(W.GetAllModelName()))
+    # ⚠️ 【2026-10-26 修正】原来用 `W.GetAllModelName()` ——
+    #    **这个方法不存在**（实测 AttributeError: 'World' object has no
+    #    attribute 'GetAllModelName'），害得整个探针崩在第一行、
+    #    已收集的信息全丢。反射 World 的真实方法后改用
+    #    GetChildCount() / GetChild(i) / GetAllChilds(list)。
+    try:
+        rec('  world child count = %d' % W.GetChildCount())
+        try:
+            names = []
+            allc = []
+            W.GetAllChilds(allc)
+            for p in allc:
+                try:
+                    names.append(p.PartName)
+                except Exception:
+                    pass
+            rec('  all children (%d): %s'
+                % (len(names), names[:14]))
+        except Exception as e:
+            rec('  GetAllChilds err: %s' % str(e)[:80])
+    except Exception as e:
+        rec('  child count err: %s' % str(e)[:80])
 
     robot = oset.FindPartByName(ROBOT)
     rec('  robot %s found = %s' % (ROBOT, robot is not None))
     if robot is None:
-        rec('  !! robot not found')
+        rec('  !! robot not found —— 机器人名可能变了，'
+            '下面只报工件/工位坐标')
         _write()
+        _probe_workpiece_only(oset)
         return
 
     # ---- 1. 机器人基座 ----
@@ -220,7 +288,27 @@ def main():
 
     rec('')
     rec('=== DONE ===')
-    _write()
+    # 落盘交给 main() 的 finally 统一做 —— 避免写两次
+
+
+def _probe_workpiece_only(oset):
+    """机器人找不到时的降级路径：至少把工件/工位坐标读出来。"""
+    rec('')
+    rec('[5] workpiece & station (world coords, degraded)')
+    for nm in (WORKPIECE, STATION):
+        p = oset.FindPartByName(nm)
+        rec('  --- %s ---' % nm)
+        if p is None:
+            rec('    NOT FOUND')
+            continue
+        safe('    GetPositionInWorld()',
+             lambda q=p: fmt(q.GetPositionInWorld()))
+        safe('    parent',
+             lambda q=p: q.Parent.PartName if q.Parent else 'None')
+        safe('    GetProperty(IsGrasp)',
+             lambda q=p: str(q.GetProperty('IsGrasp')))
+    rec('')
+    rec('=== DONE (degraded) ===')
 
 
 def _write():
