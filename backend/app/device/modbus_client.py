@@ -531,12 +531,66 @@ class ModbusDeviceClient:
     # ================= 内部工具 =================
 
     def _ensure_connected(self) -> bool:
-        """确保连接可用，不可用则尝试重连一次。"""
-        if self._connected:
+        """
+        确保连接可用，不可用则尝试重连一次。
+
+        ⚠️ 【2026-10-26 修复】原来只看 `self._connected` 标志位，
+        而那个标志**只在 disconnect() 里被清**。
+        socket 被对端关闭（从站重启、进程被杀、网络抖动）时，
+        标志仍是 True ⇒ 永远不重连。
+
+        实测踩过：从站被重启后，后端仍报
+        `connected=true / sample_hz=10.5 / errors=0`，
+        而 `total_samples` 死死停住 —— **看起来一切正常，
+        实际早就没在采集了**。答辩现场出现这情况等于演示数据是假的。
+
+        ⇒ 现在改成**主动探测**：标志为 True 时也要检查 socket
+          是否还活着；死了就清标志并重连。
+          pymodbus 的 client 暴露了 `connected` 属性，
+          但它在部分版本上不可靠 ⇒ 用「发一个轻量读」来实测。
+        """
+        if self._connected and self._socket_alive():
             return True
+        if self._connected:
+            # 标志是假的 —— 清掉它，让下面的 connect() 真正重建
+            logger.warning("检测到连接已失效（标志仍为 True），将重连")
+            self._connected = False
         return self.connect()
 
-    def _timed(self, method_name: str, *args, on_send=None, resolve=None, **kwargs):
+    def _socket_alive(self) -> bool:
+        """
+        轻量探测 socket 是否还活着。
+
+        为什么不看 `client.connected`：
+        pymodbus 各版本对这个属性的实现不一致（有的只看 socket 非空，
+        有的会发心跳），在「对端已关闭但本地未察觉」时仍可能返回 True。
+
+        ⇒ 用「发一个 FC03 读 1 个寄存器」实测：
+          成功说明连接真的活着；
+          失败说明 socket 已被对端关闭。
+
+        ⚠️ 【2026-10-26】走 `_timed` 而不是直接调 client，理由两条：
+        ① `_timed` 是**所有底层 I/O 的唯一出口**，
+           它在**锁内**解析 client 引用与 device_id ——
+           直接调 client 会违反「调用点不自己传 device_id」的不变量
+           （切档瞬间会用到旧站号；test_concurrency 有断言守着）。
+        ② 但探测报文**不是业务 I/O**，不能混进延迟指标
+           （`_latencies` 是「指令 ≤100ms / 回传 ≤200ms」的取值来源）
+           ⇒ 用 `record_latency=False` 关掉记录。
+
+        探测只读 1 个寄存器、1 个报文，开销可忽略
+        （采集循环里每帧多一次往返，约 0.1ms）。
+        """
+        try:
+            self._timed('read_holding_registers',
+                        address=0, count=1, device_id=None,
+                        record_latency=False)
+            return True
+        except Exception:
+            return False
+
+    def _timed(self, method_name: str, *args, on_send=None, resolve=None,
+               record_latency=True, **kwargs):
         """
         执行一次 Modbus 操作并记录耗时。
 
@@ -620,8 +674,16 @@ class ModbusDeviceClient:
 
         这样地址、站号、客户端引用三者**同源同刻**，
         不会再出现「旧地址写新连接」。
+
+        【2026-10-26 新增 keyword-only 参数 record_latency】
+        默认 True（照旧记录耗时）。
+        置 False 时**不写 `_latencies`** ——
+        用于「连接存活探测」这类**非业务 I/O** 的报文：
+        `_latencies` 是「指令下发 ≤100ms / 状态回传 ≤200ms」的取值来源，
+        把探测报文混进去会让指标失真。
         """
         t0 = None
+        record = record_latency
         try:
             # 持锁执行底层调用：同一时刻只允许一个线程碰这个 socket。
             # 锁是 RLock，所以 connect() 等内部再调用 _timed 也不会自死锁。
@@ -658,11 +720,12 @@ class ModbusDeviceClient:
             if t0 is None:
                 # 进锁前就出错了（getattr 失败等），没有有效的计时起点
                 t0 = time.perf_counter()
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            self._latencies.append(elapsed_ms)
-            # 只保留最近 200 条，防止内存无限增长
-            if len(self._latencies) > 200:
-                self._latencies = self._latencies[-200:]
+            if record:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                self._latencies.append(elapsed_ms)
+                # 只保留最近 200 条，防止内存无限增长
+                if len(self._latencies) > 200:
+                    self._latencies = self._latencies[-200:]
 
         # 异常响应也算一次操作，要记录成功/失败
         if result is not None and hasattr(result, "isError") and result.isError():

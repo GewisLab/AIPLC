@@ -465,6 +465,50 @@ class DataService:
                 self._broadcast(frame)
                 logger.warning("采集失败（第 %d 次）: %s", self._errors, e)
 
+            except Exception as e:  # noqa: BLE001
+                # ⚠️ 【2026-10-26 新增】**兜底异常处理**。
+                #
+                # 【为什么必须有】
+                # 原来只有 `except ModbusError`。任何**非** ModbusError 的
+                # 异常（TypeError / AttributeError / KeyError / 甚至
+                # 诊断算法里的算术异常）都会**直接终止整个采集线程** ——
+                # 而且死得**极其静默**：
+                #   · `_thread_alive` 仍是 True → 再调 start() 也不会重启
+                #   · `connected` 仍是 True → 页面显示"已连接"
+                #   · `sample_hz` 停在最后一次的值 → 指标看起来完全正常
+                #   · `total_samples` 冻结，但没人会去核对它
+                #
+                # 实测踩过：从站被重启（socket 断）后，
+                # 后端仍报 connected=true / sample_hz=10.5 / errors=0，
+                # 而 `total_samples` 死死停在 5117 不动 ——
+                # **看起来一切正常，实际早就没在采集了**。
+                # 答辩现场若出现这情况，等于现场演示数据是假的。
+                #
+                # ⇒ 任何异常都必须被捕获：线程继续跑，
+                #   状态如实标记为离线，并记下真实原因。
+                self._errors += 1
+                self._last_error = ("%s: %s" % (type(e).__name__, e))[:200]
+                try:
+                    motion_solver.reset()
+                    diag = diagnostics.on_sample({}, connected=False)
+                    with self._lock:
+                        frame = copy.deepcopy(self._latest)
+                        frame["connected"] = False
+                        frame["error"] = self._last_error
+                        frame["alarm_worst"] = diag["worst"]
+                        frame["alarms"] = diag["alarms"]
+                        frame["diagnosis_ms"] = diag["diagnosis_ms"]
+                        frame["timestamp"] = time.time()
+                        self._latest = frame
+                    self._broadcast(frame)
+                except Exception as e2:  # noqa: BLE001
+                    # 连兜底处理都失败时，至少要留下痕迹，
+                    # 否则线程死了都没人知道。
+                    logger.error("采集兜底处理也失败: %s: %s",
+                                 type(e2).__name__, e2)
+                logger.warning("采集遇到未预期异常（第 %d 次）: %s: %s",
+                               self._errors, type(e).__name__, e)
+
             # 控制循环节奏，保证频率稳定在目标值
             #
             # 【为什么用 time.sleep 而不是 self._stop_flag.wait()】
