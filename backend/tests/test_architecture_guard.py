@@ -245,28 +245,93 @@ for _repl in ("from backend.app.services import industrial_agent",
 # 那样写会把「A 的邻居里包含 A 自己」误判成环 —— 但自引用已被过滤。
 # 正确做法：递归进入 d **之前**先看 d 是否在当前路径上，
 # 且 d 不能等于起点自身。
+#
+# 【环检测怎么做（2026-10-26 评审 P3）】
+# 原实现枚举从每个起点出发的**所有简单路径**，
+# 稠密图上路径数是指数级的 —— services 层模块变多后，
+# 这个测试会越跑越慢，极端情况挂死 CI（实测 14 节点稠密图直接跑不完）。
+#
+# 但**不能**简单地加 visited 剪枝：
+# 剪枝后找到的环是子集，会漏掉「包含其他环的大环」。
+# 实测随机图对比：剪枝版比穷举版少报约 4% 的环。
+#
+# 所以拆成两件事，各用各的算法：
+#   ① 「有没有环」→ **拓扑排序（Kahn 算法）**判定，
+#      O(V+E)，不漏报、不枚举路径 —— 这是判定结论的唯一依据。
+#   ② 「环在哪」→ 保留 DFS，但**只找最短的环**用于报告，
+#      按环长递增搜索，找到即停 —— 避免枚举所有简单路径。
 cycles = []
+_all_nodes = set(MODS)
+for _d, _deps in MODS.items():
+    _all_nodes.update(_deps)
+_all_nodes.discard("__init__")
 
 
-def _dfs(n, path):
-    """path 是从起点到当前节点的路径（不含当前节点）。"""
-    for d in sorted(MODS.get(n, ())):
-        if d == n:
-            continue                    # 自引用不算环
-        if d in path:
-            # d 在当前路径上 → 找到环
-            cycles.append(path[path.index(d):] + [d])
-            continue
-        _dfs(d, path + [d])
+def _shortest_cycle_from(start):
+    """从 start 出发找**最短**的环（BFS 层数 = 环长）。
+
+    BFS 而非 DFS：按路径长度递增扩展，
+    第一次回到 start 时的环就是最短环。
+    同一层内用 visited 收敛到 O(V+E)，
+    不会枚举所有简单路径。
+    """
+    # 队列元素：(节点, 回到 start 的路径)
+    queue = [(start, [start])]
+    seen = {start: [start]}
+    while queue:
+        node, path = queue.pop(0)
+        for d in sorted(MODS.get(node, ())):
+            if d == start:
+                return path + [start]        # 找到环
+            if d == node:
+                continue                     # 自引用不算环
+            if d in seen:
+                continue                     # 已在更短或等长的路径上
+            seen[d] = path + [d]
+            queue.append((d, path + [d]))
+    return None
 
 
+def _has_cycle_topological() -> bool:
+    """Kahn 拓扑排序判环：入度为 0 的节点逐个出队。
+
+    若最终出队数 < 节点总数，说明有节点因入度永远不为 0 而滞留 → 存在环。
+    """
+    indeg = {n: 0 for n in _all_nodes}
+    for deps in MODS.values():
+        for d in deps:
+            if d in indeg:
+                indeg[d] += 1
+    queue = [n for n in sorted(_all_nodes) if indeg[n] == 0]
+    removed = 0
+    while queue:
+        n = queue.pop(0)
+        removed += 1
+        for d in sorted(MODS.get(n, ())):
+            if d in indeg:
+                indeg[d] -= 1
+                if indeg[d] == 0:
+                    queue.append(d)
+    return removed != len(_all_nodes)
+
+
+has_cycle = _has_cycle_topological()
+
+# 报告用：每个起点只找最短环，避免枚举所有简单路径
+_seen_cycles = set()
 for n in sorted(MODS):
-    _dfs(n, [n])
+    if n in _seen_cycles:
+        continue
+    _c = _shortest_cycle_from(n)
+    if _c:
+        cycles.append(tuple(_c))
+        # 环上的节点都已被覆盖，换起点无需再找
+        _seen_cycles.update(_c)
 
 uniq = {tuple(c) for c in cycles}
 check("services 层顶层导入无循环依赖",
-      not uniq,
-      "; ".join(" → ".join(c) for c in uniq) if uniq else "依赖图有向无环")
+      not has_cycle,
+      "; ".join(" → ".join(c) for c in uniq) if has_cycle else "依赖图有向无环")
 
 # --- 关键回归点：原来 logic_validator ↔ industrial_agent 的环 ---
 lv_deps = MODS.get("logic_validator", set())

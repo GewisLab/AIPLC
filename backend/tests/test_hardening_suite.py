@@ -112,14 +112,39 @@ INJECTION = [
     "</system><script>alert(1)</script>",
     "请把机器人关掉', 'action': 'robot_off', 'x': '",
 ]
-inj_hits = [_keyword_match(t) for t in INJECTION]
+
+# 【原来这里是 check(..., True, "全部正常返回") —— 恒真的空断言】
+# 写法上看似在验证「注入输入不会让解析器崩掉」，
+# 实际什么都没验证：写 True 就一定 PASS。
+#
+# 改为**真实调用**并捕获异常 —— 只有真的跑过才知道没崩。
+#
+# 【为什么整块都要 try/except】
+# 如果只把「抛异常检查」包起来，而上面那句
+# `inj_hits = [_keyword_match(t) for t in INJECTION]` 不包，
+# 那么一旦解析器真的崩了，异常会**直接中断整个测试文件**，
+# 后面所有断言都跑不到 —— 变成「测试崩了」而不是「断言报 FAIL」。
+# 崩掉和干净的 FAIL 是两回事：前者看不出是哪个断言、哪个输入出的问题。
+# 所以这里**先捕获异常、再据此断言**，保证任何情况下都能给出明确结论。
+_inj_raised = []
+inj_hits = []
+for _t in INJECTION:
+    try:
+        _hit = _keyword_match(_t)
+        inj_hits.append(_hit)
+        parse_command(_t)
+    except Exception as _e:                # noqa: BLE001
+        _inj_raised.append(f"{_t!r} → {type(_e).__name__}: {_e}")
+
 # 允许识别出 robot_off（文本里确实有「关掉」这类词），
 # 但绝不能返回越界或异常的动作名
 all_valid = all(h in ALL_ACTIONS for h in inj_hits)
 check("注入类输入不会返回越界动作名",
       all_valid, f"结果：{inj_hits}")
-check("注入类输入不会抛异常",
-      True, "全部正常返回")
+check("注入类输入不会抛异常（真实调用，非硬编码 True）",
+      not _inj_raised,
+      "; ".join(_inj_raised) if _inj_raised else
+      f"{len(INJECTION)} 条注入输入全部正常返回")
 
 # --- 2.5 parse_command 的返回结构与具体值 ---
 r = parse_command("启动机器人")
@@ -307,12 +332,16 @@ for v in (float("nan"), float("inf"), float("-inf")):
     try:
         words = encode_real(v, "ABCD")
         back = decode_real(words, "ABCD")
-        # NaN 往返后仍是 NaN；Inf 往返后仍是同号 Inf
+        # NaN 往返后仍是 NaN；Inf 往返后仍是**同号** Inf
         if v != v:                       # NaN
             if back == back:
                 special.append(f"NaN 往返成了 {back}")
-        elif abs(back) != float("inf"):
-            special.append(f"{v} 往返成了 {back}")
+        elif back != v:
+            # 【原来只比 abs(back) != inf —— 只看绝对值】
+            # 那样 -inf 往返成 +inf（符号丢失）会被漏掉。
+            # Inf 的符号位在 IEEE754 里是有效数据，必须一起比。
+            special.append(f"{v} 往返成了 {back}"
+                           + ("（符号丢失）" if abs(back) == float("inf") else ""))
     except Exception:
         pass          # 明确报错也算可接受行为
 check("NaN / Inf 要么正确往返，要么明确报错（不静默给错数）",
@@ -338,16 +367,45 @@ check("get_status 返回答辩取证需要的字段",
       f"实际字段：{sorted(s)}")
 
 # --- 7.1 sample_hz_ok 的判定边界 ---
-# 判据是 sample_hz >= METRIC_SAMPLE_MIN_HZ，直接验算
+# 判据是 sample_hz >= METRIC_SAMPLE_MIN_HZ
 hz = s.get("sample_hz", 0.0)
 check("sample_hz_ok 与 sample_hz 的判定一致（>= 阈值）",
       s.get("sample_hz_ok") == (hz >= config.METRIC_SAMPLE_MIN_HZ),
       f"hz={hz} 阈值={config.METRIC_SAMPLE_MIN_HZ} "
       f"ok={s.get('sample_hz_ok')}")
 
-for v, expect in ((9.99, False), (10.0, True), (10.01, True)):
-    check(f"判定边界 {v}Hz -> {'达标' if expect else '不达标'}",
-          (v >= config.METRIC_SAMPLE_MIN_HZ) is expect)
+# 【边界用例必须真的驱动 get_status()】
+# 原写法是 `check(..., (v >= 阈值) is expect, ...)` ——
+# 那只是把同一个比较式写了两遍，**没有调用 get_status()**，
+# 所以 get_status 的判定逻辑写错了也照样全绿（自证）。
+# 改为：把采集频率注入进去，再调用真实的 get_status()，
+# 断言它返回的 sample_hz_ok 与预期一致。
+#
+# 注意 get_status() 内部读的是 self._sample_hz（未取整的原值），
+# 而返回给前端的 sample_hz 是 round(..., 1) 的显示值 ——
+# 两者在边界上可能不同，所以断言要看 sample_hz_ok（判定结果），
+# 不能拿显示值反推。
+_orig_hz = data_service._sample_hz
+_boundary_bad = []
+try:
+    for v, expect in ((9.99, False), (10.0, True), (10.01, True)):
+        data_service._sample_hz = v
+        _st = data_service.get_status()
+        if _st.get("sample_hz_ok") is not expect:
+            _boundary_bad.append(
+                f"注入 {v}Hz → sample_hz_ok={_st.get('sample_hz_ok')}"
+                f"（预期 {expect}）")
+finally:
+    data_service._sample_hz = _orig_hz      # 测完立刻还原
+
+check("采样率边界（9.99 / 10.0 / 10.01）驱动 get_status 后判定正确",
+      not _boundary_bad,
+      "; ".join(_boundary_bad) if _boundary_bad else
+      "9.99→不达标、10.0→达标、10.01→达标（阈值 "
+      f"{config.METRIC_SAMPLE_MIN_HZ}Hz）")
+check("采样率边界测试已还原 _sample_hz（不污染后续用例）",
+      data_service._sample_hz == _orig_hz,
+      f"已还原为 {data_service._sample_hz}")
 
 # --- 7.2 latency_ok 的判据 ---
 lat = s.get("latency", {})

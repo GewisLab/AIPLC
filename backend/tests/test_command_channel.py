@@ -108,9 +108,11 @@ print("\n--- 二、正常成功路径（6 步全过）---")
 
 CODE = 4001
 stub = StubClient(feedback=CODE)
-t0 = time.perf_counter()
 res = send_command(stub, CODE, payload=0, timeout=3.0)
-elapsed = (time.perf_counter() - t0) * 1000
+# 注：这里原本还有个 `elapsed = (time.perf_counter() - t0) * 1000`，
+# 但从没被用过 —— 耗时断言用的是 send_command 自己统计的 res.elapsed_ms，
+# 那是**从下发到确认**的通道耗时，比外部 wall time 更贴近要验证的东西。
+# 留着那个变量只会让人误以为有两个耗时指标。
 
 check("成功时 ok=True", res.ok is True, f"error={res.error}")
 check("成功时无 error", not res.error, repr(res.error))
