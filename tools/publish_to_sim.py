@@ -38,13 +38,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v14.py", "v14-20261027-2100"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v14.py",
-     "v14-20261027-2100"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v15.py", "v15-20261027-2135"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v15.py",
+     "v15-20261027-2135"),
     # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
     #   （推荐用这个，Sim IPT 编辑器加载最稳）
-    ("aiplc_pickplace_v14lite.py", "aiplc_pickplace_v14lite.py",
-     "v14-20261027-2100"),
+    ("aiplc_pickplace_v15lite.py", "aiplc_pickplace_v15lite.py",
+     "v15-20261027-2135"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -64,6 +64,13 @@ REQUIRED = [
     # ★ 新协议：只看命令码，执行完清命令码
     "if code == 0:",
     "完成码 <- HR",
+    # ★ 轨迹优化
+    "def _traj_frames",
+    "TRAJ_MAX_DEG_PER_FRAME",
+    # ★ 完整抓取
+    "IsGrasp 已置 True",
+    # ★ 新命令
+    "CMD_GRASP_ONLY",
 ]
 
 

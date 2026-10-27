@@ -255,8 +255,10 @@ MUST_MATCH = [
     #   （ReachJoints 瞬时到位 ⇒ 六步 1 秒 ⇒ 肉眼看不见）
     ("插值排第一", r"1\) ★ 自建插值"),
     ("有插值函数", r"def reach_joints_interp"),
-    ("有插值常量", r"INTERP_MIN_DEG\s*="),
-    ("有插值步数", r"INTERP_STEPS\s*="),
+    # ★ 2026-10-27 21:30：插值常量改名 TRAJ_*（轨迹优化后）
+    ("有插值常量", r"TRAJ_MIN_MOVE_DEG\s*="),
+    ("有插值步数", r"TRAJ_MAX_DEG_PER_FRAME\s*="),
+    ("有轨迹规划器", r"def _traj_frames"),
     ("回原点用 ReachJoints", r"ReachJoints\(回原点\)"),
     ("反馈码提前回写", r"反馈码 <- %d（搬运本体结果）"),
     ("fb_written 标志", r"fb_written = False"),

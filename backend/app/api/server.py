@@ -1069,7 +1069,8 @@ async def diag_simulate(req: FaultSimulateRequest):
 CMD_PICK_PLACE = 4001
 
 
-async def _do_pick_place(payload: int = 0) -> dict:
+async def _do_pick_place(payload: int = 0,
+                         command_code: int = CMD_PICK_PLACE) -> dict:
     """
     下发搬运命令，并等孪生侧回传反馈。
 
@@ -1099,11 +1100,11 @@ async def _do_pick_place(payload: int = 0) -> dict:
     def _run():
         try:
             res = command_channel.send_command(
-                device_client, CMD_PICK_PLACE, int(payload or 0))
+                device_client, command_code, int(payload or 0))
             result_holder["res"] = res.to_dict()
         except Exception as exc:  # noqa: BLE001
             result_holder["res"] = {
-                "ok": False, "command_code": CMD_PICK_PLACE,
+                "ok": False, "command_code": command_code,
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
@@ -1115,7 +1116,7 @@ async def _do_pick_place(payload: int = 0) -> dict:
     return {
         "ok": True,
         "accepted": True,
-        "command_code": CMD_PICK_PLACE,
+        "command_code": command_code,
         "payload": int(payload or 0),
         "note": ("命令已下发；孪生侧需在 Sim IPT 里点【启动】执行。"
                  "反馈码 HR204 会在执行完成后写入。"),
@@ -1190,9 +1191,18 @@ async def command(req: CommandRequest):
         if req.action == "pick_place":
             # ★★ 搬运命令：走孪生侧的命令握手协议
             #   （写命令码 → 写附加值 → 拉高触发位 → 轮询反馈 → 复位）
-            #   与 Sim IPT 脚本 v14 的协议一致（命令码 HR200 不清零，
+            #   与 Sim IPT 脚本 v15 的协议一致（命令码 HR200 不清零，
             #   孪生侧用完成码 HR206 判断是否重复执行）。
             return await _do_pick_place(req.value)
+        if req.action == "grasp_only":
+            # ★ 只抓取（不搬走）—— 用户 2026-10-27 21:14 明确要求
+            return await _do_pick_place(req.value, command_code=4003)
+        if req.action == "release_only":
+            # ★ 只放下
+            return await _do_pick_place(req.value, command_code=4004)
+        if req.action == "go_home":
+            # ★ 回原点
+            return await _do_pick_place(req.value, command_code=4002)
         return {"ok": False, "error": f"未知指令: {req.action}"}
     except ModbusError as e:
         return {"ok": False, "error": str(e)}
