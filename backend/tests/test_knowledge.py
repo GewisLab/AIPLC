@@ -130,7 +130,43 @@ r3 = kb.ask("伺服报警怎么办", use_llm=True)
 check("异步模式仍立即返回答案",
       r3["cost_ms"] <= 100 and bool(r3["answer"]),
       f"{r3['cost_ms']} ms")
-check("异步模式标记 ai_pending", r3["ai_pending"] is True)
+# 【2026-10-27 修正这条断言】
+# 原来写的是 `r3["ai_pending"] is True`。
+# 那条断言依赖「上面连问 5 次的 AI 任务恰好都已结束」这个**时序巧合** ——
+# AI 并发被信号量限制为 1，5 个任务不可能同时跑完，
+# 所以第 6 次提问多半抢不到许可，于是 ai_pending 是 False，
+# 断言就挂了。
+#
+# 更要紧的是：那个 True 本来就是**谎报** ——
+# 抢不到许可时后台任务根本没启动，答应用例无从生成，
+# 却告诉前端「正在生成」，前端会拿着一个永远不会出结果的 job_id
+# 白等到 TTL 过期。
+#
+# 现在改为断言**契约**（不依赖时序）：
+#   ai_pending 为 True ⟺ 真的有个在跑的 AI 任务（有 job_id）
+#
+# 分两种情况各验一次：
+#   ① 信号量空闲 → 任务能启动 → pending 与 job_id 都为真
+#   ② 信号量占满 → 任务起不来 → pending 与 job_id 都为假（不谎报）
+kb._ai_store.clear()
+kb._ai_semaphore.acquire()          # ② 占满
+try:
+    r_busy = kb.ask("伺服报警怎么办", use_llm=True)
+finally:
+    kb._ai_semaphore.release()
+
+kb._ai_store.clear()
+r_free = kb.ask("伺服报警怎么办", use_llm=True)
+
+check("信号量占满时 ai_pending 与 ai_job_id 都为假（不谎报）",
+      r_busy["ai_pending"] is False and r_busy["ai_job_id"] is None,
+      f"pending={r_busy['ai_pending']} job_id={r_busy['ai_job_id']}")
+check("信号量空闲时 ai_pending 与 ai_job_id 都为真（真的在生成）",
+      r_free["ai_pending"] is True and bool(r_free["ai_job_id"]),
+      f"pending={r_free['ai_pending']} job_id={r_free['ai_job_id']}")
+check("异步模式标记 ai_skipped（本次没排上 AI 任务时为 True）",
+      r_busy.get("ai_skipped") is True and r_free.get("ai_skipped") is False,
+      f"忙时={r_busy.get('ai_skipped')} 闲时={r_free.get('ai_skipped')}")
 
 # ---------- 8. 步骤图解（官方要求「文字+步骤图解」）----------
 withsteps = [e for e in kb.entries if e.get("steps")]

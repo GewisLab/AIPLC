@@ -840,9 +840,28 @@ async def agent_parse(req: AgentRunRequest):
     """只做意图理解，不生成程序。用于展示解析准确率。"""
     from backend.app.services.industrial_agent import agent
     if req.use_llm == "auto":
-        agent._spawn_parse_task(req.text)
-        return agent._parse_with_keywords(req.text) | {"source": "keyword",
-                                                        "ai_pending": True}
+        # 【2026-10-31 rebase 修正 —— 调用点必须跟着签名走】
+        #   新 master 在这里引入了 `agent._spawn_parse_task(req.text)`（单参）。
+        #   而本 PR 已把签名改成 `_spawn_parse_task(job_id, text)`（两参）——
+        #   单参调用会抛
+        #     TypeError: missing 1 required positional argument: 'text'
+        #   ⇒ 这个公开端点直接 500（确定性回归，只要调用必现）。
+        #   这正是本 PR 修过的「签名改了调用点没改」在新 master 代码里重现，
+        #   rebase 时必须一并对齐。
+        #
+        #   写法与 industrial_agent.run() 一致：
+        #   先 allocate 拿 job_id，再 spawn，并按 started 决定返回什么。
+        #   started=False（信号量抢不到、任务根本没启动）时**不能**说
+        #   「正在生成」—— 否则前端拿着永远不会出结果的 job_id
+        #   白等到 TTL 过期（正是本 PR 想消灭的「前端白等」缺陷）。
+        parse_job_id = agent._parse_store.allocate(req.text)
+        started = agent._spawn_parse_task(parse_job_id, req.text)
+        return agent._parse_with_keywords(req.text) | {
+            "source": "keyword",
+            "ai_pending": started,
+            # 没抢到信号量时不给 job_id —— 前端据此知道不必轮询
+            "parse_job_id": parse_job_id if started else None,
+        }
     if req.use_llm is True:
         got = agent._parse_with_llm(req.text)
         if got:
@@ -852,10 +871,17 @@ async def agent_parse(req: AgentRunRequest):
 
 
 @app.get("/api/agent/parse-result", summary="取后台解析结果")
-async def agent_parse_result(q: str):
-    """轮询取回后台大模型解析结果。"""
+async def agent_parse_result(q: str = "", job_id: str = ""):
+    """
+    轮询取回后台大模型解析结果。
+
+    【两种查询方式】
+      · job_id —— 推荐。从 /api/agent/run 的响应里拿 parse_job_id，
+        拿到的一定是自己那次请求的结果，不会与其他请求串味。
+      · q（原文）—— 向后兼容旧版前端。
+    """
     from backend.app.services.industrial_agent import agent
-    return agent.get_parse_result(q)
+    return agent.get_parse_result(text=q, job_id=job_id)
 
 
 @app.post("/api/agent/validate", summary="仅做安全校验")
@@ -1041,14 +1067,19 @@ async def knowledge_ask(req: AskRequest):
 
 
 @app.get("/api/knowledge/ai-result", summary="取异步 AI 答案")
-async def knowledge_ai_result(q: str):
+async def knowledge_ai_result(q: str = "", job_id: str = ""):
     """
     轮询取回后台生成的 AI 答案。
 
     返回 {ready: false} 表示还没生成好，前端继续轮询即可。
+
+    【两种查询方式】
+      · job_id —— 推荐。从 /api/knowledge/ask 的响应里拿 ai_job_id，
+        拿到的一定是自己那次请求的结果，不会与其他问题串味。
+      · q（问题原文）—— 向后兼容旧版前端。
     """
     from backend.app.services.knowledge_base import knowledge_base
-    return knowledge_base.get_ai_result(q)
+    return knowledge_base.get_ai_result(question=q, job_id=job_id)
 
 
 @app.get("/api/knowledge/stats", summary="取知识库统计")
