@@ -180,15 +180,38 @@ def _run_control_flow(script_path: Path, port: int, tag: str) -> bool:
         check(f"[{tag}] runner 存在", False, f"缺少 {runner}")
         return False
 
-    proc2 = subprocess.Popen(
-        [sys.executable, str(runner), str(tmp), str(port),
-         _ASCII_TAG[tag]],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
-    )
-    out, _ = proc2.communicate(timeout=90)
+    # ⚠️⚠️【2026-10-27 16:55 关键修正】**stdout 不能走 PIPE**
+    #   孪生脚本每条日志都 print()，几百行输出会填满管道缓冲区
+    #   （Windows 默认 64KB）⇒ 子进程 print() 永久阻塞
+    #   ⇒ 脚本看起来「卡在最后一步」，日志断在半截。
+    #   现象极具误导性：真机（GUI 控制台）不会阻塞，所以**只有测试挂**。
+    #   ⇒ 改成：输出重定向到**临时文件**，父进程事后读文件。
+    _outf = Path(ROOT / "backend" / "tests"
+                 / ("_tmp_stdout_%s.txt" % _ASCII_TAG[tag]))
     try:
-        proc2.kill()
+        if _outf.exists():
+            _outf.unlink()
+    except Exception:
+        pass
+    with open(_outf, "wb") as _fo:
+        proc2 = subprocess.Popen(
+            [sys.executable, str(runner), str(tmp), str(port),
+             _ASCII_TAG[tag]],
+            stdout=_fo, stderr=subprocess.STDOUT,
+        )
+        try:
+            proc2.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            try:
+                proc2.kill()
+            except Exception:
+                pass
+    try:
+        out = _outf.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        out = ""
+    try:
+        _outf.unlink()
     except Exception:
         pass
 

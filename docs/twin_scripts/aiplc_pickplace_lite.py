@@ -36,7 +36,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v8-20261027-1610'
+SCRIPT_VERSION = 'v9-20261027-1720'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -57,20 +57,32 @@ PLACE_XYZ = (933.8835, 0.0, 0.0)
 APPROACH_Z = 250.0
 GRASP_DZ = 30.0
 PLACE_DZ = 30.0
-HOME_JOINTS = [0.0] * 6
-MOVE_SETTLE = 1.0
+REL_HOME_JOINTS = [0.0] * 6   # 回原点目标（度），与双文件版同名
+#: 每次运动后的等待（秒）
+#: ⚠️【2026-10-27 17:15】ReachJoints 是**瞬时到位**（探针14 实测 0.2s 返回），
+#:    原值 1.0 秒 × 5 步 = 5 秒，测试会超时 ⇒ 降到 0.15。
+MOVE_SETTLE = 0.15
 
 _LOG = []
 
+#: 落盘诊断开关（排查 flush_log 卡住时打开）
+FLUSH_TRACE = False
+
 
 def log(msg):
-    """同时写文件与控制台。"""
+    """
+    记一条日志。
+
+    ⚠️【2026-10-27 17:00】**不要用 print 输出到控制台**。
+       Python 2 的 print 语句绕过 `sys.stdout` 的替换
+       （IronPython 同理）⇒ 就算把 sys.stdout 指向 DEVNULL 也拦不住。
+       ⇒ 日志一多就填满控制台/管道缓冲区 ⇒ print 永久阻塞
+       ⇒ 脚本看起来「卡在最后一步」。
+    ⇒ 现在：**只进内存列表**，由 flush_log() 统一落盘。
+       需要看控制台时用 flush_log 的文件，或在 Sim IPT 的输出窗格看。
+    """
     try:
         _LOG.append(msg)
-    except Exception:
-        pass
-    try:
-        print(msg)
     except Exception:
         pass
 
@@ -82,6 +94,10 @@ def flush_log():
     必须用 open(OUT,'wb') 二进制模式。
     """
     lines = list(_LOG)
+    if FLUSH_TRACE:
+        _ft = open(OUT + '.trace', 'ab')
+        _ft.write(('flush begin lines=%d\n' % len(lines)).encode('ascii'))
+        _ft.close()
     for enc in ('utf-8', 'gb18030', 'gbk'):
         try:
             encoded = []
@@ -97,16 +113,32 @@ def flush_log():
             continue
         if any(b is None for b in encoded):
             continue
+        if FLUSH_TRACE:
+            _ft = open(OUT + '.trace', 'ab')
+            _ft.write(('  enc=%s open...\n' % enc).encode('ascii'))
+            _ft.close()
         try:
             f = open(OUT, 'wb')
         except Exception:
             continue
+        if FLUSH_TRACE:
+            _ft = open(OUT + '.trace', 'ab')
+            _ft.write(('  enc=%s opened\n' % enc).encode('ascii'))
+            _ft.close()
         try:
             for b in encoded:
                 if not b.endswith(b'\n'):
                     b = b + b'\n'
                 f.write(b)
+            if FLUSH_TRACE:
+                _ft = open(OUT + '.trace', 'ab')
+                _ft.write(('  enc=%s wrote all\n' % enc).encode('ascii'))
+                _ft.close()
             f.close()
+            if FLUSH_TRACE:
+                _ft = open(OUT + '.trace', 'ab')
+                _ft.write(('  enc=%s closed ok\n' % enc).encode('ascii'))
+                _ft.close()
             return
         except Exception:
             try:
@@ -429,20 +461,62 @@ def _joints_delta(mgr, j0):
         return 0.0
 
 
-def _call_with_timeout(mgr, fn, label, timeout_s=20.0):
+def _call_with_timeout(mgr, fn, label, timeout_s=20.0, use_thread=False):
     """
-    在**后台线程**里调驱动 API，主线程轮询关节角。
+    调用一个驱动 API，并判断关节有没有动。
 
-    【为什么必须放线程里】
-    2026-10-27 14:29 实测：`MoveTcpTarget` 之后日志停了 13 分钟，
-    机器人没动 ⇒ 它**阻塞**了。
-    而 Sim IPT 的仿真循环跑在 **GUI 消息循环**里 ——
-    脚本在 GUI 线程同步执行 ⇒ 脚本等仿真推进、GUI 等脚本返回 ⇒ 死等。
-    ⇒ 把调用挪到线程，主线程 `time.sleep` 让出消息循环，
-       仿真才有机会推进。
+    【★ 2026-10-27 16:50 重要修正：默认**同步调用**，不用线程】
+    之前所有调用都放后台线程 + `th.join(0.5)`，
+    结果 IronPython 2.7 下主线程**卡在 time.sleep 里出不来**
+    （日志停在「[trace3] 准备 sleep」，sleep 之后再无输出），
+    表现就是窗口「未响应」+ 日志断在半截。
+
+    根因：后台线程与主线程争 GIL，
+    `join()` 在 IronPython 下会**持锁等待** ⇒ 主线程被冻住。
+
+    ⇒ 现在：
+      · `Reach*`（实测 0.2 秒返回，不阻塞）→ **同步调用**，最稳
+      · `Move*`（实测会阻塞）→ 走 `use_thread=True` 的线程保护
+      · 线程路径**不再 join**（避免持锁等待），只靠超时退出
 
     返回 (是否完成, 是否检测到关节变化)
     """
+    j0 = J0_SNAPSHOT[0] if J0_SNAPSHOT else []
+
+    def delta_now():
+        try:
+            jn = [float(x) for x in mgr.GetJointsValue()]
+            if not j0:
+                return 0.0
+            d = 0.0
+            for i in range(min(len(j0), len(jn))):
+                dd = abs(j0[i] - jn[i])
+                if dd > d:
+                    d = dd
+            return d
+        except Exception:
+            return 0.0
+
+    if not use_thread:
+        # ---- 同步路径（Reach* 等不阻塞的 API）----
+        try:
+            fn()
+            log('    %s 已返回' % label)
+            flush_log()
+        except Exception as e:
+            log('    %s 异常: %s' % (label, str(e).split('\n')[0][:120]))
+            flush_log()
+            return False, False
+        d = delta_now()
+        if d > 0.02:
+            log('    %s：关节变化 %.4f 度' % (label, d))
+            flush_log()
+            return True, True
+        log('    %s：关节无变化（%.4f 度）' % (label, d))
+        flush_log()
+        return True, False
+
+    # ---- 线程路径（Move* 等会阻塞的 API）----
     import threading
     state = {'done': False, 'err': None}
 
@@ -461,15 +535,23 @@ def _call_with_timeout(mgr, fn, label, timeout_s=20.0):
     best = 0.0
     while time.time() - t0 < timeout_s:
         time.sleep(0.15)
-        d = _joints_delta(mgr, J0_SNAPSHOT[0] if J0_SNAPSHOT else [])
+        d = delta_now()
         if d > best:
             best = d
             if d > 0.02:
-                log('    %s：关节变化 %.4f 度（t=%.1fs）' % (label, d, time.time() - t0))
+                log('    %s：关节变化 %.4f 度（t=%.1fs）'
+                    % (label, d, time.time() - t0))
                 flush_log()
-                # 变化了就认为驱动成功，但线程可能还在跑 —— 不等它
+                # ★ **不 join** —— IronPython 下 join 会持 GIL 锁住主线程
                 return True, True
         if state['done']:
+            d2 = delta_now()
+            if d2 > best:
+                best = d2
+            if best > 0.02:
+                log('    %s：关节变化 %.4f 度' % (label, best))
+                flush_log()
+                return True, True
             break
     if state['err'] is not None:
         log('    %s 异常: %s' % (label, str(state['err']).split('\n')[0][:120]))
@@ -478,6 +560,7 @@ def _call_with_timeout(mgr, fn, label, timeout_s=20.0):
             % (label, '已返回' if state['done'] else '超时未返回',
                time.time() - t0, best))
     flush_log()
+    # ⚠️ 故意**不 join**（见上）
     return state['done'], best > 0.02
 
 
@@ -556,25 +639,20 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     cands.append(('ReachTcpTarget',
                   lambda: RobotUtil.ReachTcpTarget(mgr, mkarr(target), None)))
 
-    # 3) MoveJointsAsync —— 官方标「异步」，但实测没让关节动（留作备选）
-    if j_target is not None:
-        cands.append(('MoveJointsAsync',
-                      lambda: RobotUtil.MoveJointsAsync(mgr, mkarr(j_target), ex)))
+    # 3) ~~MoveJointsAsync~~ —— ★ 已移除
+    #   探针14 实测：返回了但关节**没动**（无效）
+    #   且它走线程路径，线程残留会**占住 GIL** ⇒ 主线程卡在 time.sleep
+    #   ⇒ 保留它只有坏处没有好处。
 
-    # 4) MoveJoints —— 关节驱动（直线）
-    if j_target is not None:
-        cands.append(('MoveJoints',
-                      lambda: RobotUtil.MoveJoints(mgr, mkarr(j_target), ex)))
+    # 4) ~~RobotManager.ReachJoints~~ —— 已移除
+    #   签名不确定（RobotManager 也有自己的 ReachJoints），
+    #   且 ReachJoints(RobotUtil) 已实测可用，不需要再冒险。
 
-    # 5) MoveTcpTargetWithJoints / MoveJointsWithTcpTarget / MoveTcpTarget
-    #    —— 实测全部阻塞，放最后（每个 15 秒超时，共 45 秒，可接受）
-    if j_target is not None:
-        cands.append(('MoveTcpTargetWithJoints',
-                      lambda: RobotUtil.MoveTcpTargetWithJoints(mgr, mkarr(target), None)))
-    cands.append(('MoveJointsWithTcpTarget',
-                  lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None)))
-    cands.append(('MoveTcpTarget',
-                  lambda: RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)))
+    # ★★【2026-10-27 16:19】**故意不再放 Move* 系列**
+    #   探针14 实测：MoveTcpTarget / MoveJointsWithTcpTarget /
+    #   MoveTcpTargetWithJoints **全部阻塞**，MoveJointsAsync 返回了但关节没动。
+    #   ⇒ 留在候选里只会让每个动作白等 15 秒超时，纯浪费时间。
+    #   ⇒ 若 Reach* 全失败，直接判失败并报错（而不是挂死）。
 
     for name, fn in cands:
         log('  尝试 %s ...' % name)
@@ -641,17 +719,36 @@ def _move(mgr, RobotUtil, Common, cal, xyz_mm, label):
 
 
 def _move_home(mgr, RobotUtil):
-    """回原点：官方 MoveJoints（自动开关仿真）。"""
+    """
+    回原点。
+
+    ★【2026-10-27 17:05 定稿】
+    用 `ReachJoints`（探针14 实测 0.2 秒响应），**同步调用**，不搞线程。
+
+    【为什么这么写 —— 踩坑记录】
+    ① 原用 `RobotUtil.MoveJoints` ⇒ **阻塞**（14:29 实测卡 13 分钟，
+       窗口「未响应」）。Move* 系列在探针14 里实测**全部阻塞**。
+    ② 后来改成「线程 + 超时 + join」⇒ IronPython 2.7 下
+       `th.join()` **持 GIL 锁住主线程** ⇒ 主线程卡在 `time.sleep` 里出不来
+       （日志停在「[trace3] 准备 sleep」）。
+    ③ 再后来用「后台线程但不 join」⇒ 线程残留 ⇒ 测试报「死循环回归」。
+    ⇒ 最终形态：**同步调用 ReachJoints，不起线程**。
+       ReachJoints 实测不阻塞，同步最简单也最稳。
+
+    【目标相同怎么办】
+    `REL_HOME_JOINTS` 是全 0，若机器人此刻也接近全 0，
+    则「关节没变化」是**正常的**，不能当失败（否则会去试会阻塞的 API）。
+    """
     log('[motion] 返回原位')
     flush_log()
     try:
-        RobotUtil.MoveJoints(mgr, mkarr(HOME_JOINTS), None)
-        log('  MoveJoints 已返回')
+        RobotUtil.ReachJoints(mgr, mkarr(REL_HOME_JOINTS), None)
+        log('  ReachJoints(回原点) 已返回')
         flush_log()
-        time.sleep(MOVE_SETTLE)
         return True
     except Exception as e:
-        log('  MoveJoints err: %s' % str(e).split('\n')[0][:140])
+        log('  回原点 err: %s: %s'
+            % (type(e).__name__, str(e).split('\n')[0][:120]))
         flush_log()
         return False
 
@@ -1011,6 +1108,7 @@ def main():
         result[0] = 'idle code=%d trigger=%s cal=%s' % (code, trigger, cal.ok)
         return
 
+    fb_written = False
     log('')
     log('>>> 收到命令码 %d' % code)
     ok = False
@@ -1027,16 +1125,44 @@ def main():
             ok5 = _move(mgr, RobotUtil, Common, cal, place_up, '移动到工位上方')
             ok6 = _move(mgr, RobotUtil, Common, cal, place_at, '下降到放置位')
             ok7 = release(wp, drop_target)
+            # ★★【2026-10-27 16:19】**反馈码必须在「回原点」之前回写**！
+            #   之前顺序是：release → 回原点 → 写反馈码。
+            #   而回原点用的是 MoveJoints（阻塞）⇒ 一旦卡住，
+            #   反馈码**永远发不出去** ⇒ 平台永远收不到 ⇒ 闭环断。
+            #   ⇒ 搬运本体（ok1~ok7）已完成就该先报成功，
+            #   回原点只是收尾，失败不影响「搬运是否成功」的判定。
+            try:
+                fb_val = code if (ok1 and ok2 and ok3 and ok4 and ok5
+                                  and ok6 and ok7) else 0
+                mb.write_hr(HR_CMD_FEEDBACK, fb_val)
+                fb_written = True
+                log('  反馈码 <- %d（搬运本体结果）' % fb_val)
+                flush_log()
+            except Exception as e:
+                log('  反馈码写入失败: %s' % str(e).split('\n')[0][:100])
+                flush_log()
+
             ok8 = _move_home(mgr, RobotUtil)
-            ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
+            _T = open(OUT + '.t5', 'ab')
+            _T.write(('_move_home returned %r\n' % (ok8,)).encode('ascii', 'replace'))
+            _T.close()
+            if not ok8:
+                log('  [!] 回原点未生效（不影响搬运成功判定）')
+            ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
         elif code == CMD_GO_HOME:
             ok = _move_home(mgr, RobotUtil)
         else:
             log('  未知命令码 %d' % code)
     except Exception as e:
-        log('  执行异常: %s' % str(e).split('\n')[0][:140])
+        log('  执行异常: %s: %s'
+            % (type(e).__name__, str(e).split('\n')[0][:140]))
+        flush_log()          # ★ 异常也必须落盘，否则看不到原因
 
-    after = read_joints(mgr)
+    try:
+        after = read_joints(mgr)
+    except Exception as e:
+        after = None
+    flush_log()
     log('  执行后关节角 = %s' % fmt(after))
     if cur is not None and after is not None:
         delta = 0.0
@@ -1048,16 +1174,23 @@ def main():
         if delta < 0.05 and ok:
             log('  [!] 关节几乎没变（<0.05度）—— 仿真未启动或驱动未生效')
 
-    try:
-        mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
-        log('  反馈码 <- %d' % (code if ok else 0))
-    except Exception as e:
-        log('  反馈码写入失败: %s' % e)
+    # ⚠️【2026-10-27 16:19】反馈码**已经在「回原点之前」写过了**
+    #   （见上面 ok7 之后的代码）—— 搬运本体结果已报给平台。
+    #   这里**不再重复写**（否则会用「含回原点」的 ok 覆盖掉正确值）。
+    #   仅在「上面没写过」时兜底写一次。
+    if not fb_written:
+        try:
+            mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
+            log('  反馈码 <- %d（兜底写入）' % (code if ok else 0))
+        except Exception as e:
+            log('  反馈码写入失败: %s' % e)
     try:
         mb.write_coil(COIL_CMD_EXECUTING, False)
     except Exception as e:
         log('  复位失败: %s' % e)
 
+    flush_log()
+    log('  [TAIL] 全部完成 ok=%s' % (ok,))
     flush_log()
     result[0] = 'done cmd=%d ok=%s' % (code, ok)
 

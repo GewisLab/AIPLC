@@ -34,6 +34,7 @@ Sim IPT 脚本静态检查 —— 在送进 GUI 之前把低级错误全拦下�
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -53,7 +54,6 @@ DEFAULT_TARGETS = [
 # Py3 已移除、IronPython 2.7 里也没有的写法
 PY2_ONLY_BAD = [
     ("except .*, *e:", "旧式 except 语法（Py3 语法错，破坏本地回归测试）"),
-    ("print ", "print 语句（Py3 语法错；应写 print(...)）"),
     (".iteritems()", "iteritems（Py3 已移除）"),
     (".itervalues()", "itervalues（Py3 已移除）"),
     (".has_key(", "has_key（Py3 已移除）"),
@@ -204,6 +204,13 @@ def check_file(path: Path) -> list:
     for i, line in enumerate(lines, start=1):
         stripped = line.strip()
         if stripped.startswith("#"):
+            continue
+        # ⚠️ print 语句必须用**正则精确匹配**，不能用 `"print " in line`
+        #    —— 那会命中**文档字符串里提到 print 的文字**（误报过一次）。
+        #    真正的 print 语句：行首 print 后面**不跟左括号**。
+        if re.match(r"^\s*print\s+(?!\()", line):
+            problems.append(
+                ("ERR", "第 %d 行: print 语句（Py3 语法错；应写 print(...)）" % i, i))
             continue
         for pat, why in PY2_ONLY_BAD:
             if pat in line:

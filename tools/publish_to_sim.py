@@ -38,9 +38,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v8.py", "v8-20261027-1610"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v8.py",
-     "v8-20261027-1610"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v9.py", "v9-20261027-1720"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v9.py",
+     "v9-20261027-1720"),
+    # ★ v9lite：单文件自包含 + 内联 Modbus，**只有 50KB**
+    #   （single_v9 有 148KB，Sim IPT 编辑器可能加载不动）
+    ("aiplc_pickplace_v9lite.py", "aiplc_pickplace_v9lite.py",
+     "v9-20261027-1720"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -48,6 +52,10 @@ REQUIRED = [
     "1) ReachJoints",                 # 驱动回退：ReachJoints 排第一
     "SCRIPT_VERSION",
     "def main(",
+    # ★ 反馈码必须在「回原点」之前回写（否则回原点一卡住，平台永远收不到）
+    "反馈码 <- %d（搬运本体结果）",
+    # ★ 回原点用 ReachJoints（MoveJoints 会阻塞）
+    "ReachJoints(回原点)",
 ]
 
 
@@ -131,6 +139,21 @@ def main() -> int:
             for p in problems:
                 print("         - %s" % p)
             bad += 1
+            continue
+
+        # v9lite 本身就是最终形态，不加说明头
+        if "v9lite" in dst_name:
+            (TARGET / dst_name).write_text(text, encoding="utf-8",
+                                         newline="\n")
+            problems3 = verify(text, dst_name, expect_ver)
+            if problems3:
+                print("  [FAIL] %s" % dst_name)
+                for pp in problems3:
+                    print("         - %s" % pp)
+                bad += 1
+                continue
+            print("  [OK]   %-32s → %s  (版本 %s, %d 字节)"
+                  % (src_name, dst_name, expect_ver, len(text.encode("utf-8"))))
             continue
 
         # 加上版本说明头

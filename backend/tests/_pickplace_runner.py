@@ -258,11 +258,14 @@ class _RobotUtil:
     def ReachTcpTarget(mgr, tcp, ex):
         _RobotUtil.calls.append("ReachTcpTarget")
         mgr.calls.append("ReachTcpTarget")
+        # 真实 IK 会让 TCP 到达目标 ⇒ 同步更新当前 TCP 目标
+        _RobotUtil._tcp = [float(x) for x in tcp]
 
-    @staticmethod
-    def ReachJoints(mgr, joints, ex):
-        _RobotUtil.calls.append("ReachJoints")
-        mgr.calls.append("ReachJoints")
+    # ⚠️【2026-10-27 16:25】这里原来还有**第二个** ReachJoints 定义，
+    #    它**不改关节角** ⇒ Python 里后定义覆盖先定义
+    #    ⇒ mock 里关节永远不动 ⇒ 脚本试遍所有候选
+    #    ⇒ 每��起一个后台线程 ⇒ 线程堆积 ⇒ 测试报「死循环回归了」。
+    #    ⇒ 删掉它，保留上面那个会更新关节角的版本。
 
     @staticmethod
     def GetCurrentBase(mgr):
@@ -648,10 +651,35 @@ def main():
 
 
 def _exec(mod, spec):
+    # ⚠️⚠️【2026-10-27 16:58 关键修正】**跑脚本前把 stdout 重定向到 DEVNULL**
+    #   孪生脚本每条日志都 print()，几百行输出会填满 stdout 管道缓冲区
+    #   （Windows 默认 64KB）⇒ print() 永久阻塞
+    #   ⇒ 脚本看起来「卡在最后一步」，日志断在半截，
+    #     现象极具误导性（真机 GUI 控制台不阻塞，所以**只有测试挂**）。
+    #   ⇒ 排查这条花了好几轮 trace 才定位到。
+    #   ⇒ 现在：脚本的 print 全部丢弃（信息在日志文件里，本来就落盘了）。
+    try:
+        import sys
+        _devnull = open(os.devnull, 'w')
+        _old_stdout = sys.stdout
+        sys.stdout = _devnull
+    except Exception:
+        _devnull = None
+        _old_stdout = None
     try:
         spec.loader.exec_module(mod)
     except Exception as e:  # noqa: BLE001
-        print("runner exec err: %s: %s" % (type(e).__name__, e))
+        try:
+            print("runner exec err: %s: %s" % (type(e).__name__, e))
+        except Exception:
+            pass
+    finally:
+        if _old_stdout is not None:
+            try:
+                sys.stdout = _old_stdout
+                _devnull.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
