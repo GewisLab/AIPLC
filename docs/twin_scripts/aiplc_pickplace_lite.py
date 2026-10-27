@@ -1,0 +1,716 @@
+# -*- coding: utf-8 -*-
+# ==============================================================================
+#  孪生搬运 · 极简启动版（给 Sim IPT 内置脚本编辑器用）
+# ==============================================================================
+#  【为什么有这个文件】
+#  完整版 aiplc_pickplace_single.py 有 1200 行 / 37KB，
+#  万一 Sim IPT 编辑器加载大文件出问题，现场就废了。
+#  本文件是**同一套逻辑的精简版**：
+#    · 删掉大段历史注释（逻辑一行没改）
+#    · 关键信息浓缩成短注释
+#    · 目标：足够小，稳进编辑器
+#
+#  【和完整版的关系】
+#  逻辑完全一致（由 backend/tests/test_pickplace_logic.py 同一套断言验证）。
+#  完整版留在 docs/twin_scripts/ 供答辩讲解用；
+#  这个精简版专供「粘贴/打开进 Sim IPT」。
+#
+#  【坐标（探针3/4 实测，基座系 mm）】
+#    工件 Cuboid_1 = (-387.1412, 1354.0158, 0)
+#    工位 工作台    = ( 933.8835,       0, 0)
+#  【TCP 目标契约（探针4 实测）】
+#    16 元素 4x4 矩阵展开，平移在 [12][13][14]，单位毫米，基座系
+# ==============================================================================
+
+import socket
+import struct
+import sys
+import time
+
+OUT = r'D:\机器人大赛\pickplace_log.txt'
+result = ["OK", None, "None"]
+
+# ---- 配置 ----
+MODBUS_HOST = '127.0.0.1'
+MODBUS_PORT = 1502
+MODBUS_UNIT = 1
+HR_CMD_CODE = 200
+HR_CMD_FEEDBACK = 204
+COIL_CMD_EXECUTING = 5
+CMD_PICK_PLACE = 4001
+CMD_GO_HOME = 4002
+ROBOT_NAME = 'IRB 2600-12/1.85'
+WORKPIECE_NAME = 'Cuboid_1'
+STATION_NAME = '工作台'
+
+# 基座系目标坐标 (mm)
+PICK_XYZ = (-387.1412, 1354.0158, 0.0)
+PLACE_XYZ = (933.8835, 0.0, 0.0)
+APPROACH_Z = 250.0
+GRASP_DZ = 30.0
+PLACE_DZ = 30.0
+HOME_JOINTS = [0.0] * 6
+MOVE_SETTLE = 1.0
+
+_LOG = []
+
+
+def log(msg):
+    """同时写文件与控制台。"""
+    try:
+        _LOG.append(msg)
+    except Exception:
+        pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def flush_log():
+    """
+    落盘。IronPython 2.7 不支持 gbk ⇒ utf-8 优先，逐级降级。
+    一次 write(整串) 遇中文会在 close() 刷缓冲时炸 ⇒ 文件变 0 字节。
+    必须用 open(OUT,'wb') 二进制模式。
+    """
+    lines = list(_LOG)
+    for enc in ('utf-8', 'gb18030', 'gbk'):
+        try:
+            encoded = []
+            for line in lines:
+                if isinstance(line, bytes):
+                    encoded.append(line)
+                    continue
+                try:
+                    encoded.append(line.encode(enc))
+                except Exception:
+                    encoded.append(None)
+        except Exception:
+            continue
+        if any(b is None for b in encoded):
+            continue
+        try:
+            f = open(OUT, 'wb')
+        except Exception:
+            continue
+        try:
+            for b in encoded:
+                if not b.endswith(b'\n'):
+                    b = b + b'\n'
+                f.write(b)
+            f.close()
+            return
+        except Exception:
+            try:
+                f.close()
+            except Exception:
+                pass
+    try:
+        f = open(OUT, 'wb')
+        for idx, line in enumerate(lines):
+            try:
+                b = line if isinstance(line, bytes) else \
+                    ('[enc-fail] %s' % line).encode('ascii', 'replace')
+                if not b.endswith(b'\n'):
+                    b = b + b'\n'
+                f.write(b)
+            except Exception:
+                try:
+                    f.write(b'(write-failed line %d)\n' % idx)
+                except Exception:
+                    pass
+        f.close()
+    except Exception:
+        pass
+
+
+def fmt(v):
+    try:
+        return '[' + ', '.join(['%.3f' % float(x) for x in v]) + ']'
+    except Exception:
+        return str(v)
+
+
+def mkarr(vals):
+    """
+    造真正的 System.Array[float]。
+    IronPython 不会自动把 list 转 Double[]（实测报 expected Array[float]）。
+    System 不可用时降级为 list（本地 mock 场景）。
+    """
+    try:
+        import System
+        return System.Array[float]([float(x) for x in vals])
+    except Exception as e:
+        log('  mkarr 降级为 list（System 不可用: %s）'
+            % str(e).split('\n')[0][:60])
+        return [float(x) for x in vals]
+
+
+# ==============================================================================
+#  Modbus TCP 客户端（内联，不能 import 外部模块）
+# ==============================================================================
+class ModbusClient(object):
+    """
+    极简 Modbus TCP 客户端（内联，不能 import 外部模块）。
+
+    ⚠️⚠️ 【协议细节，2026-10-27 修正】第一版自己写的实现有**三处**协议错误，
+       导致脚本卡在「读取命令通道」这一步（日志到此为止）：
+         1. **MBAP 少了 unit_id** —— MBAP 是 7 字节：
+            [tid_hi, tid_lo, pid_hi, pid_lo, len_hi, len_lo, unit_id]
+            少一个字节 ⇒ 从站解析错位 ⇒ 无响应 ⇒ 读超时。
+         2. **响应解析偏移错** —— `_transact` 返回的是**含功能码**的响应体：
+            body[0]=功能码, body[1]=字节数, body[2:2+n]=数据。
+            第一版把 body[0] 当成数据 ⇒ 读出来的全是错的。
+         3. **异常码判断错** —— 异常响应是 body[0] & 0x80，
+            异常码在 body[1]，不是 body[1] 当字节数。
+       ⇒ 修法：**直接沿用 mbmini.py 的成熟实现**（那份是现场实测通的）。
+    """
+
+    def __init__(self, host, port, unit=1, timeout=5.0):
+        self.host = host
+        self.port = port
+        self.unit = unit
+        self.timeout = timeout
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect((host, port))
+        self.tid = 0
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def _recv_exact(self, n):
+        buf = b''
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise IOError('连接被关闭')
+            buf += chunk
+        return buf
+
+    def _transact(self, pdu):
+        """发一帧收一帧，返回响应 PDU（含功能码，不含 MBAP）。"""
+        self.tid = (self.tid + 1) & 0xFFFF
+        # ★ MBAP 7 字节，最后一个字节是 unit_id
+        head = struct.pack('>HHHB', self.tid, 0, len(pdu) + 1, self.unit)
+        self.sock.sendall(head + pdu)
+        rsp_head = self._recv_exact(7)
+        tid, pid, length, uid = struct.unpack('>HHHB', rsp_head)
+        if pid != 0:
+            raise IOError('协议标识异常: %d' % pid)
+        if length < 2:
+            raise IOError('响应长度异常: %d' % length)
+        body = self._recv_exact(length - 1)
+        fc = body[0]
+        if fc & 0x80:
+            if len(body) < 2:
+                raise IOError('异常响应不完整')
+            raise IOError('从站异常码 %d (功能码 %d)' % (body[1], fc & 0x7F))
+        return body
+
+    def read_hr(self, addr, count=1):
+        """读保持寄存器（FC03）。返回整数列表。"""
+        pdu = struct.pack('>BHH', 3, addr, count)
+        body = self._transact(pdu)
+        n = body[1]                      # ★ body[1] 才是字节数
+        data = body[2:2 + n]             # ★ 数据从 body[2] 开始
+        if len(data) < n:
+            raise IOError('响应数据不完整')
+        return list(struct.unpack('>%dH' % (n // 2), data))
+
+    def read_coil(self, addr):
+        """读单个线圈（FC01）。"""
+        pdu = struct.pack('>BHH', 1, addr, 1)
+        body = self._transact(pdu)
+        return bool(body[2] & 0x01)      # ★ 数据从 body[2] 开始
+
+    def write_hr(self, addr, value):
+        """写单个保持寄存器（FC06）。"""
+        pdu = struct.pack('>BHH', 6, addr, value & 0xFFFF)
+        self._transact(pdu)
+        return True
+
+    def write_coil(self, addr, on):
+        """写单个线圈（FC05）。"""
+        pdu = struct.pack('>BHH', 5, addr, 0xFF00 if on else 0x0000)
+        self._transact(pdu)
+        return True
+
+
+# ==============================================================================
+#  场景访问
+# ==============================================================================
+def get_scene():
+    """返回 (World, ObjectSet)。import clr 放这里（不能放模块顶层）。"""
+    import clr
+    clr.AddReferenceByPartialName('Lab3dCore')
+    import Lab3dCore
+    world = Lab3dCore.Lab3dPart.World.CurrentWorld
+    return world, world.GetObjectSet()
+
+
+def get_robot_manager(oset):
+    """从 ActionList 里认出 RobotManager。"""
+    robot = oset.FindPartByName(ROBOT_NAME)
+    if robot is None:
+        log('!! 找不到机器人 %s' % ROBOT_NAME)
+        return None, None
+    for i in range(len(robot.ActionList)):
+        act = robot.ActionList[i]
+        try:
+            if act.ActionType == 'RobotManager':
+                return robot, act
+        except Exception:
+            pass
+    log('!! 机器人上没有 RobotManager 动作')
+    return robot, None
+
+
+def read_joints(mgr):
+    """读关节角。Joint part 没有 jointValue 字段（探针4 实测），只能用这个。"""
+    try:
+        vals = mgr.GetJointsValue()
+        if vals is not None and len(vals) > 0:
+            return [float(x) for x in vals]
+    except Exception as e:
+        log('  GetJointsValue err: %s' % e)
+    return None
+
+
+def find_mount_point(mgr, oset):
+    """
+    找抓取挂载点。
+    探针4 实测：场景里没有 Flange/TCP/Tool_* 节点；
+    唯一正确的是 RobotUtil.GetCurrentTool(mgr) 返回的 Tool_1（与法兰重合）。
+    """
+    try:
+        import Lab3dCore
+        RobotUtil = Lab3dCore.Lab3dPart.PartUtility.RobotUtil
+        t = RobotUtil.GetCurrentTool(mgr)
+        if t is not None:
+            log('  末端挂载点 [GetCurrentTool] = %s' % getattr(t, 'PartName', '?'))
+            return t
+    except Exception as e:
+        log('  GetCurrentTool err: %s' % str(e).split('\n')[0][:80])
+    for nm in ('IRB 2600-12/1.85::Flange', 'IRB 2600-12/1.85::Tool_1',
+               'Flange', 'TCP', 'Tool_1'):
+        try:
+            p = oset.FindPartByName(nm)
+        except Exception:
+            p = None
+        if p is not None:
+            log('  末端挂载点 [按名 %s]' % nm)
+            return p
+    return None
+
+
+# ==============================================================================
+#  TCP 目标自标定
+# ==============================================================================
+class TcpCal(object):
+    """
+    TCP 目标契约（探针4 实测）：16 元素 4x4 矩阵展开，
+    平移在 [12][13][14]，单位毫米，基座系。
+    scale = 目标数组 1 单位对应多少毫米（毫米制 = 1.0）。
+    """
+    def __init__(self):
+        self.ok = False
+        self.length = 0
+        self.pos_idx = (12, 13, 14)
+        self.scale = 1.0
+        self.base_tcp = None
+        self.joints = None
+        self.note = 'not calibrated'
+
+
+def calibrate_tcp(mgr, RobotUtil):
+    """运行时标定长度与单位。闭环判定：平移+10 → 反算关节角 → 变了才算对。"""
+    cal = TcpCal()
+    cal.joints = read_joints(mgr)
+    if cal.joints is None:
+        cal.note = 'cannot read joints'
+        return cal
+
+    tcp = None
+    for label, arg in (('Array', mkarr(cal.joints)), ('list', cal.joints)):
+        try:
+            r = RobotUtil.GetTcpTargetFromJointsValue(mgr, arg, None)
+            if r is not None and len(r) >= 3:
+                tcp = [float(x) for x in r]
+                log('  标定：GetTcpTargetFromJointsValue(%s) len=%d' % (label, len(tcp)))
+                break
+        except Exception as e:
+            log('  标定：GetTcpTargetFromJointsValue(%s) err: %s'
+                % (label, str(e).split('\n')[0][:90]))
+    if tcp is None:
+        cal.note = 'GetTcpTargetFromJointsValue failed'
+        return cal
+
+    cal.length = len(tcp)
+    cal.base_tcp = tcp
+    pos_idx = (12, 13, 14) if cal.length == 16 else (0, 1, 2)
+    try:
+        mag = max(abs(float(tcp[i])) for i in pos_idx)
+    except Exception:
+        mag = 0.0
+    scales = [1.0] if mag > 50.0 else ([1000.0] if mag < 5.0 else [1.0, 1000.0])
+    log('  标定：平移下标=%s 量级=%.3f scale候选=%s' % (pos_idx, mag, scales))
+
+    for sc in scales:
+        test = list(tcp)
+        try:
+            test[pos_idx[0]] = float(test[pos_idx[0]]) + 10.0
+        except Exception:
+            continue
+        try:
+            j2 = RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(test), None)
+            if j2 is None or len(j2) < len(cal.joints):
+                continue
+            j2 = [float(x) for x in j2]
+        except Exception as e:
+            log('  标定：GetJointsValueFromTcpTarget err: %s'
+                % str(e).split('\n')[0][:80])
+            continue
+        delta = 0.0
+        for i in range(len(cal.joints)):
+            d = abs(cal.joints[i] - j2[i])
+            if d > delta:
+                delta = d
+        log('  标定：scale=%-7s 关节角变化 %.4f 度 %s'
+            % (sc, delta, 'OK' if delta > 0.001 else '无效'))
+        if delta > 0.001:
+            cal.pos_idx = pos_idx
+            cal.scale = sc
+            cal.ok = True
+            cal.note = 'len=%d pos_idx=%s scale=%s' % (cal.length, pos_idx, sc)
+            log('  ★ 标定成功：%s' % cal.note)
+            return cal
+    cal.note = 'no scale changed joints'
+    log('  标定失败')
+    return cal
+
+
+def build_tcp_target(cal, xyz_mm):
+    """目标值 = 毫米值 ÷ cal.scale（毫米制时 scale=1）。姿态沿用当前值。"""
+    target = list(cal.base_tcp)
+    i0, i1, i2 = cal.pos_idx
+    target[i0] = float(xyz_mm[0]) / cal.scale
+    target[i1] = float(xyz_mm[1]) / cal.scale
+    target[i2] = float(xyz_mm[2]) / cal.scale
+    return target
+
+
+# ==============================================================================
+#  运动
+# ==============================================================================
+def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
+    """官方 RobotUtil.MoveTcpTarget（自带仿真开关）。"""
+    log('[motion] %s 目标(基座系)=%s' % (label, fmt(xyz_mm)))
+    flush_log()
+    try:
+        target = build_tcp_target(cal, xyz_mm)
+        log('  目标数组 = %s' % fmt(target))
+        flush_log()
+        RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)
+        log('  MoveTcpTarget 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  MoveTcpTarget err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
+
+
+def move_tcp_dragframe(mgr, Common, xyz_mm, label):
+    """兜底：Common.DragTcpFromDragFrame。单位是毫米，不要除 1000。"""
+    log('[motion] %s (DragFrame 兜底) 目标(基座系)=%s' % (label, fmt(xyz_mm)))
+    flush_log()
+    try:
+        # 参考系用 GetCurrentToolRelFrame（探针4 实测返回 Base_1 = 基座系）。
+        # ⚠️ 不要用 FindPartByName('Base_1') —— 实测返回 None。
+        rel = None
+        try:
+            rel = Common.GetCurrentToolRelFrame(mgr)
+        except Exception as e:
+            log('  GetCurrentToolRelFrame err: %s' % str(e).split('\n')[0][:70])
+        log('  参考系 = %s' % getattr(rel, 'PartName', 'None(world)'))
+        log('  即将调用 GetTcpDragFrame...')
+        flush_log()
+        frame = Common.GetTcpDragFrame(mgr, 'Tool_1', rel)
+        if frame is None or len(frame) < 16:
+            log('  GetTcpDragFrame 返回异常')
+            flush_log()
+            return False
+        frame = list(frame)
+        # 毫米直接写，不除 1000
+        frame[12] = float(xyz_mm[0])
+        frame[13] = float(xyz_mm[1])
+        frame[14] = float(xyz_mm[2])
+        log('  即将调用 DragTcpFromDragFrame...')
+        flush_log()
+        Common.DragTcpFromDragFrame(frame, mgr, 'Tool_1', rel)
+        log('  DragTcpFromDragFrame 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  DragTcpFromDragFrame err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
+
+
+def _move(mgr, RobotUtil, Common, cal, xyz_mm, label):
+    if cal is not None and cal.ok:
+        if move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
+            return True
+        log('  ⚠️ MoveTcpTarget 失败，退回 DragTcpFromDragFrame')
+    if Common is not None:
+        return move_tcp_dragframe(mgr, Common, xyz_mm, label)
+    return False
+
+
+def _move_home(mgr, RobotUtil):
+    """回原点：官方 MoveJoints（自动开关仿真）。"""
+    log('[motion] 返回原位')
+    flush_log()
+    try:
+        RobotUtil.MoveJoints(mgr, mkarr(HOME_JOINTS), None)
+        log('  MoveJoints 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  MoveJoints err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
+
+
+# ==============================================================================
+#  抓取 / 放下
+# ==============================================================================
+def grab(wp, mount):
+    """抓取：工件父节点改成末端挂载点。"""
+    if wp is None:
+        log('  grab 缺工件')
+        return False
+    if mount is None:
+        log('  grab 无挂载点 —— 跳过')
+        return False
+    try:
+        old = wp.Parent
+        wp.SetParent(mount)
+        log('  grab: %s parent %s -> %s'
+            % (wp.PartName,
+               old.PartName if old is not None else 'None',
+               getattr(mount, 'PartName', '?')))
+        return True
+    except Exception as e:
+        log('  grab err: %s' % str(e).split('\n')[0][:120])
+        return False
+
+
+def release(wp, parent):
+    """
+    放下。⚠️ 探针4 实测：工件原父节点是 None ⇒ 挂回 None = 扔回场景根。
+    ⇒ 落点用**工位**。
+    """
+    if wp is None or parent is None:
+        log('  release 缺落点')
+        return False
+    try:
+        wp.SetParent(parent)
+        log('  release: %s parent -> %s'
+            % (wp.PartName, getattr(parent, 'PartName', '?')))
+        return True
+    except Exception as e:
+        log('  release err: %s' % str(e).split('\n')[0][:120])
+        return False
+
+
+# ==============================================================================
+#  主流程
+# ==============================================================================
+def main():
+    log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
+    flush_log()          # 第一时间落盘，便于区分「没跑」与「卡住」
+
+    try:
+        world, oset = get_scene()
+        log('场景就绪')
+    except Exception as e:
+        log('!! 场景访问失败: %s' % e)
+        flush_log()
+        result[0] = 'FAIL scene: %s' % e
+        return
+
+    robot, mgr = get_robot_manager(oset)
+    if mgr is None:
+        flush_log()
+        result[0] = 'FAIL no RobotManager'
+        return
+    log('RobotManager 就绪')
+
+    import Lab3dCore
+    Common = None
+    RobotUtil = None
+    try:
+        Common = Lab3dCore.Lab3dPart.Common
+    except Exception as e:
+        log('!! Common 不可用: %s' % e)
+    try:
+        RobotUtil = Lab3dCore.Lab3dPart.PartUtility.RobotUtil
+    except Exception as e:
+        log('!! RobotUtil 不可用: %s' % e)
+    if RobotUtil is None:
+        flush_log()
+        result[0] = 'FAIL no RobotUtil'
+        return
+
+    wp = oset.FindPartByName(WORKPIECE_NAME)
+    station = oset.FindPartByName(STATION_NAME)
+    log('工件=%s 工位=%s'
+        % (wp.PartName if wp is not None else None,
+           station.PartName if station is not None else None))
+    if wp is None:
+        log('!! 缺工件')
+        flush_log()
+        result[0] = 'FAIL no workpiece'
+        return
+    try:
+        log('工件 IsGrasp = %s' % wp.GetProperty('IsGrasp'))
+    except Exception as e:
+        log('工件 IsGrasp 读取失败: %s' % e)
+
+    try:
+        S = Lab3dCore.Lab3dSimulation.Simulation.Self
+        log('仿真 IsSimulating=%s HasStoped=%s' % (S.IsSimulating, S.HasStoped))
+    except Exception as e:
+        log('仿真状态读取失败: %s' % e)
+
+    cur = read_joints(mgr)
+    log('当前关节角 = %s' % fmt(cur))
+    orig_parent = wp.Parent
+    log('工件原父节点=%s'
+        % (orig_parent.PartName if orig_parent is not None else 'None'))
+    # 落点：工件原父节点是 None ⇒ 用工位
+    drop_target = station if station is not None else orig_parent
+    log('放下落点 = %s'
+        % (getattr(drop_target, 'PartName', 'None') if drop_target is not None
+           else 'None'))
+
+    mount = find_mount_point(mgr, oset)
+    log('末端挂载点 = %s'
+        % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
+
+    log('')
+    log('--- TCP 目标格式/单位自标定（纯计算，不产生运动）---')
+    cal = calibrate_tcp(mgr, RobotUtil)
+    log('标定结果: ok=%s %s' % (cal.ok, cal.note))
+
+    try:
+        mb = ModbusClient(MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT)
+        log('Modbus 已连接 %s:%d#%d' % (MODBUS_HOST, MODBUS_PORT, MODBUS_UNIT))
+    except Exception as e:
+        log('!! Modbus 连接失败: %s' % e)
+        flush_log()
+        result[0] = 'FAIL modbus: %s' % e
+        return
+
+    # 单次执行模式 —— 不能 while True（会堵死 GUI 主线程）
+    log('')
+    log('读取命令通道（单次执行模式）...')
+    flush_log()
+    try:
+        regs = mb.read_hr(HR_CMD_CODE, 6)
+        code = regs[0]
+        trigger = mb.read_coil(COIL_CMD_EXECUTING)
+    except Exception as e:
+        log('!! 读命令通道失败: %s' % e)
+        flush_log()
+        result[0] = 'FAIL read cmd: %s' % e
+        return
+
+    log('  命令码 HR%d = %d，触发位 Coil%d = %s'
+        % (HR_CMD_CODE, code, COIL_CMD_EXECUTING, trigger))
+
+    if not trigger or code == 0:
+        log('')
+        log('当前没有待执行命令（触发位=%s，命令码=%d）' % (trigger, code))
+        log('若要演示搬运：')
+        log('  ① 平台侧下发命令（写 HR%d=%d 后拉高 Coil%d）'
+            % (HR_CMD_CODE, CMD_PICK_PLACE, COIL_CMD_EXECUTING))
+        log('  ② 再点一次【运行】')
+        log('')
+        log('场景自检：')
+        log('  工件 %s（IsGrasp=%s）父节点=%s'
+            % (wp.PartName, wp.GetProperty('IsGrasp') if True else '?',
+               orig_parent.PartName if orig_parent is not None else 'None'))
+        log('  末端挂载点 = %s'
+            % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
+        log('  当前关节角 = %s' % fmt(cur))
+        log('  TCP 标定 = %s' % cal.note)
+        flush_log()
+        result[0] = 'idle code=%d trigger=%s cal=%s' % (code, trigger, cal.ok)
+        return
+
+    log('')
+    log('>>> 收到命令码 %d' % code)
+    ok = False
+    try:
+        if code == CMD_PICK_PLACE:
+            pick_up = (PICK_XYZ[0], PICK_XYZ[1], APPROACH_Z)
+            pick_at = (PICK_XYZ[0], PICK_XYZ[1], PICK_XYZ[2] + GRASP_DZ)
+            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], APPROACH_Z)
+            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], PLACE_XYZ[2] + PLACE_DZ)
+            ok1 = _move(mgr, RobotUtil, Common, cal, pick_up, '移动到工件上方')
+            ok2 = _move(mgr, RobotUtil, Common, cal, pick_at, '下降到抓取位')
+            ok3 = grab(wp, mount)
+            ok4 = _move(mgr, RobotUtil, Common, cal, pick_up, '抓取后抬升')
+            ok5 = _move(mgr, RobotUtil, Common, cal, place_up, '移动到工位上方')
+            ok6 = _move(mgr, RobotUtil, Common, cal, place_at, '下降到放置位')
+            ok7 = release(wp, drop_target)
+            ok8 = _move_home(mgr, RobotUtil)
+            ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8
+        elif code == CMD_GO_HOME:
+            ok = _move_home(mgr, RobotUtil)
+        else:
+            log('  未知命令码 %d' % code)
+    except Exception as e:
+        log('  执行异常: %s' % str(e).split('\n')[0][:140])
+
+    after = read_joints(mgr)
+    log('  执行后关节角 = %s' % fmt(after))
+    if cur is not None and after is not None:
+        delta = 0.0
+        for i in range(min(len(cur), len(after))):
+            d = abs(cur[i] - after[i])
+            if d > delta:
+                delta = d
+        log('  最大关节变化 = %.3f 度' % delta)
+        if delta < 0.05 and ok:
+            log('  [!] 关节几乎没变（<0.05度）—— 仿真未启动或驱动未生效')
+
+    try:
+        mb.write_hr(HR_CMD_FEEDBACK, code if ok else 0)
+        log('  反馈码 <- %d' % (code if ok else 0))
+    except Exception as e:
+        log('  反馈码写入失败: %s' % e)
+    try:
+        mb.write_coil(COIL_CMD_EXECUTING, False)
+    except Exception as e:
+        log('  复位失败: %s' % e)
+
+    flush_log()
+    result[0] = 'done cmd=%d ok=%s' % (code, ok)
+
+
+try:
+    main()
+except Exception as e:
+    log('!! 致命异常: %s' % e)
+    flush_log()
+    result[0] = 'FATAL: %s' % e

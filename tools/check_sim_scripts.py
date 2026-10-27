@@ -44,8 +44,10 @@ TWIN = ROOT / "docs" / "twin_scripts"
 DEFAULT_TARGETS = [
     TWIN / "probe_api.py",
     TWIN / "probe_coordinates.py",
+    TWIN / "probe_scene.py",
     TWIN / "aiplc_pickplace.py",
     TWIN / "aiplc_pickplace_single.py",
+    TWIN / "aiplc_pickplace_lite.py",
 ]
 
 # Py3 已移除、IronPython 2.7 里也没有的写法

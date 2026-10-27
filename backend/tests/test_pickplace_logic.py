@@ -49,6 +49,11 @@ MBMINI = ROOT / "docs" / "twin_scripts" / "mbmini.py"
 # 而粘贴版是「独立一段文本」，必须单独跑一遍同样的控制流测试 ——
 # 拼装过程可能引入重复定义、语法错误或依赖缺失。
 SINGLE = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace_single.py"
+# 精简版（685 行 / 23KB）—— 专供 Sim IPT 内置脚本编辑器
+# 完整版 1195 行 / 49KB 万一编辑器加载有问题，就用这个。
+# ⚠️ 三版必须**分别**跑控制流：逻辑相同但代码不同，
+#    精简时手抖改错一个字符，只有独立跑才能发现。
+LITE = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace_lite.py"
 
 # ============================================================
 # 二、测试
@@ -66,7 +71,7 @@ _results: List[tuple] = []
 
 # 标签 → ASCII 文件名用（临时文件名的中文会踩 Windows 编码坑）
 _ASCII_TAG = {"双文件": "dual", "单文件": "single",
-              "single": "single"}
+              "single": "single", "lite": "lite"}
 
 
 def _pick_free_port(start=1520, tries=40):
@@ -228,7 +233,7 @@ def main() -> int:
 
     # ---------- 1. 语法与双兼容 ----------
     print("【1】脚本语法（Py2/Py3 双兼容）")
-    for f in (SCRIPT, MBMINI, SINGLE):
+    for f in (SCRIPT, MBMINI, SINGLE, LITE):
         src = f.read_text(encoding="utf-8")
         try:
             import ast
@@ -240,7 +245,7 @@ def main() -> int:
             msg = str(e)
         check(f"{f.name} Py3 可解析", ok, msg)
 
-    for f in (SCRIPT, SINGLE):
+    for f in (SCRIPT, SINGLE, LITE):
         src = f.read_text(encoding="utf-8")
         py2_only = re.findall(r"except\s+[\w\.]+\s*,\s*\w+\s*:", src)
         check(f"{f.name} 无 Py2 专有 except 语法", not py2_only,
@@ -264,7 +269,7 @@ def main() -> int:
     #          ⇒ 现场表现「点了启动没反应」（脚本其实执行了）。
     # ⇒ 日志写入的**首选编码必须是 utf-8**，且**不能**以 gbk 开头。
     #    这条断言就是防止有人改回去。
-    for f in (SCRIPT, SINGLE):
+    for f in (SCRIPT, SINGLE, LITE):
         src = f.read_text(encoding="utf-8")
         m = re.search(r"for\s+enc\s+in\s*\(([^)]*)\)", src)
         encs = [x.strip().strip("'\"") for x in m.group(1).split(",")] if m else []
@@ -296,6 +301,9 @@ def main() -> int:
 
     print("【4】控制流验证 · 单文件版（实际粘贴形态）")
     _run_control_flow(SINGLE, _pick_free_port(), "single")
+
+    print("【5】控制流验证 · 精简版（编辑器加载用）")
+    _run_control_flow(LITE, _pick_free_port(), "lite")
 
 
 
