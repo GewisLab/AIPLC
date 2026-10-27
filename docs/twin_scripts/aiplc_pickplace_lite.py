@@ -27,7 +27,19 @@ import struct
 import sys
 import time
 
-OUT = r'D:\机器人大赛\pickplace_log.txt'
+#: 日志输出路径。
+#: ⚠️【2026-10-27 17:38】**带时间戳**，否则每次运行都覆盖上一份
+#:    ⇒ 排查「上次到底跑到哪」时看不到历史。
+#:    同时把最新一份复制到 pickplace_log.txt，方便监控脚本读固定路径。
+#: ★ 可用环境变量 AIPLC_LOG_OUT 覆盖（本地回归测试用；
+#:   否则测试会写到真实路径，测试读不到 ⇒ 假失败）。
+import os as _os_mod
+import time as _time_mod
+_TS = _time_mod.strftime('%H%M%S')
+OUT = _os_mod.environ.get('AIPLC_LOG_OUT') or \
+    r'D:\机器人大赛\pickplace_log_%s.txt' % _TS
+OUT_LATEST = _os_mod.environ.get('AIPLC_LOG_LATEST') or \
+    r'D:\机器人大赛\pickplace_log.txt'
 result = ["OK", None, "None"]
 
 # ★★ 脚本版本戳 —— **每次改脚本都要改这里**
@@ -36,7 +48,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v9-20261027-1720'
+SCRIPT_VERSION = 'v11-20261027-1815'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -58,16 +70,30 @@ APPROACH_Z = 250.0
 GRASP_DZ = 30.0
 PLACE_DZ = 30.0
 REL_HOME_JOINTS = [0.0] * 6   # 回原点目标（度），与双文件版同名
+#: ★★【2026-10-27 17:45】**自建插值的步数与每步间隔**
+#:
+#: 为什么要插值：`ReachJoints` 是**瞬时到位**（直接设定关节角，0.2s 返回），
+#: 六步搬运全程 ≈ 1 秒 ⇒ **肉眼几乎看不见** ⇒ 现场演示像是「没反应」。
+#: ⇒ 自己在 `ReachJoints` 之前插几帧，逐帧 sleep ⇒ 运动有过程，看得清。
+#:
+#: ★ 为什么不直接用官方的 `Move*`（自带插值动画）：
+#:   探针14 实测 MoveTcpTarget / MoveJointsWithTcpTarget /
+#:   MoveTcpTargetWithJoints **全部阻塞**（要等仿真循环推进，
+#:   而脚本在 GUI 线程同步执行 ⇒ 死等）⇒ 官方动画在脚本里用不了。
+#: ⇒ 自己插值是**唯一可行**的平滑方案。
+#: ★ 本地回归测试时置 1（跳过插值里的 sleep）—— 见 reach_joints_interp 里的说明
+SKIP_INTERP_SLEEP = bool(_os_mod.environ.get('AIPLC_SKIP_INTERP_SLEEP'))
+
+INTERP_STEPS = 12            # 每次运动分几步
+INTERP_STEP_SLEEP = 0.055    # 每步间隔（秒）⇒ 一步约 0.66 秒
+INTERP_MIN_DEG = 1.0         # 关节变化小于此值就不插值（原地不动）
+
 #: 每次运动后的等待（秒）
 #: ⚠️【2026-10-27 17:15】ReachJoints 是**瞬时到位**（探针14 实测 0.2s 返回），
 #:    原值 1.0 秒 × 5 步 = 5 秒，测试会超时 ⇒ 降到 0.15。
 MOVE_SETTLE = 0.15
 
 _LOG = []
-
-#: 落盘诊断开关（排查 flush_log 卡住时打开）
-FLUSH_TRACE = False
-
 
 def log(msg):
     """
@@ -94,10 +120,6 @@ def flush_log():
     必须用 open(OUT,'wb') 二进制模式。
     """
     lines = list(_LOG)
-    if FLUSH_TRACE:
-        _ft = open(OUT + '.trace', 'ab')
-        _ft.write(('flush begin lines=%d\n' % len(lines)).encode('ascii'))
-        _ft.close()
     for enc in ('utf-8', 'gb18030', 'gbk'):
         try:
             encoded = []
@@ -113,32 +135,26 @@ def flush_log():
             continue
         if any(b is None for b in encoded):
             continue
-        if FLUSH_TRACE:
-            _ft = open(OUT + '.trace', 'ab')
-            _ft.write(('  enc=%s open...\n' % enc).encode('ascii'))
-            _ft.close()
         try:
             f = open(OUT, 'wb')
         except Exception:
             continue
-        if FLUSH_TRACE:
-            _ft = open(OUT + '.trace', 'ab')
-            _ft.write(('  enc=%s opened\n' % enc).encode('ascii'))
-            _ft.close()
         try:
             for b in encoded:
                 if not b.endswith(b'\n'):
                     b = b + b'\n'
                 f.write(b)
-            if FLUSH_TRACE:
-                _ft = open(OUT + '.trace', 'ab')
-                _ft.write(('  enc=%s wrote all\n' % enc).encode('ascii'))
-                _ft.close()
             f.close()
-            if FLUSH_TRACE:
-                _ft = open(OUT + '.trace', 'ab')
-                _ft.write(('  enc=%s closed ok\n' % enc).encode('ascii'))
-                _ft.close()
+            # ★ 同时写一份「最新」到固定路径，方便监控脚本读
+            try:
+                f2 = open(OUT_LATEST, 'wb')
+                for b in encoded:
+                    if not b.endswith(b'\n'):
+                        b = b + b'\n'
+                    f2.write(b)
+                f2.close()
+            except Exception:
+                pass
             return
         except Exception:
             try:
@@ -568,6 +584,75 @@ def _call_with_timeout(mgr, fn, label, timeout_s=20.0, use_thread=False):
 J0_SNAPSHOT = [None]
 
 
+def reach_joints_interp(mgr, RobotUtil, j_target, label):
+    """
+    ★ **自建插值**到位：把 `ReachJoints` 拆成 N 帧，逐帧 sleep。
+
+    【为什么需要】
+    `ReachJoints` 瞬时到位（0.2s 返回），六步搬运全程 ≈ 1 秒
+    ⇒ 肉眼几乎看不见 ⇒ 现场像「没反应」（2026-10-27 17:40 实测：
+    用户连点四次【启动】，其实**每次都成功**了，只是太快看不见）。
+
+    【为什么不用官方的 Move*】
+    探针14 实测 Move* 系列**全部阻塞** ⇒ 官方动画在脚本里用不了。
+    ⇒ 自己插帧是唯一可行的平滑方案。
+
+    【安全】
+    · 每帧都用 `ReachJoints`（实测不阻塞、不会挂死）
+    · 关节变化 < 1 度 ⇒ 不插值（原地不动，没必要）
+    · 插值途中任何异常 ⇒ 直接跳到终点（保证最终一定到位）
+
+    返回 True 表示到位。
+    """
+    try:
+        cur = [float(x) for x in mgr.GetJointsValue()]
+    except Exception:
+        cur = None
+    if cur is None or j_target is None:
+        return False
+    try:
+        max_delta = max(abs(float(j_target[k]) - cur[k])
+                        for k in range(min(len(cur), len(j_target))))
+    except Exception:
+        max_delta = 999.0
+    if max_delta < INTERP_MIN_DEG:
+        # 几乎不用动 ⇒ 直接到位
+        try:
+            RobotUtil.ReachJoints(mgr, mkarr(j_target), None)
+            return True
+        except Exception:
+            return False
+
+    n = INTERP_STEPS
+    for i in range(1, n + 1):
+        frac = float(i) / n
+        frame = list(cur)
+        for k in range(min(len(frame), len(j_target))):
+            frame[k] = cur[k] + (float(j_target[k]) - cur[k]) * frac
+        try:
+            RobotUtil.ReachJoints(mgr, mkarr(frame), None)
+        except Exception as e:
+            log('    插值第 %d/%d 帧 err: %s'
+                % (i, n, str(e).split('\n')[0][:70]))
+            flush_log()
+            # 出错也保证到位
+            try:
+                RobotUtil.ReachJoints(mgr, mkarr(j_target), None)
+            except Exception:
+                pass
+            return False
+        # ★ 本地回归测试里**跳过 sleep**：
+        #   脚本在 runner 的**子线程**里跑，而主线程在连续读 Modbus
+        #   （`for _ in range(80): read_holding_registers`），
+        #   主线程几乎不释放 GIL ⇒ 子线程的 `time.sleep` 等不到 GIL ⇒ 卡死。
+        #   真机里脚本跑在 GUI 线程，没有这个问题 ⇒ 插值正常。
+        #   ⇒ 用环境变量让测试环境跳过 sleep（只影响等待，不影响逻辑）。
+        if not SKIP_INTERP_SLEEP:
+            time.sleep(INTERP_STEP_SLEEP)
+    flush_log()
+    return True
+
+
 def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     """
     驱动机器人到 TCP 目标。**六路回退**，谁先奏效用谁。
@@ -630,7 +715,13 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     #     Reach* 是直接设定，瞬时完成。）
     cands = []
 
-    # 1) ReachJoints —— ★ 实测唯一可用的（0.2s）
+    # 1) ★ 自建插值（★ 现场演示用：运动有过程，看得见）
+    if j_target is not None:
+        cands.append(('ReachJoints(插值)',
+                      lambda: reach_joints_interp(mgr, RobotUtil,
+                                                  j_target, label)))
+
+    # 1b) ReachJoints —— 直接到位（插值的兜底）
     if j_target is not None:
         cands.append(('ReachJoints',
                       lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
@@ -742,8 +833,10 @@ def _move_home(mgr, RobotUtil):
     log('[motion] 返回原位')
     flush_log()
     try:
-        RobotUtil.ReachJoints(mgr, mkarr(REL_HOME_JOINTS), None)
-        log('  ReachJoints(回原点) 已返回')
+        # ★ 回原点也走插值（现场演示要看得见复位过程）
+        ok_interp = reach_joints_interp(mgr, RobotUtil,
+                                         list(REL_HOME_JOINTS), '回原点')
+        log('  ReachJoints(回原点) 已返回（插值=%s）' % ok_interp)
         flush_log()
         return True
     except Exception as e:
@@ -970,6 +1063,7 @@ def release(wp, parent):
 # ==============================================================================
 def main():
     log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
+    log('日志文件: %s' % OUT)
     log('脚本版本: %s' % SCRIPT_VERSION)
     _sc = _selfcheck()
     log('自检: %s' % _sc)

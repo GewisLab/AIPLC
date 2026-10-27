@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -74,8 +75,10 @@ def _install_clr_stub():
 def _load_script():
     """加载脚本模块（截掉末尾的 main() 调用，它会去访问 Sim IPT 场景）。"""
     src = SCRIPT.read_text(encoding="utf-8")
-    src = src.replace(r"OUT = r'D:\机器人大赛\pickplace_log.txt'",
-                      "OUT = r'%s'" % LOG_PATH)
+    # ★【2026-10-27 18:12】OUT 的定义已改成**多行表达式**（带时间戳 + 环境变量），
+    #   原来的字符串替换不再命中 ⇒ 改用**环境变量**指定路径。
+    os.environ['AIPLC_LOG_OUT'] = str(LOG_PATH)
+    os.environ['AIPLC_LOG_LATEST'] = str(LOG_PATH)
     # 截掉末尾的 main() 调用（用「最后一个顶层 try:」定位，格式变化也命中）
     idx = src.rfind("\ntry:")
     if idx > 0 and "main()" in src[idx:]:

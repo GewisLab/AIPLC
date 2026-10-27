@@ -38,24 +38,29 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v9.py", "v9-20261027-1720"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v9.py",
-     "v9-20261027-1720"),
-    # ★ v9lite：单文件自包含 + 内联 Modbus，**只有 50KB**
-    #   （single_v9 有 148KB，Sim IPT 编辑器可能加载不动）
-    ("aiplc_pickplace_v9lite.py", "aiplc_pickplace_v9lite.py",
-     "v9-20261027-1720"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v11.py", "v11-20261027-1815"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v11.py",
+     "v11-20261027-1815"),
+    # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
+    #   （推荐用这个，Sim IPT 编辑器加载最稳）
+    ("aiplc_pickplace_v11lite.py", "aiplc_pickplace_v11lite.py",
+     "v11-20261027-1815"),
 ]
 
 #: 关键特征（必须在文件里出现）
 REQUIRED = [
-    "1) ReachJoints",                 # 驱动回退：ReachJoints 排第一
+    # ★ 2026-10-27 18:30：候选首项是「自建插值」
+    #   （ReachJoints 瞬时到位 ⇒ 六步 1 秒 ⇒ 肉眼看不见 ⇒ 现场像「没反应」）
+    "1) ★ 自建插值",
+    "1b) ReachJoints",                # 插值的兜底
     "SCRIPT_VERSION",
     "def main(",
     # ★ 反馈码必须在「回原点」之前回写（否则回原点一卡住，平台永远收不到）
     "反馈码 <- %d（搬运本体结果）",
     # ★ 回原点用 ReachJoints（MoveJoints 会阻塞）
     "ReachJoints(回原点)",
+    # ★ 必须有自建插值（否则运动瞬移，肉眼看不见）
+    "def reach_joints_interp",
 ]
 
 
@@ -142,7 +147,7 @@ def main() -> int:
             continue
 
         # v9lite 本身就是最终形态，不加说明头
-        if "v9lite" in dst_name:
+        if "lite" in dst_name:
             (TARGET / dst_name).write_text(text, encoding="utf-8",
                                          newline="\n")
             problems3 = verify(text, dst_name, expect_ver)

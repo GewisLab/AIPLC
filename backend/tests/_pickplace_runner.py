@@ -490,6 +490,19 @@ def main():
         except OSError:
             pass
 
+    # ★ 告诉脚本把日志写到这个临时路径（否则脚本写死 D://机器人大赛//...，
+    #   测试读不到 ⇒ 假失败）。2026-10-27 17:40 加。
+    try:
+        os.environ['AIPLC_LOG_OUT'] = str(logp)
+        os.environ['AIPLC_LOG_LATEST'] = str(logp)
+        # ★ 跳过插值里的 sleep（2026-10-27 17:58）
+        #   脚本在**子线程**里跑，主线程在连续读 Modbus ⇒ 主线程几乎不释放 GIL
+        #   ⇒ 子线程的 time.sleep 等不到 GIL ⇒ 卡死（表现为「脚本没跑完」）。
+        #   真机跑在 GUI 线程，没有这个问题 ⇒ 插值正常。
+        os.environ['AIPLC_SKIP_INTERP_SLEEP'] = '1'
+    except Exception:
+        pass
+
     spec = importlib.util.spec_from_file_location("pickplace_under_test",
                                                   script_path)
     mod = importlib.util.module_from_spec(spec)
@@ -598,6 +611,14 @@ def main():
         check("末个 TCP 目标 = 工位放置位（基座系/毫米）",
               okl, "实际 %s 期望 %s" % (tl, wantl))
 
+    try:
+        _pp = scene["workpiece"].Parent
+        _pn = getattr(_pp, "PartName", None) if _pp is not None else None
+        print("  [诊断] 工件父节点对象 = %r  PartName = %r"
+              % (_pp, _pn))
+        print("  [诊断] 工件 calls = %s" % (scene["workpiece"].calls[-6:],))
+    except Exception as e:
+        print("  [诊断] 读取父节点失败: %s" % e)
     after_parent = scene["workpiece"].Parent.PartName
     # ⚠️【探针4 实测】工件原父节点是 None ⇒ 落点应是**工位（工作台）**，
     #   不是挂回 None（挂回 None = 扔回场景根，位置乱）。
@@ -611,6 +632,17 @@ def main():
           "A1~A6 = " + ", ".join("%.3f" % v for v in joints))
 
     # logp 已在启动脚本前定义并清理过
+    # ★ 脚本的 OUT 可能**带时间戳**（2026-10-27 17:38 加的，为了留存每次运行）
+    #   ⇒ 固定路径找不到时，按通配取**最新的**那个。
+    if not logp.exists():
+        try:
+            _cands = sorted(logp.parent.glob(
+                "aiplc_test_log_%s*.txt" % tag),
+                key=lambda p: p.stat().st_mtime)
+            if _cands:
+                logp = _cands[-1]
+        except Exception:
+            pass
     if logp.exists():
         # ⚠️ 【2026-10-26】脚本现在写 **GBK**（现场直接打开就是可读中文），
         #    但历史上也写过 UTF-8 ⇒ 两种都要能读。

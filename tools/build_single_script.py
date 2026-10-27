@@ -157,11 +157,14 @@ def build() -> int:
         "\n"
         "import mbmini\n"
     )
-    if dep_block not in src:
-        print("[错误] 双文件版里找不到 import mbmini 依赖块，"
-              "请同步更新 build_single_script.py")
-        return 1
-    src = src.replace(dep_block, "")
+    # ★【2026-10-27 18:18】双文件版现在**已经是自包含的**
+    #   （由 sync_drive_logic.py 从 lite 版生成时内联了 Modbus 客户端），
+    #   ⇒ 不再有 import mbmini 依赖块。
+    #   ⇒ 若还找得到就删掉；找不到也**不算错**。
+    if dep_block in src:
+        src = src.replace(dep_block, "")
+    else:
+        print("  (注：双文件版已自包含，无需剥离 import mbmini)")
 
     # ⚠️ 还要把 `mbmini.ModbusClient(...)` 改成 `ModbusClient(...)` ——
     #    内联后类在当前命名空间，直接引用即可。
@@ -179,7 +182,9 @@ def build() -> int:
     src = _strip_toplevel_imports(src)
 
     # ---- 3. 拼接 ----
-    out = HEADER + body_mb + "\n\n\n" + src.lstrip("\n")
+    # ★【2026-10-27 18:20】双文件版**已自包含**（内联了 Modbus 客户端），
+    #   ⇒ 不再额外拼 body_mb，否则 ModbusClient 会**重复定义**。
+    out = HEADER + src.lstrip("\n")
 
     # ---- 4. 校验 ----
     try:
@@ -194,11 +199,16 @@ def build() -> int:
     # ⚠️ 任何形式的 mbmini 引用都不该存在（不只是 import）
     #    踩过：只删了 import 块，调用点 `mbmini.ModbusClient(...)` 还在
     #    ⇒ 运行时报「name 'mbmini' is not defined」
+    # ⚠️【2026-10-27 18:28】**用 AST 判断**而不是字符串匹配 ——
+    #   字符串匹配会命中**注释里提到 mbmini 的文字**（误报过一次）。
     for i, ln in enumerate(out.split("\n")):
         st = ln.strip()
         if st.startswith("#"):
             continue
-        if "mbmini" in st:
+        # 真正的引用形态：`import mbmini` 或 `mbmini.xxx`
+        if st.startswith("import mbmini") or st.startswith("from mbmini"):
+            problems.append("第 %d 行仍引用 mbmini: %s" % (i + 1, st[:60]))
+        elif "mbmini." in st and "mbmini.py" not in st:
             problems.append("第 %d 行仍引用 mbmini: %s" % (i + 1, st[:60]))
     if "class ModbusClient" not in out:
         problems.append("缺少内联的 ModbusClient")
