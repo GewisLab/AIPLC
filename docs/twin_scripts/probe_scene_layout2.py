@@ -105,7 +105,13 @@ def _body():
     rec('=' * 72)
     rec('[B] IK 往返一致性验证（给基座系目标 → 解关节 → 正算回来）')
     rec('=' * 72)
-    POSE = [float(x) for x in tcp0[0:12]]     # 沿用当前姿态
+    # ★ 必须是**完整 16 元素**（旋转 12 + 平移 3 + 齐次 1）
+    #   之前截成 12 个 ⇒ t[12] 越界 ⇒ IndexError（22:34 实测）
+    POSE = [float(x) for x in tcp0]           # 沿用当前完整矩阵
+
+    if len(POSE) < 16:
+        rec('!! TCP 矩阵只有 %d 个元素（应为 16）⇒ 无法继续' % len(POSE))
+        return
 
     def roundtrip(x, y, z):
         t = list(POSE)
