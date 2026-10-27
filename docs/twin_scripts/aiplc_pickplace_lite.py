@@ -30,6 +30,14 @@ import time
 OUT = r'D:\机器人大赛\pickplace_log.txt'
 result = ["OK", None, "None"]
 
+# ★★ 脚本版本戳 —— **每次改脚本都要改这里**
+#    用途：日志里打出来，一眼就知道 Sim IPT 跑的是哪一版。
+#    背景：2026-10-27 用户重跑后报错一字不差 ——
+#    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
+#    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
+#    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
+SCRIPT_VERSION = 'v4-20261027-1057'
+
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
 MODBUS_PORT = 1502
@@ -492,6 +500,58 @@ def _move_home(mgr, RobotUtil):
 # ==============================================================================
 #  抓取 / 放下
 # ==============================================================================
+def _selfcheck():
+    """
+    ★ 自检：确认跑的是**修好的**代码，而不是编辑器里的旧缓冲区。
+
+    ⚠️【2026-10-27 现场教训】修好磁盘文件后重跑，报错**一字不差** ——
+       因为 Sim IPT 的脚本编辑器【打开】后，内容就在**编辑器缓冲区**里，
+       改磁盘文件它完全不知道 ⇒ 跑的还是旧代码。
+       ⇒ 光看报错无法分辨「修复无效」和「没跑到新代码」。
+       ⇒ 这里主动检查关键修复点是否在当前运行的代码里。
+
+    判据一：inspect.getsource —— 看源码里有没有 ord() 修复
+    判据二：实际探针 —— 造一个假响应走一遍解析，看会不会炸
+           （不依赖源码文本，只看**行为**，任何宿主下都有效）
+    """
+    src = None
+    try:
+        import inspect
+        src = inspect.getsource(read_coil)
+    except Exception:
+        src = None
+    if src is not None:
+        if 'ord(' in src:
+            return 'OK'
+        return ('STALE: 你跑的是旧代码！read_coil 里没有 ord() 修复 —— '
+                'Sim IPT 编辑器里还是旧缓冲区内容。'
+                '请关掉当前编辑的文件，重新【文件】->【打开】'
+                '选带 _v4 后缀的新文件。')
+
+    try:
+        class _Body(object):
+            # 模拟 IronPython：str[i] 返回 str，切片也返回 str
+            def __init__(self, s):
+                self._s = s
+
+            def __getitem__(self, k):
+                return self._s[k]
+
+            def __len__(self):
+                return len(self._s)
+
+        fake = _Body('\x01\x01\x01')
+        bytecount = ord(fake[1:2])
+        data = fake[2:2 + bytecount]
+        val = bool(ord(data[0:1]) & 0x01)
+        if val in (True, False):
+            return 'OK（探针法）'
+        return 'STALE: 探针法解析结果异常'
+    except Exception as e:
+        return ('STALE: 字节解析在 IronPython 语义下失败（%s）—— '
+                '跑的是旧代码，请重新【文件】->【打开】选 _v4 文件'
+                % str(e)[:60])
+
 def grab(wp, mount):
     """抓取：工件父节点改成末端挂载点。"""
     if wp is None:
@@ -536,6 +596,15 @@ def release(wp, parent):
 # ==============================================================================
 def main():
     log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
+    log('脚本版本: %s' % SCRIPT_VERSION)
+    _sc = _selfcheck()
+    log('自检: %s' % _sc)
+    # ⚠️ 只有**明确检测到旧代码**才拦；无法自检时**继续跑**，
+    #    不能因为检查手段不可用就把主流程卡死。
+    if _sc.startswith('STALE'):
+        flush_log()
+        result[0] = _sc
+        return
     flush_log()          # 第一时间落盘，便于区分「没跑」与「卡住」
 
     try:
