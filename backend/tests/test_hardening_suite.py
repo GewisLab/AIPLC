@@ -243,9 +243,23 @@ try:
 
     # --- 3.5 网络异常（模拟 HTTP 错误）→ 降级 ---
     import urllib.error
+    import io as _io
+
+    # 【2026-10-27 修 review：伪 HTTPError 必须有真实可读的 body】
+    # 原来写的是：
+    #     raise urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+    # fp=None 时 e.read() 返回**空 bytes**，于是生产侧的
+    #     detail = e.read().decode("utf-8", errors="ignore")[:300]
+    # 拿到的是空串 —— 降级路径虽然能跑通，但**错误详情全丢了**，
+    # 测不出「生产侧有没有正确提取错误信息」。
+    #
+    # 真实服务端返回 401 时 body 是 JSON（{"error":"invalid api key"}），
+    # 这里用 BytesIO 模拟一个真实可读的 body。
+    _ERR_BODY = b'{"error":"invalid api key"}'
 
     def _raise_http(*a, **kw):
-        raise urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+        raise urllib.error.HTTPError("u", 401, "Unauthorized", {},
+                                     _io.BytesIO(_ERR_BODY))
 
     _orig_urlopen = llm_mod.urllib.request.urlopen
     llm_mod.urllib.request.urlopen = _raise_http
@@ -261,6 +275,19 @@ try:
         check("HTTP 错误时 fail_count +1（失败被计数，不是静默）",
               after_fail == before_fail + 1,
               f"{before_fail} -> {after_fail}")
+    finally:
+        llm_mod.urllib.request.urlopen = _orig_urlopen
+
+    # 【补充】走**不带 fallback** 的路径，验证错误详情被完整保留 ——
+    # 上面那条降级用例拿不到 detail（fallback 直接返回了），
+    # 所以这里单独测一次「生产侧真的读到了 body」。
+    llm_mod.urllib.request.urlopen = _raise_http
+    try:
+        client.api_key = "fake-key"
+        ok4, err4 = client.chat(prompt="测试", system="s", timeout=2.0)
+        check("HTTP 错误时返回错误详情（含服务端 body，不是空串）",
+              ok4 is False and "invalid api key" in (err4 or ""),
+              f"ok={ok4} err={err4!r}")
     finally:
         llm_mod.urllib.request.urlopen = _orig_urlopen
 
@@ -367,12 +394,36 @@ check("get_status 返回答辩取证需要的字段",
       f"实际字段：{sorted(s)}")
 
 # --- 7.1 sample_hz_ok 的判定边界 ---
-# 判据是 sample_hz >= METRIC_SAMPLE_MIN_HZ
-hz = s.get("sample_hz", 0.0)
-check("sample_hz_ok 与 sample_hz 的判定一致（>= 阈值）",
-      s.get("sample_hz_ok") == (hz >= config.METRIC_SAMPLE_MIN_HZ),
-      f"hz={hz} 阈值={config.METRIC_SAMPLE_MIN_HZ} "
-      f"ok={s.get('sample_hz_ok')}")
+#
+# 【2026-10-27 修 review：不能用显示值反推判定】
+# 原来这里写的是：
+#     hz = s.get("sample_hz", 0.0)
+#     check("sample_hz_ok 与 sample_hz 的判定一致（>= 阈值）",
+#           s.get("sample_hz_ok") == (hz >= config.METRIC_SAMPLE_MIN_HZ), ...)
+#
+# 问题：get_status() 返回的 sample_hz 是**取整后的显示值**
+# round(self._sample_hz, 1)，而 sample_hz_ok 由**未取整原值**算出：
+#     hz_ok = self._sample_hz >= config.METRIC_SAMPLE_MIN_HZ
+#
+# 真实采集率落在 [9.95, 10.0)（例如 9.97Hz —— 刚达标设备的常见实测值）时：
+#     sample_hz 显示 10.0 → 期望 True
+#     但生产侧 sample_hz_ok 是 False（9.97 < 10）
+# ⇒ 断言 FAIL，**被误读成生产逻辑出错**，实际生产是对的。
+#
+# 更糟的是：它紧挨着下面那段注释（明写「不能拿显示值反推」），
+# 同一处改动内部自相矛盾。
+#
+# 修法：判据与生产侧用**同一个输入** —— 未取整的 _sample_hz。
+# 断言的是「生产判据 == 独立算出的期望」，而不是「显示值能反推判定」。
+#
+# 重新调一次 get_status()，保证「显示值 / 判定值 / 原始值」三者
+# 来自**同一时刻的快照**（否则中途有人改了 _sample_hz 就会误判）。
+_st_now = data_service.get_status()
+_hz_raw = data_service._sample_hz
+check("sample_hz_ok 与未取整的 _sample_hz 判定一致（>= 阈值）",
+      _st_now.get("sample_hz_ok") == (_hz_raw >= config.METRIC_SAMPLE_MIN_HZ),
+      f"_sample_hz={_hz_raw} 阈值={config.METRIC_SAMPLE_MIN_HZ} "
+      f"ok={_st_now.get('sample_hz_ok')}（显示值 sample_hz={_st_now.get('sample_hz')}）")
 
 # 【边界用例必须真的驱动 get_status()】
 # 原写法是 `check(..., (v >= 阈值) is expect, ...)` ——
@@ -403,34 +454,131 @@ check("采样率边界（9.99 / 10.0 / 10.01）驱动 get_status 后判定正确
       "; ".join(_boundary_bad) if _boundary_bad else
       "9.99→不达标、10.0→达标、10.01→达标（阈值 "
       f"{config.METRIC_SAMPLE_MIN_HZ}Hz）")
+
+# ---------- 补上「显示值与判定值不一致」的真实场景 ----------
+#
+# 【为什么必须单独测这一条】
+# 上面那组边界值（9.99 / 10.0 / 10.01）里，
+# 9.99 的 round(,1) 结果是 10.0 —— 已经能暴露显示值问题。
+# 但评审指出的是更隐蔽的一档：**[9.95, 10.0)** 区间的值，
+# round(,1) 都显示 10.0，而生产判定（用未取整原值）是 False。
+# 真实采集率落在这一档很常见（刚达标设备的实测值常是 9.96~9.99）。
+#
+# 这一条断言的价值：**如果生产侧哪天改成用显示值判定，
+# 它会立刻 FAIL** —— 而上面那组 9.99 的用例在这一点上是等价的，
+# 单独测 9.97 能把「显示值陷阱」写成显式的契约。
+try:
+    data_service._sample_hz = 9.97
+    _st97 = data_service.get_status()
+    _display_97 = _st97.get("sample_hz")
+    _judge_97 = _st97.get("sample_hz_ok")
+    # 显示值看起来达标，但生产判定（用原值）应是不达标
+    _trap_confirmed = (_display_97 == 10.0 and _judge_97 is False)
+    check("9.97Hz 场景：显示值 10.0 但判定为不达标（显示值≠判定依据）",
+          _trap_confirmed,
+          f"sample_hz={_display_97} sample_hz_ok={_judge_97}"
+          f"（原值 9.97 < 阈值 {config.METRIC_SAMPLE_MIN_HZ}）")
+    # 关键：判定必须由**原值**决定 —— 拿显示值反推会得到相反结论
+    check("9.97Hz 场景：不能用显示值反推判定（反推结果与生产判定相反）",
+          (_display_97 >= config.METRIC_SAMPLE_MIN_HZ) is not _judge_97,
+          f"按显示值反推会得到 {_display_97 >= config.METRIC_SAMPLE_MIN_HZ}，"
+          f"生产判定是 {_judge_97} —— 两者相反，说明反推不可用")
+finally:
+    data_service._sample_hz = _orig_hz
+
 check("采样率边界测试已还原 _sample_hz（不污染后续用例）",
       data_service._sample_hz == _orig_hz,
       f"已还原为 {data_service._sample_hz}")
 
 # --- 7.2 latency_ok 的判据 ---
+#
+# 【2026-10-27 修 review：不能用 master 不存在的字段做判据】
+# 原来写的是：
+#     if lat.get("has_samples") is False or lat.get("read_max_ms") is None:
+#         ... # 无样本分支
+#     else:
+#         ... # 「latency_ok 与 read_max_ms 的判定一致」—— **永不可达**
+#
+# 两个问题：
+# ① master 的 get_latency_stats() 只有 avg_ms / max_ms / min_ms / count，
+#    **没有** read_max_ms（那是 PR #30 加的），也没有 has_samples。
+#    ⇒ `lat.get("read_max_ms") is None` **恒真** → 永远走「无样本」分支，
+#      else 里那条真正比对 `<= 阈值` 的断言是**死分支** ——
+#      把 `<=` 写成 `>=`、或阈值取错，本文件都不会发现。
+# ② 无样本时 master 的 max_ms 是 **0.0**（不是 None），
+#    原注释「read_max_ms 在无样本时是 None」与实现矛盾。
+#
+# 修法：
+# - 判据统一用**真实存在的字段**，并兼容 PR #30 后续加的 read_max_ms
+# - 把「有样本」的情况**造出来**（注入真实样本到 device_client），
+#   让 else 分支真正可达 —— 死分支等于没有覆盖
 lat = s.get("latency", {})
-# 注意：read_max_ms 在无样本时是 None（不是 0）——
-# 所以判据要按「有没有样本」分支写，不能一律拿它比大小。
-if lat.get("has_samples") is False or lat.get("read_max_ms") is None:
+
+
+def _lat_max(l):
+    """取「用于状态回传判据」的最大耗时。
+
+    优先用 read_max_ms（PR #30 引入，读操作才是「状态回传」的判据），
+    没有则退回 max_ms（master 版）。两者都是同一语义：**最大耗时**。
+    """
+    if "read_max_ms" in l:
+        return l.get("read_max_ms")
+    return l.get("max_ms")
+
+
+_lat_max_val = _lat_max(lat)
+_lat_count = lat.get("count", 0)
+
+# 无样本时：没有慢操作可测 → 判达标
+if not _lat_count:
     check("无样本时 latency_ok=True（无慢操作可测 → 判达标）",
-          s.get("latency_ok") is True, f"latency_ok={s.get('latency_ok')}")
-    # 注：master 版的 latency 还没有 has_samples 字段
-    #（那是 PR #30 加的），所以这里只断言「不因无样本而误判为不达标」。
-    # 若 has_samples 存在，则必须明确是 False 而不是 None。
-    if "has_samples" in lat:
-        check("无样本时 has_samples 明确为 False（说清是「没数据」不是「0ms」）",
-              lat.get("has_samples") is False,
-              f"has_samples={lat.get('has_samples')}")
-    else:
-        check("latency 字段结构在有样本与无样本两种情况下都完整",
-              all(k in lat for k in ("avg_ms", "max_ms", "min_ms", "count")),
-              f"实际字段：{sorted(lat)}")
+          s.get("latency_ok") is True,
+          f"latency_ok={s.get('latency_ok')} count={_lat_count}")
+    # 无样本时最大耗时是 0.0 —— 不得被当成「有慢操作」
+    check("无样本时最大耗时为 0.0（不是 None，也不是 >0）",
+          _lat_max_val == 0.0,
+          f"最大耗时={_lat_max_val}")
 else:
-    check("latency_ok 与 read_max_ms 的判定一致（<= 阈值）",
+    check("latency_ok 与最大耗时的判定一致（<= 阈值）",
           s.get("latency_ok") ==
-          (lat.get("read_max_ms", 0) <= config.METRIC_STATUS_MAX_MS),
-          f"read_max={lat.get('read_max_ms')} "
+          (_lat_max_val <= config.METRIC_STATUS_MAX_MS),
+          f"最大耗时={_lat_max_val} "
           f"阈值={config.METRIC_STATUS_MAX_MS} ok={s.get('latency_ok')}")
+
+# ---------- 造出「有样本」的场景，让上面的判定分支真正被覆盖 ----------
+#
+# 【为什么必须造】上面那个 else 分支只在**真的采到样本**时才会走到。
+# 离线环境里 count 恒为 0 ⇒ else 永不可达 ⇒ 判据写错也测不出来。
+# 这里往真实的 device_client 缓冲里注入一个样本，
+# 驱动**真实的** get_status()，验证判定逻辑。
+#
+# 注意 device_client 是 modbus_client 的**模块级实例**，
+# data_service 通过 `from ... import device_client` 引用它 —— 是同一个对象。
+from backend.app.device.modbus_client import device_client as _dc
+
+if hasattr(_dc, "_latencies"):
+    try:
+        _orig_lats = list(_dc._latencies)
+        # 注入一个**超过阈值**的样本 → 判定应为不达标
+        _dc._latencies.append(config.METRIC_STATUS_MAX_MS + 50.0)
+        _st_slow = data_service.get_status()
+        _lat_slow = _st_slow.get("latency", {})
+        _max_slow = _lat_max(_lat_slow)
+        check("注入超阈值样本后 latency_ok=False（判定真的被驱动）",
+              _st_slow.get("latency_ok") is False
+              and _max_slow > config.METRIC_STATUS_MAX_MS,
+              f"最大耗时={_max_slow} 阈值={config.METRIC_STATUS_MAX_MS} "
+              f"ok={_st_slow.get('latency_ok')}")
+        check("判定与最大耗时一致（超阈值 → 不达标）",
+              _st_slow.get("latency_ok") is
+              (_max_slow <= config.METRIC_STATUS_MAX_MS),
+              f"最大耗时={_max_slow} ok={_st_slow.get('latency_ok')}")
+    finally:
+        _dc._latencies.clear()
+        _dc._latencies.extend(_orig_lats)
+else:
+    check("能取到 device_client 的延迟缓冲（用于构造有样本场景）",
+          False, f"device_client={_dc!r}")
 
 # --- 7.3 errors 计数是整数且非负 ---
 check("errors 是非负整数",
