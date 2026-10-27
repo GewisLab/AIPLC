@@ -67,16 +67,6 @@ def rec(msg):
     R.append(str(msg))
 
 
-def esc(s):
-    """非 ASCII 转 \\uXXXX，保证输出文件在任何编码下都可读。"""
-    try:
-        return ''.join(
-            c if (ord(c) < 128) else ('\\u%04x' % ord(c))
-            for c in str(s))
-    except Exception:
-        return '(esc-fail)'
-
-
 def fmt(v):
     try:
         return '[' + ', '.join(['%.6f' % float(x) for x in v]) + ']'
@@ -603,54 +593,111 @@ def _body():
     if mgr is None:
         return
 
-    _probe_rj()
+    # ★★【2026-10-27 重大修正】每一段都**独立 try**，
+    #    一段崩了不影响其余段继续跑。
+    #    为什么：这个脚本有 7 段、600+ 行，第一版（v4.0）因为
+    #    **漏写了 `def main()`**（重写时丢的）⇒ 末尾 `main()` 报
+    #    `NameError: name 'main' is not defined` ⇒ **整份探针白跑**。
+    #    ⇒ 现在：① 补上 main()；② 每段独立保护；
+    #      即使某段再崩，其余段的结果照样落盘。
+    #    探针的价值就在于「哪怕只测通一半，也比什么都没有强」。
+    def seg(name, fn, *args):
+        """跑一个探针段，失败只记录不中断。"""
+        rec('')
+        rec('>>> %s' % name)
+        try:
+            fn(*args)
+        except Exception as e:
+            rec('  !! 段[%s] 失败: %s: %s'
+                % (name, type(e).__name__, str(e).split('\n')[0][:140]))
+            rec('  !! 该段其余信息丢失，但**其它段不受影响**')
+
+    seg('Q1/Q2/Q3 rj 全局对象', _probe_rj)
 
     if RobotUtil is not None:
-        _probe_robotutil(mgr, RobotUtil)
+        seg('Q4 RobotUtil TCP 目标契约', _probe_robotutil, mgr, RobotUtil)
     else:
         rec('')
         rec('[Q4] RobotUtil 不可用，跳过')
 
     if Common is not None:
-        rec('')
-        rec('[Q5b] Common 拖拽帧复核（单位/参考系）')
-        rec('-' * 74)
-        safe('GetTcpDragFrame(mgr,"Tool_1",None)',
-             lambda: fmt(list(Common.GetTcpDragFrame(mgr, 'Tool_1', None))))
-        try:
-            b = Common.GetCurrentToolRelFrame(mgr)
-            rec('  GetCurrentToolRelFrame(mgr) = %s'
-                % getattr(b, 'PartName', str(b)))
-            safe('GetTcpDragFrame(mgr,"Tool_1",that)',
-                 lambda: fmt(list(Common.GetTcpDragFrame(mgr, 'Tool_1', b))))
-        except Exception as e:
-            rec('  GetCurrentToolRelFrame err: %s' % str(e)[:80])
-        _probe_cal(Common, mgr, oset)
+        seg('Q5b Common 拖拽帧复核', _probe_dragframe, Common, mgr, oset)
+        seg('Q5c CalFromDragFrame 反解', _probe_cal, Common, mgr, oset)
     else:
         rec('')
         rec('[Q5] Common 不可用，跳过')
 
-    _probe_joint_members(mgr, oset)
-
-    _probe_end_effector(mgr, oset, robot)
-
-    _probe_reflection(Lab3dCore, mgr)
+    seg('Q6 Joint 关节角成员', _probe_joint_members, mgr, oset)
+    seg('Q7 末端挂载点', _probe_end_effector, mgr, oset, robot)
+    seg('Q0 .NET 反射签名', _probe_reflection, Lab3dCore, mgr)
 
     rec('')
     rec('=== DONE ===')
 
 
+def _probe_dragframe(Common, mgr, oset):
+    """Q5b：拖拽帧的单位与参考系复核。"""
+    rec('  -- 实测复核（重新读一遍，确认不是缓存/时序问题）--')
+    safe('GetTcpDragFrame(mgr,"Tool_1",None)',
+         lambda: fmt(list(Common.GetTcpDragFrame(mgr, 'Tool_1', None))))
+    try:
+        b = Common.GetCurrentToolRelFrame(mgr)
+        rec('  GetCurrentToolRelFrame(mgr) = %s'
+            % getattr(b, 'PartName', str(b)))
+        safe('GetTcpDragFrame(mgr,"Tool_1",that)',
+             lambda: fmt(list(Common.GetTcpDragFrame(mgr, 'Tool_1', b))))
+    except Exception as e:
+        rec('  GetCurrentToolRelFrame err: %s' % str(e)[:80])
+
+
 def _write():
+    """
+    落盘。
+
+    ⚠️ 用 `open(OUT, 'wb')` + 逐行 encode('utf-8')。
+       文本模式在 IronPython 下会因默认编码 ascii 而失败
+       （实测 UnicodeEncodeError）⇒ 必须用二进制模式。
+    ⚠️ 编码失败时逐行降级为 ASCII 占位，**不中断** ——
+       探针的价值在于「哪怕只测通一半，也比什么都没有强」。
+    """
     try:
         f = open(OUT, 'wb')
         for line in R:
             try:
-                f.write(esc(line).encode('ascii', 'replace') + b'\n')
+                b = str(line).encode('utf-8')
             except Exception:
-                f.write(b'(encode-fail)\n')
+                b = b'(encode-fail)'
+            if not b.endswith(b'\n'):
+                b = b + b'\n'
+            try:
+                f.write(b)
+            except Exception:
+                pass
         f.close()
     except Exception:
         pass
+
+
+# ------------------------------------------------------------------ main
+def main():
+    """
+    探针主入口。
+
+    ⚠️【2026-10-27 教训】v4.0 这一版**漏写了这个函数**，
+       只在文件末尾留了 `main()` 调用
+       ⇒ 运行时报 `NameError: name 'main' is not defined`
+       ⇒ 657 行的探针**一行信息都没产出**，白跑一趟。
+    ⇒ 教训：**任何脚本都必须有 `def main()` 且在末尾调用**；
+      写完立刻用 ast 解析确认顶层函数列表里有 main。
+    """
+    try:
+        _body()
+    except Exception as e:
+        rec('')
+        rec('!! PROBE ABORTED: %s: %s' % (type(e).__name__, str(e)[:250]))
+        rec('!! 上面已收集到的内容仍然有效。')
+    finally:
+        _write()
 
 
 main()

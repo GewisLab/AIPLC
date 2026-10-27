@@ -91,13 +91,47 @@ HEADER = '''# -*- coding: utf-8 -*-
 #   （except X as e / print(...)），这样也能在本地 Py3 下做回归测试。
 # ==============================================================================
 
-import clr
 import socket
 import struct
 import sys
 import time
 
+# ⚠️【2026-10-27】**`import clr` 不能放模块顶层**。
+#   `clr` 是 Sim IPT 注入的模块，只在它的进程里存在；
+#   放顶层 ⇒ 模块加载就抛 ModuleNotFoundError ⇒ main() 根本没被调用
+#   ⇒ 现场表现是「点启动完全没反应」且无任何线索。
+#   源文件里已经在 get_scene() 内部导入，本生成器**不再重复注入**。
+#   （tools/check_sim_scripts.py 会静态拦这个问题。）
+
 '''
+
+
+def _strip_toplevel_imports(src: str) -> str:
+    """
+    删除源码里**所有顶层 import 语句**（保留函数内部的 import）。
+
+    为什么用 AST 而不是字符串匹配：
+      · 字符串匹配（"import clr\\nimport sys\\nimport time\\n"）在源文件
+        任何一处改动后就会失配 ⇒ 残留重复 import / 残留顶层 `import clr`
+      · 顶层 `import clr` 是**致命的**：clr 只在 Sim IPT 进程内存在
+        ⇒ 模块加载就 ImportError ⇒ 脚本完全不执行且无任何提示
+
+    ⇒ 这里按 AST 定位顶层 import 节点，再按行号删除。
+    """
+    tree = ast.parse(src)
+    drop = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for ln in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                drop.add(ln)
+    if not drop:
+        return src
+    out = []
+    for i, line in enumerate(src.split("\n"), start=1):
+        if i in drop:
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def build() -> int:
@@ -136,12 +170,13 @@ def build() -> int:
     n_ref = src.count("mbmini.ModbusClient(")
     src = src.replace("mbmini.ModbusClient(", "ModbusClient(")
 
-    # 去掉双文件版的 import 段（统一放在 HEADER 里）
-    for old in ("import clr\nimport sys\nimport time\n",
-                "import clr\nimport sys\nimport time\n\n"):
-        if old in src:
-            src = src.replace(old, "", 1)
-            break
+    # 去掉双文件版的顶层 import 段（统一放在 HEADER 里）
+    # ⚠️【2026-10-27】原来靠**字符串匹配**删（"import clr\nimport sys\nimport time\n"），
+    #    源文件一改（比如把 import clr 挪进函数）就匹配不上
+    #    ⇒ 单文件版会残留重复的 import，甚至残留顶层 `import clr`
+    #    ⇒ 顶层 import clr 会让整个模块加载失败（现场「点了没反应」）。
+    # ⇒ 改成**按行删**：找出所有顶层的 import 语句行，删掉。
+    src = _strip_toplevel_imports(src)
 
     # ---- 3. 拼接 ----
     out = HEADER + body_mb + "\n\n\n" + src.lstrip("\n")
@@ -177,6 +212,43 @@ def build() -> int:
             st = ln.strip()
             if st.startswith("while True") and not st.startswith("#"):
                 problems.append("第 %d 行仍有真正的 while True 循环" % (i + 1))
+
+    # ⚠️⚠️【2026-10-27】**顶层 import clr 是致命的** ——
+    #    clr 只在 Sim IPT 进程内存在，放顶层 ⇒ 模块加载就 ImportError
+    #    ⇒ 脚本完全不执行，界面只显示「点了没反应」，无任何线索。
+    #    ⇒ 生成器必须自己拦（不能指望人工记得）。
+    try:
+        gen_tree = ast.parse(out)
+        for node in gen_tree.body:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "clr":
+                        problems.append(
+                            "第 %d 行有**顶层 import clr** —— "
+                            "会让模块加载失败（现场「点了没反应」）"
+                            % node.lineno)
+    except SyntaxError:
+        pass  # 上面已经报过了
+
+    # ⚠️ 必须有 def main() 且被调用 ——
+    #    踩过：probe_api.py 重写时漏了 def main()，
+    #    只剩末尾 main() ⇒ NameError ⇒ 657 行探针白跑。
+    try:
+        gen_tree2 = ast.parse(out)
+        has_main_def = any(
+            isinstance(n, ast.FunctionDef) and n.name == "main"
+            for n in gen_tree2.body)
+        has_main_call = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == "main"
+            for n in ast.walk(gen_tree2))
+        if not has_main_def:
+            problems.append("缺少 `def main()` —— 末尾调用会报 NameError")
+        if not has_main_call:
+            problems.append("没有调用 main() —— 脚本加载了但什么都不做")
+    except SyntaxError:
+        pass
+
     if problems:
         print("[错误] 生成结果有问题:")
         for p in problems:
@@ -186,7 +258,8 @@ def build() -> int:
     OUT.write_text(out, encoding="utf-8")
     print("[OK] 已生成 %s" % OUT.name)
     print("     %d 字符, %d 行" % (len(out), out.count("\n") + 1))
-    print("     关键特征：无 import mbmini / 内联 ModbusClient / 无死循环")
+    print("     关键特征：无 import mbmini / 内联 ModbusClient / 无死循环 / "
+          "无顶层 import clr / 有 def main()")
     return 0
 
 

@@ -58,11 +58,17 @@
 #   （except X as e / print(...)），这样也能在本地 Py3 下做回归测试。
 # ==============================================================================
 
-import clr
 import socket
 import struct
 import sys
 import time
+
+# ⚠️【2026-10-27】**`import clr` 不能放模块顶层**。
+#   `clr` 是 Sim IPT 注入的模块，只在它的进程里存在；
+#   放顶层 ⇒ 模块加载就抛 ModuleNotFoundError ⇒ main() 根本没被调用
+#   ⇒ 现场表现是「点启动完全没反应」且无任何线索。
+#   源文件里已经在 get_scene() 内部导入，本生成器**不再重复注入**。
+#   （tools/check_sim_scripts.py 会静态拦这个问题。）
 
 # ---- 功能码 ----
 FC_READ_COIL = 1
@@ -297,6 +303,13 @@ class ModbusClient(object):
 # ==============================================================================
 
 
+# ⚠️【2026-10-27 修正】**`import clr` 不能放模块顶层**。
+#   `clr` 是 Sim IPT 注入的模块，只在它的进程里存在；
+#   放顶层 ⇒ 模块加载就抛 ModuleNotFoundError
+#   ⇒ main() 根本没被调用 ⇒ 现场表现是「点启动完全没反应」且无任何线索。
+#   ⇒ 挪进 get_scene() 里（真正要用时再导入）。
+#   （检查器 tools/check_sim_scripts.py 会拦这个问题。）
+
 
 result = ["OK", None, "None"]
 OUT = r'D:\机器人大赛\pickplace_log.txt'
@@ -489,6 +502,8 @@ def mkarr(vals):
 # ------------------------------------------------------------------ 场景访问
 def get_scene():
     """返回 (World, ObjectSet)。"""
+    # ⚠️ import clr 放这里（不是模块顶层）—— 理由见文件头注释
+    import clr
     clr.AddReferenceByPartialName('Lab3dCore')
     import Lab3dCore
     world = Lab3dCore.Lab3dPart.World.CurrentWorld

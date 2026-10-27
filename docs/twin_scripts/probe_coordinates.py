@@ -312,14 +312,28 @@ def _probe_workpiece_only(oset):
 
 
 def _write():
-    """写纯 ASCII 报告（保证任何工具都能读）。"""
+    """
+    写 UTF-8 报告。
+
+    ⚠️【2026-10-27 修正】原来写的是 **纯 ASCII**（`encode('ascii','replace')`），
+    非 ASCII 字符全变成 `?`（比如「工作台」变成 `???`）——
+    现场读文件时工件/工位的名字全是问号，根本分不清谁是谁。
+    实测 Sim IPT 读 UTF-8 没问题 ⇒ 直接写 UTF-8。
+    编码真失败时逐行降级为 ASCII 占位，不中断。
+    """
     try:
         f = open(OUT, 'wb')
         for line in R:
             try:
-                f.write(line.encode('ascii', 'replace') + b'\n')
+                b = str(line).encode('utf-8')
             except Exception:
-                f.write(b'(encode-fail)\n')
+                b = b'(encode-fail)'
+            if not b.endswith(b'\n'):
+                b = b + b'\n'
+            try:
+                f.write(b)
+            except Exception:
+                pass
         f.close()
     except Exception:
         pass

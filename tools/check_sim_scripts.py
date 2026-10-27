@@ -1,0 +1,209 @@
+# -*- coding: utf-8 -*-
+"""
+Sim IPT 脚本静态检查 —— 在送进 GUI 之前把低级错误全拦下来。
+
+【为什么需要这个工具】
+2026-10-27 出了一次典型事故：
+`probe_api.py`（657 行）重写时**漏写了 `def main()`**，
+只在文件末尾留了 `main()` 调用
+⇒ 运行时 `NameError: name 'main' is not defined`
+⇒ 657 行的探针**一行信息都没产出**，用户在 GUI 里白等一趟。
+
+这类错误**不需要开 GUI 就能查出来** —— ast 解析一次就知道。
+⇒ 本工具对所有要进 Sim IPT 的脚本做静态体检。
+
+【检查什么】
+1. **语法**（ast.parse）—— 铁门，语法错必然跑不起来
+2. **有 `def main()` 且在末尾被调用** —— 抓住上面那次事故
+3. **有 `def _write()` / 落盘逻辑** —— 探针类脚本必须有落盘，
+   否则 GUI 里的报错信息拿不到
+4. **危险模式**：
+   · 真正的 `while True:` 死循环（会把 Sim IPT 的 GUI 主线程堵死）
+   · 顶层 `import clr`（clr 只在 Sim IPT 进程内存在，
+     放顶层 ⇒ 模块加载就 ImportError ⇒ 「点启动完全没反应」）
+   · `except X, e` 旧式语法（Python 3 语法错，但 IronPython 2.7 能过
+     —— 反过来会破坏本地 Py3 回归测试）
+5. **IronPython 2.7 兼容性**：`print` 语句、`unicode`、
+   `iteritems`、`raw_input` 等在 Py3 里消失的东西
+6. **Windows 换行/BOM** —— Sim IPT 读文件的方式对 BOM 敏感
+
+【用法】
+    .venv/Scripts/python.exe tools/check_sim_scripts.py
+    .venv/Scripts/python.exe tools/check_sim_scripts.py <文件> ...
+"""
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TWIN = ROOT / "docs" / "twin_scripts"
+
+# 默认检查的脚本（要送进 Sim IPT 的）
+DEFAULT_TARGETS = [
+    TWIN / "probe_api.py",
+    TWIN / "probe_coordinates.py",
+    TWIN / "aiplc_pickplace.py",
+    TWIN / "aiplc_pickplace_single.py",
+]
+
+# Py3 已移除、IronPython 2.7 里也没有的写法
+PY2_ONLY_BAD = [
+    ("except .*, *e:", "旧式 except 语法（Py3 语法错，破坏本地回归测试）"),
+    ("print ", "print 语句（Py3 语法错；应写 print(...)）"),
+    (".iteritems()", "iteritems（Py3 已移除）"),
+    (".itervalues()", "itervalues（Py3 已移除）"),
+    (".has_key(", "has_key（Py3 已移除）"),
+    ("raw_input(", "raw_input（Py3 已移除）"),
+    ("unicode(", "unicode()（Py3 已移除）"),
+    ("xrange(", "xrange（Py3 已移除）"),
+    ("basestring", "basestring（Py3 已移除）"),
+]
+
+
+def _has_def(tree: ast.Module, name: str) -> bool:
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == name:
+                return True
+    return False
+
+
+def _calls_main(tree: ast.Module) -> bool:
+    """
+    是否有 `main()` 调用（不限于模块级裸调用）。
+
+    ⚠️【2026-10-27 修正】第一版只认「模块级裸调用」，
+       于是把 `try: main() except: ...` 这种**完全正确**的写法
+       误报成「末尾没有调用 main()」⇒ 误报会让工具失去可信度。
+    ⇒ 改成：整棵树里找任何对 main 的 Call。
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id == "main":
+                return True
+    return False
+
+
+def _real_while_true(tree: ast.Module) -> list:
+    """找出真正的 while True 循环（注释里的不算）。"""
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.While):
+            test = node.test
+            if isinstance(test, ast.Constant) and test.value is True:
+                hits.append(node.lineno)
+    return hits
+
+
+def check_file(path: Path) -> list:
+    """返回问题列表 [(级别, 说明, 行号或None)]。"""
+    problems = []
+    if not path.exists():
+        return [("ERR", "文件不存在", None)]
+
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        problems.append(("ERR", "文件带 UTF-8 BOM —— Sim IPT 读脚本可能出问题", 1))
+    # ⚠️ 换行风格**不检查** ——
+    #    Python 的 open(...,'w') 在 Windows 上默认就写 CRLF，
+    #    IronPython 读 CRLF 完全正常 ⇒ 报这个只会制造噪音，
+    #    让人对真问题麻木。（v1 版误报过。）
+
+    try:
+        src = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        problems.append(("ERR", "不是合法 UTF-8: %s" % e, None))
+        return problems
+
+    # ---- 语法 ----
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        problems.append(("ERR", "语法错误: %s (行 %s)" % (e.msg, e.lineno), e.lineno))
+        return problems
+
+    lines = src.split("\n")
+
+    # ---- main() 定义与调用 ----
+    if not _has_def(tree, "main"):
+        problems.append(
+            ("ERR", "**缺少 `def main()`** —— 末尾调用 main() 会报 "
+                    "`NameError: name 'main' is not defined`", None))
+    if not _calls_main(tree):
+        problems.append(
+            ("ERR", "**末尾没有调用 main()** —— 脚本加载了但什么都不做", None))
+
+    # ---- 落盘 ----
+    is_probe = "probe" in path.name.lower()
+    if is_probe and not _has_def(tree, "_write"):
+        problems.append(
+            ("ERR", "探针脚本缺少 `_write()` —— 探针结果拿不到，GUI 里白跑", None))
+
+    # ---- 死循环 ----
+    for ln in _real_while_true(tree):
+        problems.append(
+            ("ERR", "第 %d 行有 `while True:` 死循环 —— 会把 Sim IPT 的 "
+                    "GUI 主线程堵死（界面直接卡住）" % ln, ln))
+
+    # ---- 顶层 import clr ----
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "clr":
+                    problems.append(
+                        ("ERR", "顶层 `import clr` —— clr 只在 Sim IPT 进程内存在，"
+                                "放顶层 ⇒ 模块加载就 ImportError ⇒ "
+                                "「点启动完全没反应」", node.lineno))
+
+    # ---- Py2-only 写法 ----
+    for i, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        for pat, why in PY2_ONLY_BAD:
+            if pat in line:
+                problems.append(("ERR", "第 %d 行: %s" % (i, why), i))
+                break
+
+    return problems
+
+
+def main(argv: list) -> int:
+    if len(argv) > 1:
+        targets = [Path(a) for a in argv[1:]]
+    else:
+        targets = DEFAULT_TARGETS
+
+    print("=" * 70)
+    print("Sim IPT 脚本静态检查")
+    print("=" * 70)
+
+    bad = 0
+    for p in targets:
+        problems = check_file(p)
+        name = p.name
+        if not problems:
+            print("  [OK]   %-28s 无问题" % name)
+            continue
+        errs = [x for x in problems if x[0] == "ERR"]
+        if errs:
+            bad += 1
+        print("  [%s] %-28s %d 个问题"
+              % ("FAIL" if errs else "WARN", name, len(problems)))
+        for lvl, msg, ln in problems:
+            print("         %s %s%s"
+                  % (lvl, ("[行%s] " % ln) if ln else "", msg))
+
+    print("=" * 70)
+    if bad:
+        print("❌ %d 个脚本有错误 —— **先修，别送进 GUI**" % bad)
+        return 1
+    print("✅ 全部通过，可以送进 Sim IPT")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

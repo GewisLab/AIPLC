@@ -56,9 +56,15 @@
 #   这样能在本地 Py3 用 mock 完整测控制流，不必每次开 GUI。
 # ==============================================================================
 
-import clr
 import sys
 import time
+
+# ⚠️【2026-10-27 修正】**`import clr` 不能放模块顶层**。
+#   `clr` 是 Sim IPT 注入的模块，只在它的进程里存在；
+#   放顶层 ⇒ 模块加载就抛 ModuleNotFoundError
+#   ⇒ main() 根本没被调用 ⇒ 现场表现是「点启动完全没反应」且无任何线索。
+#   ⇒ 挪进 get_scene() 里（真正要用时再导入）。
+#   （检查器 tools/check_sim_scripts.py 会拦这个问题。）
 
 # 让同目录的 mbmini.py 可被 import（IronPython 的 sys.path 不含脚本目录）
 sys.path.insert(0, r'D:\机器人大赛\Sim IPT\Sim IPT\PyCommand')
@@ -256,6 +262,8 @@ def mkarr(vals):
 # ------------------------------------------------------------------ 场景访问
 def get_scene():
     """返回 (World, ObjectSet)。"""
+    # ⚠️ import clr 放这里（不是模块顶层）—— 理由见文件头注释
+    import clr
     clr.AddReferenceByPartialName('Lab3dCore')
     import Lab3dCore
     world = Lab3dCore.Lab3dPart.World.CurrentWorld
