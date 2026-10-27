@@ -215,7 +215,7 @@ class ModbusClient(object):
         """读保持寄存器（FC03）。返回整数列表。"""
         pdu = struct.pack('>BHH', 3, addr, count)
         body = self._transact(pdu)
-        n = body[1]                      # ★ body[1] 才是字节数
+        n = ord(body[1:2])               # ★ ord：IronPython 的 str[i] 不是 int
         data = body[2:2 + n]             # ★ 数据从 body[2] 开始
         if len(data) < n:
             raise IOError('响应数据不完整')
@@ -225,7 +225,7 @@ class ModbusClient(object):
         """读单个线圈（FC01）。"""
         pdu = struct.pack('>BHH', 1, addr, 1)
         body = self._transact(pdu)
-        return bool(body[2] & 0x01)      # ★ 数据从 body[2] 开始
+        return bool(ord(body[2:3]) & 0x01)   # ★ ord + 数据从 body[2] 开始
 
     def write_hr(self, addr, value):
         """写单个保持寄存器（FC06）。"""

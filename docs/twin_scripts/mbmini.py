@@ -140,7 +140,8 @@ class ModbusClient(object):
         if fc & 0x80:
             if len(body) < 2:
                 raise ModbusError("异常响应不完整")
-            raise ModbusError("从站异常码 %d (功能码 %d)" % (body[1], fc & 0x7F))
+            raise ModbusError("从站异常码 %d (功能码 %d)"
+                              % (ord(body[1:2]), fc & 0x7F))
         return body
 
     # ---------- 功能码实现 ----------
@@ -153,7 +154,7 @@ class ModbusClient(object):
         """
         pdu = struct.pack('>BHH', FC_READ_HR, address, count)
         body = self._transact(pdu)
-        n = body[1]
+        n = ord(body[1:2])      # ★ ord：IronPython 的 str[i] 返回 str 不是 int
         data = body[2:2 + n]
         if len(data) < n:
             raise ModbusError("响应数据不完整")
@@ -187,14 +188,26 @@ class ModbusClient(object):
         ⚠️ 数据在 body[2]，body[1] 是字节数。
         （曾把 body[1] 当数据取，因字节数恰好是 0x01 而「碰巧」正确，
           线圈为 False 时就读不出 —— 静默失效的坑，必须按协议解析。）
+
+        ⚠️⚠️【2026-10-27 现场实测修正】**不能用 `data[0] & 0x01`**！
+           IronPython 2.7 的 `str[i]` 返回的是**1 字符的 str**，不是 int
+           ⇒ `str & int` 抛：
+             联编程序"IronPython.Runtime.Binding.BinaryRetTypeBinder"
+             生成的动态绑定的结果类型"System.Object"与调用站点期望的
+             结果类型"System.Boolean"不兼容。
+           ⇒ 现场表现：脚本一路跑到「读取命令通道」才炸，
+             前面 20 行日志全对，看着像"网络问题"。
+           ⇒ 修法：**用 `ord()` 取字节值**（Py2/Py3 语义一致）。
+             `bytearray(body)[2]` 在 Py3 也能用，但 Py2 的 bytearray
+             索引返回 int，两边语义都对的写法是 ord(body[2:3])。
         """
         pdu = struct.pack('>BHH', FC_READ_COIL, address, 1)
         body = self._transact(pdu)
-        bytecount = body[1]
+        bytecount = ord(body[1:2])          # ★ ord：Py2/Py3 都是 int
         data = body[2:2 + bytecount]
         if not data:
             raise ModbusError("响应无数据字节")
-        return bool(data[0] & 0x01)
+        return bool(ord(data[0:1]) & 0x01)  # ★ ord
 
     def write_coil(self, address, value):
         """
