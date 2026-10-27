@@ -48,7 +48,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v16-20261027-2145'
+SCRIPT_VERSION = 'v17-20261027-2215'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -125,6 +125,44 @@ SKIP_INTERP_SLEEP = bool(_os_mod.environ.get('AIPLC_SKIP_INTERP_SLEEP'))
 #:                   ⇒ 用于接近/离开/插入（垂直下降）
 #:   ⇒ 正确做法是**分段混合**，不是全程一个模式。
 
+#: ★★【2026-10-27 22:10】**固定抓取姿态**（工具 Z 轴朝下）
+#:
+#: 【为什么必须固定】
+#:   v16 之前 `build_tcp_target` 用「**姿态沿用当前值**」——
+#:   每段运动的目标姿态 = 上一段结束时的姿态 ⇒ **姿态逐段漂移**
+#:   ⇒ 反算关节角出现腕部翻转（实测 A4/A5/A6 摆动 ±95~107 度）
+#:   ⇒ 视觉上机械臂「后仰」（探针17 F 段：PTP 时 TCP 的 X 摆动 1764mm）
+#:
+#: 【探针18 实测】
+#:   抓取姿态矩阵（3x3 行主序）=
+#:       [  0.0000   0.0000  -1.0000]
+#:       [  0.0000   0.0000   1.0000]
+#:       [  0.0000   0.0000   1.0000]
+#:   ⇒ 工具 Z 轴朝下（-Z 方向是工具前进方向）
+#:
+#: 【固定姿态后的效果（探针18 C 段实测）】
+#:   工件上方: [-70.78, -64.22, -81.77,  78.96, 105.84,  54.45]
+#:   抓取位:   [-70.78, -58.12, -81.77,  77.34, 104.59,  48.27]
+#:   工位上方: [ -0.00,  -5.98,  23.53,  -0.00, -17.55,   0.00]
+#:   放置位:   [ -0.00,  -6.33,   8.10,  -0.00,  -1.76,   0.00]
+#:   ⇒ A4/A5/A6 **不再翻转**（从 ±95~107 度变成 54→0 的连续变化）★
+GRASP_POSE = [
+    0.0000, 0.0000, -1.0000,
+    0.0000, 0.0000, 1.0000,
+    0.0000, 0.0000, 1.0000,
+    0.0000, 0.0000, 0.0000,
+]
+
+#: ★★【2026-10-27 22:10】**真实速度限制**（探针18 实测 GetJointsVelLimits）
+#:   原值（rad/s）= [1.75, 1.75, 1.75, 3.60, 3.60, 5.00]
+#:   换算（度/秒）= [100.3, 100.3, 100.3, 206.3, 206.3, 286.5]
+#:   ⇒ A1~A3（大臂）只有 100 度/秒，A4~A6（腕部）快得多
+#:   ⇒ **帧数由「最慢关节按限速所需时间」决定**，而不是拍脑袋的固定值
+JOINT_VEL_LIMITS_DEG = [100.3, 100.3, 100.3, 206.3, 206.3, 286.5]
+
+#: 演示用的速度缩放（1.0 = 真实限速；小于 1 更慢，便于评委看清）
+TRAJ_SPEED_SCALE = 0.85
+
 #: ── 关节空间(PTP)参数 ──
 TRAJ_PTP_MAX_DEG_PER_FRAME = 5.0     # 每帧最大关节变化（度）
 TRAJ_PTP_MIN_FRAMES = 6
@@ -171,7 +209,27 @@ def _traj_frames_ptp(cur, tgt):
     if d_max < TRAJ_MIN_MOVE_DEG:
         return [[float(tgt[k]) for k in range(nj)]]
 
-    n = int(d_max / TRAJ_PTP_MAX_DEG_PER_FRAME) + 1
+    # ★★【2026-10-27 22:10】**按真实速度限制算帧数**
+    #   探针18 实测 GetJointsVelLimits = [100.3, 100.3, 100.3,
+    #                                      206.3, 206.3, 286.5] 度/秒
+    #   ⇒ 总时长由**最慢的那个关节**决定：
+    #       T = max_k |Δ_k| / limit_k
+    #   ⇒ 帧数 = T / 每帧间隔
+    #   ⇒ 这样既**不超速**（真实机器人做不到更快），
+    #     又**各关节同时到位**（不会快的早早停下等慢的）
+    n = 0
+    try:
+        t_need = 0.0
+        for k in range(nj):
+            lim = JOINT_VEL_LIMITS_DEG[k] if k < len(JOINT_VEL_LIMITS_DEG)                 else 100.0
+            if lim <= 0:
+                lim = 100.0
+            tk = abs(deltas[k]) / (lim * TRAJ_SPEED_SCALE)
+            if tk > t_need:
+                t_need = tk
+        n = int(t_need / TRAJ_PTP_FRAME_INTERVAL) + 1
+    except Exception:
+        n = int(d_max / TRAJ_PTP_MAX_DEG_PER_FRAME) + 1
     if n < TRAJ_PTP_MIN_FRAMES:
         n = TRAJ_PTP_MIN_FRAMES
     if n > TRAJ_PTP_MAX_FRAMES:
@@ -225,13 +283,17 @@ def _traj_frames_lin(cur_tcp, tgt_tcp, ik_fn, cur_joints):
     if n > TRAJ_LIN_MAX_FRAMES:
         n = TRAJ_LIN_MAX_FRAMES
 
+    # ★★【2026-10-27 22:10】姿态用**固定的抓取姿态**（不是起点姿态）
+    #   起点姿态可能是「上一段漂移后的姿态」⇒ 用它做 LIN 的姿态
+    #   ⇒ 又会漂移。固定抓取姿态 ⇒ 每次 LIN 都是纯平移、姿态恒定。
     frames = []
     for i in range(1, n + 1):
         frac = _traj_smoothstep(float(i) / n)
         mid = list(c)
         for k in range(16):
-            if TRAJ_LIN_KEEP_ORIENTATION and k < 12:
-                mid[k] = c[k]
+            if k < 12:
+                # ★ 固定抓取姿态（目标与起点都用它 ⇒ 纯平移）
+                mid[k] = GRASP_POSE[k] if k < len(GRASP_POSE) else c[k]
             else:
                 mid[k] = c[k] + (t[k] - c[k]) * frac
         try:
@@ -701,8 +763,25 @@ def calibrate_tcp(mgr, RobotUtil):
 
 
 def build_tcp_target(cal, xyz_mm):
-    """目标值 = 毫米值 ÷ cal.scale（毫米制时 scale=1）。姿态沿用当前值。"""
+    """
+    目标值 = 毫米值 ÷ cal.scale（毫米制时 scale=1）。
+
+    ★★【2026-10-27 22:10】**姿态固定为抓取姿态**（工具 Z 轴朝下）。
+
+    【为什么改】
+    原来「姿态沿用当前值」—— 而 `cal.base_tcp` 是**上一次运动后的姿态**
+    ⇒ 每段运动的目标姿态都在漂移
+    ⇒ 反算关节角出现腕部翻转（实测 A4/A5/A6 摆动 ±95~107 度）
+    ⇒ 视觉上机械臂「后仰」（探针17 F 段：PTP 时 TCP 的 X 摆动 1764mm）
+
+    【探针18 实测效果】
+    固定姿态后 A4/A5/A6 变成 54→0 的**连续变化**，不再翻转。
+    这也符合真实工业机器人：**抓取时工具姿态保持不变，只有位置在动**。
+    """
     target = list(cal.base_tcp)
+    # ★ 姿态用固定的抓取姿态（覆盖 base_tcp 的旋转部分）
+    for k in range(min(12, len(GRASP_POSE))):
+        target[k] = GRASP_POSE[k]
     i0, i1, i2 = cal.pos_idx
     target[i0] = float(xyz_mm[0]) / cal.scale
     target[i1] = float(xyz_mm[1]) / cal.scale
@@ -963,6 +1042,9 @@ def move_tcp_lin(mgr, RobotUtil, target, label):
     try:
         cur_tcp = list(RobotUtil.GetTcpTargetFromJointsValue(
             mgr, mkarr(cur_j), None))
+        # ★ 起点姿态也换成固定抓取姿态（位置用当前真实值）
+        for k in range(min(12, len(GRASP_POSE))):
+            cur_tcp[k] = GRASP_POSE[k]
     except Exception as e:
         log('    LIN 起点 TCP 读取失败: %s' % str(e).split('\n')[0][:80])
         flush_log()

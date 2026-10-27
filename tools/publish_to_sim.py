@@ -38,13 +38,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v16.py", "v16-20261027-2145"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v16.py",
-     "v16-20261027-2145"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v17.py", "v17-20261027-2215"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v17.py",
+     "v17-20261027-2215"),
     # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
     #   （推荐用这个，Sim IPT 编辑器加载最稳）
-    ("aiplc_pickplace_v16lite.py", "aiplc_pickplace_v16lite.py",
-     "v16-20261027-2145"),
+    ("aiplc_pickplace_v17lite.py", "aiplc_pickplace_v17lite.py",
+     "v17-20261027-2215"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -52,6 +52,9 @@ REQUIRED = [
     # ★ 2026-10-27 21:45：候选首项是「混合轨迹(LIN/PTP)」—— 治「后仰式运动」
     #   （ReachJoints 瞬时到位 ⇒ 六步 1 秒 ⇒ 肉眼看不见 ⇒ 现场像「没反应」）
     "ReachJoints(LIN 直线)",
+    # ★ v17 固定抓取姿态 + 真实速度限制
+    "GRASP_POSE = [",
+    "JOINT_VEL_LIMITS_DEG",
     "ReachJoints(PTP 关节)",
     "SCRIPT_VERSION",
     "def main(",
@@ -75,6 +78,9 @@ REQUIRED = [
     "def move_tcp_lin",
     "def _traj_frames_lin",
     "ReachJoints(LIN 直线)",
+    # ★ v17 固定抓取姿态 + 真实速度限制
+    "GRASP_POSE = [",
+    "JOINT_VEL_LIMITS_DEG",
 ]
 
 
