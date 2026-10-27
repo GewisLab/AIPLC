@@ -90,13 +90,22 @@ def _body():
 
     # ---------- 通用：读 part 的世界矩阵 ----------
     def part_matrix(p):
-        """读 part 的 4x4 世界矩阵（16 元素）。"""
-        for mn in ('GetMatrix', 'GetWorldMatrix', 'getMatrix', 'Matrix'):
+        """
+        读 part 的 4x4 矩阵（16 元素）。
+
+        ★ 探针19 第一版用 `GetMatrix` 等方法名全部读不到（返回 None），
+          但探针18 实测 `part.Position` **能读到 16 元素矩阵** ⇒ 用它。
+        ★ 语义：`Position` 是**世界系**矩阵（工件实测平移 = 50198.94 mm，
+          是世界系的大数值，不是基座系的 -387）。
+        """
+        for mn in ('Position', 'GetPosition', 'Matrix', 'GetMatrix'):
             try:
-                m = getattr(p, mn)
-                v = m() if callable(m) else m
+                v = getattr(p, mn)
+                v = v() if callable(v) else v
                 if v is not None:
-                    return [float(x) for x in v]
+                    out = [float(x) for x in v]
+                    if len(out) >= 16:
+                        return out
             except Exception:
                 continue
         return None
