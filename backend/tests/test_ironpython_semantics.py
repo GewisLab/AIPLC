@@ -161,6 +161,38 @@ def check_source(path: Path) -> List:
                 (i, "第 %d 行 `%s[%s] & 0x..` —— IronPython 的 str[i] 返回 str，"
                     "位运算会炸。请用 ord(%s[%s:%s+1])"
                     % (i, var, idx, var, idx, idx)))
+
+    # ---- 检查 2：**跨行数据流** ----
+    #   `fc = body[0]`  然后下一行 `if fc & 0x80:` —— 这是**同一个 bug**，
+    #   但上面那条「同行匹配」**抓不到**！
+    #   （2026-10-27 现场：修好了 read_coil，却漏了 _transact 里的 fc，
+    #     结果报错一字不差，白跑两轮。）
+    # ⇒ 这里扫「从 body[i] 赋值的变量」，看它后面有没有参与位运算。
+    assigned = {}          # 变量名 -> (行号, 索引)
+    for i, line in enumerate(lines, start=1):
+        if i in doc_lines:
+            continue
+        st = line.strip()
+        if st.startswith("#"):
+            continue
+        # `fc = body[0]`
+        m = re.match(r"^(\w+)\s*=\s*(body|data|buf|rsp|resp)\[([^\]]+)\]\s*$", st)
+        if m:
+            var, idx = m.group(1), m.group(3)
+            if 'ord(' in st:
+                continue          # 已用 ord() 包裹 = 安全
+            assigned[var] = (i, idx)
+            continue
+        # 该变量参与了位运算？
+        m2 = re.match(r"^if\s+(\w+)\s*&\s*0x", st)
+        if m2 and m2.group(1) in assigned:
+            var = m2.group(1)
+            a_line, idx = assigned[var]
+            problems.append(
+                (a_line, "第 %d 行 `%s = body[%s]` 取到的是 str（IronPython 语义），"
+                    "却在第 %d 行参与位运算 `%s & 0x..` ⇒ 必然炸。"
+                    "请改成 `ord(body[%s:%s+1])`"
+                    % (a_line, var, idx, i, var, idx, idx)))
     return problems
 
 

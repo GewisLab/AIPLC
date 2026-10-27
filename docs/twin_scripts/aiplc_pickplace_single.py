@@ -171,7 +171,7 @@ class ModbusClient(object):
         if length < 2:
             raise ModbusError("响应长度异常: %d" % length)
         body = self._recv_exact(length - 1)
-        fc = body[0]
+        fc = ord(body[0:1])     # ★ ord：IronPython 的 str[0] 返回 str 不是 int
         if fc & 0x80:
             if len(body) < 2:
                 raise ModbusError("异常响应不完整")
@@ -332,7 +332,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v4-20261027-1057'
+SCRIPT_VERSION = 'v5-20261027-1135'
 OUT = r'D:\机器人大赛\pickplace_log.txt'
 
 # ------------------------------------------------------------------ 配置

@@ -136,7 +136,7 @@ class ModbusClient(object):
         if length < 2:
             raise ModbusError("响应长度异常: %d" % length)
         body = self._recv_exact(length - 1)
-        fc = body[0]
+        fc = ord(body[0:1])     # ★ ord：IronPython 的 str[0] 返回 str 不是 int
         if fc & 0x80:
             if len(body) < 2:
                 raise ModbusError("异常响应不完整")

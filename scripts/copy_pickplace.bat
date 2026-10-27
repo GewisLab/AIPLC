@@ -5,7 +5,7 @@ cd /d "%~dp0.."
 rem ==============================================================================
 rem  孪生搬运 —— Sim IPT 操作指引（★ 必须用 _v4 文件）
 rem ==============================================================================
-rem  ★★ 为什么必须用 _v4 后缀的文件
+rem  ★★ 为什么必须用 _v5 后缀的文件
 rem     Sim IPT 的脚本编辑器【打开】后，内容进入**编辑器缓冲区**。
 rem     我改了磁盘上的 .py，编辑器它不知道 ⇒ 跑的还是旧代码。
 rem     （2026-10-27 实测：报错一字不差，白跑一趟）
@@ -14,7 +14,7 @@ rem     ⇒ v4 脚本启动时会打印「脚本版本」+「自检」，一眼�
 rem ==============================================================================
 
 set "PYCMD=D:\机器人大赛\Sim IPT\Sim IPT\PyCommand"
-set "V4=%PYCMD%\aiplc_pickplace_v4.py"
+set "V5=%PYCMD%\aiplc_pickplace_v5.py"
 set "PROBE=%PYCMD%\probe_scene.py"
 
 echo ==============================================================================
@@ -39,8 +39,8 @@ echo       点【开始】
 echo.
 echo    2. 菜单【文件】 -> 【打开】
 echo.
-echo    3. 粘贴这个路径（已复制到剪贴板）★★带 _v4 后缀★：
-echo         %V4%
+echo    3. 粘贴这个路径（已复制到剪贴板）★★带 _v5 后缀★：
+echo         %V5%
 echo.
 echo    4. 点【启动】
 echo.
@@ -57,7 +57,7 @@ echo   验证闭环：.venv\Scripts\python.exe scripts\verify_twin_closed_loop.p
 echo  --------------------------------------------------
 echo.
 
-powershell -NoProfile -Command "Set-Clipboard -Value '%V4%'"
+powershell -NoProfile -Command "Set-Clipboard -Value '%V5%'"
 echo  （_v4 脚本路径已复制到剪贴板）
 echo.
 echo  需要跑探针5 时，双击 scripts\copy_probe_scene.bat
