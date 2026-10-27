@@ -13,7 +13,6 @@
 然后浏览器打开 http://127.0.0.1:8000
 """
 
-import asyncio
 import logging
 import threading
 import time
@@ -1244,8 +1243,8 @@ async def diag_simulate(req: FaultSimulateRequest):
 CMD_PICK_PLACE = 4001
 
 
-async def _do_pick_place(payload: int = 0,
-                         command_code: int = CMD_PICK_PLACE) -> dict:
+def _do_pick_place(payload: int = 0,
+                   command_code: int = CMD_PICK_PLACE) -> dict:
     """
     下发搬运命令，并等孪生侧回传反馈。
 
@@ -1269,7 +1268,6 @@ async def _do_pick_place(payload: int = 0,
     if not device_client.connected:
         return {"ok": False, "error": "设备未连接，无法下发命令"}
 
-    loop = asyncio.get_running_loop()
     result_holder: Dict[str, Any] = {}
 
     def _run():
@@ -1287,7 +1285,18 @@ async def _do_pick_place(payload: int = 0,
     th = threading.Thread(target=_run, daemon=True)
     th.start()
     # 给一点时间让命令真正写出去（写命令码+附加值+拉触发位约 1 秒）
-    await asyncio.sleep(1.2)
+    #
+    # 【2026-10-27 rebase 修复 —— 改为 time.sleep】
+    # 原本这里是 `await asyncio.sleep(1.2)`，因为本函数是 `async def`。
+    # 但调用方 `/api/command` 是**同步 def**（PR #26 把它从 async 改成 sync，
+    # 因为它会走 Modbus 同步写线圈、异常时要耗满 3 秒 TIMEOUT，
+    # 不能占住事件循环）⇒ 同步函数里 await 是**语法错误**。
+    #
+    # 为什么可以用 time.sleep：
+    # 真正的握手已经在**后台线程**里跑了（`th = threading.Thread(...)`），
+    # 这里等的 1.2 秒只是「给命令写出去的时间」——
+    # 同步端点本来就跑在 FastAPI 的线程池里，sleep 不影响事件循环。
+    time.sleep(1.2)
     return {
         "ok": True,
         "accepted": True,
@@ -1376,16 +1385,16 @@ def command(req: CommandRequest):
             #   （写命令码 → 写附加值 → 拉高触发位 → 轮询反馈 → 复位）
             #   与 Sim IPT 脚本 v15 的协议一致（命令码 HR200 不清零，
             #   孪生侧用完成码 HR206 判断是否重复执行）。
-            return await _do_pick_place(req.value)
+            return _do_pick_place(req.value)
         if req.action == "grasp_only":
             # ★ 只抓取（不搬走）—— 用户 2026-10-27 21:14 明确要求
-            return await _do_pick_place(req.value, command_code=4003)
+            return _do_pick_place(req.value, command_code=4003)
         if req.action == "release_only":
             # ★ 只放下
-            return await _do_pick_place(req.value, command_code=4004)
+            return _do_pick_place(req.value, command_code=4004)
         if req.action == "go_home":
             # ★ 回原点
-            return await _do_pick_place(req.value, command_code=4002)
+            return _do_pick_place(req.value, command_code=4002)
         return {"ok": False, "error": f"未知指令: {req.action}"}
     except ModbusError as e:
         return {"ok": False, "error": str(e)}
