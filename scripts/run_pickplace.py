@@ -90,12 +90,20 @@ def main() -> int:
     trig = cli.read_coils(COIL_CMD_EXECUTING, count=1, device_id=SLAVE_ID).bits[0]
     print("    已就位: HR200=%d  Coil5=%s" % (code, trig))
     print()
-    print("  ★ 现在到 Sim IPT 点【启动】跑 aiplc_pickplace_v9lite.py")
+    print("  ★ 现在到 Sim IPT 点【启动】跑 aiplc_pickplace_v11lite.py")
     print("    （编辑器已打开该文件时直接点即可；")
     print("      若日志里的版本号不是 v9，说明编辑器里是旧内容，")
     print("      关掉窗口重新【文件】->【打开】即可）")
     print()
     print("  正在监控（60 秒）...")
+
+    # ---------- 2b) 只下发命令就退出（供 bat 调用）----------
+    if '--arm-only' in sys.argv:
+        print()
+        print("  ✓ 命令已就位（HR200=4001, Coil5=True）")
+        print("    现在到 Sim IPT 点【启动】")
+        cli.close()
+        return 0
 
     # ---------- 3. 监控 ----------
     j0 = read_joints(cli)
