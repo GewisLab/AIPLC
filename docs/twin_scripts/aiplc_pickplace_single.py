@@ -332,7 +332,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v5-20261027-1135'
+SCRIPT_VERSION = 'v8-20261027-1610'
 OUT = r'D:\机器人大赛\pickplace_log.txt'
 
 # ------------------------------------------------------------------ 配置
@@ -769,12 +769,91 @@ def build_tcp_target(cal, xyz_mm):
 
 
 # ------------------------------------------------------------------ 运动
+def _joints_delta(mgr, j0):
+    """当前关节角与 j0 的最大差（度）。"""
+    try:
+        jn = [float(x) for x in mgr.GetJointsValue()]
+        d = 0.0
+        for i in range(min(len(j0), len(jn))):
+            dd = abs(j0[i] - jn[i])
+            if dd > d:
+                d = dd
+        return d
+    except Exception:
+        return 0.0
+
+
+def _call_with_timeout(mgr, fn, label, timeout_s=20.0):
+    """
+    在**后台线程**里调驱动 API，主线程轮询关节角。
+
+    【为什么必须放线程里】
+    2026-10-27 14:29 实测：`MoveTcpTarget` 之后日志停了 13 分钟，
+    机器人没动 ⇒ 它**阻塞**了。
+    而 Sim IPT 的仿真循环跑在 **GUI 消息循环**里 ——
+    脚本在 GUI 线程同步执行 ⇒ 脚本等仿真推进、GUI 等脚本返回 ⇒ 死等。
+    ⇒ 把调用挪到线程，主线程 `time.sleep` 让出消息循环，
+       仿真才有机会推进。
+
+    返回 (是否完成, 是否检测到关节变化)
+    """
+    import threading
+    state = {'done': False, 'err': None}
+
+    def worker():
+        try:
+            fn()
+        except Exception as e:
+            state['err'] = e
+        state['done'] = True
+
+    th = threading.Thread(target=worker)
+    th.daemon = True
+    th.start()
+
+    t0 = time.time()
+    best = 0.0
+    while time.time() - t0 < timeout_s:
+        time.sleep(0.15)
+        d = _joints_delta(mgr, J0_SNAPSHOT[0] if J0_SNAPSHOT else [])
+        if d > best:
+            best = d
+            if d > 0.02:
+                log('    %s：关节变化 %.4f 度（t=%.1fs）' % (label, d, time.time() - t0))
+                flush_log()
+                # 变化了就认为驱动成功，但线程可能还在跑 —— 不等它
+                return True, True
+        if state['done']:
+            break
+    if state['err'] is not None:
+        log('    %s 异常: %s' % (label, str(state['err']).split('\n')[0][:120]))
+    else:
+        log('    %s %s（耗时 %.1fs，关节变化 %.4f 度）'
+            % (label, '已返回' if state['done'] else '超时未返回',
+               time.time() - t0, best))
+    flush_log()
+    return state['done'], best > 0.02
+
+
+#: 驱动前的关节角快照（供 _call_with_timeout 判断有没有动）
+J0_SNAPSHOT = [None]
+
+
 def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     """
-    用官方 RobotUtil.MoveTcpTarget 驱动 TCP 到指定基座系坐标（mm）。
+    驱动机器人到 TCP 目标。**六路回退**，谁先奏效用谁。
 
-    ⚠️ 这套 API **会自动开启/关闭仿真**，不需要手工控制开始/停止。
-    ⚠️ 每个可能阻塞的调用前后都落盘，便于定位卡点。
+    【为什么有六路】
+    2026-10-27 14:29 实测：`MoveTcpTarget` 调用后**日志停了 13 分钟**，
+    机器人没动 ⇒ 它阻塞了（等仿真推进，而脚本在 GUI 线程同步执行 ⇒ 死等）。
+    ⇒ 官方 XML 里还有 `MoveJointsAsync`（**明确标「异步」**），
+      而 `MoveTcpTarget` **没标异步** ⇒ 也许阻塞的是后者。
+    ⇒ 于是把候选驱动方式全列出来，逐个试，每个都有超时保护。
+
+    【每种方式都在后台线程调用】
+    主线程 `time.sleep` 让出消息循环 ⇒ 仿真才有机会推进。
+
+    【安全】任一方式成功即返回；全部失败则返回 False（不假装成功）。
     """
     log('[motion] %s 目标(基座系)=%s' % (label, fmt(xyz_mm)))
     flush_log()
@@ -782,17 +861,327 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
         target = build_tcp_target(cal, xyz_mm)
         log('  目标数组 = %s' % fmt(target))
         flush_log()
-        log('  即将调用 RobotUtil.MoveTcpTarget...')
+    except Exception as e:
+        log('  构造目标 err: %s' % str(e).split('\n')[0][:120])
         flush_log()
-        RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)
-        log('  MoveTcpTarget 已返回')
+        return False
+
+    # 记录驱动前关节角（供 _call_with_timeout 判断有没有动）
+    try:
+        J0_SNAPSHOT[0] = [float(x) for x in mgr.GetJointsValue()]
+    except Exception:
+        J0_SNAPSHOT[0] = None
+
+    # 反算关节角（给关节类 API 用）
+    j_target = None
+    try:
+        j_target = [float(x) for x in
+                    RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(target), None)]
+        log('  反算关节角 = %s' % fmt(j_target))
+    except Exception as e:
+        log('  反算关节角失败: %s' % str(e).split('\n')[0][:90])
+
+    ex = None
+    if j_target is not None:
+        try:
+            ex = mkarr([0.0] * len(j_target))
+        except Exception:
+            ex = None
+
+    # ---- 候选顺序（★ 按 2026-10-27 16:06 探针14 **实测** 排序）----
+    #
+    # 探针14 实测结果（probe_drive3.txt）：
+    #   ReachJoints            → **0.2 秒就动了**（关节变化 5.000 度）✔✔✔
+    #   MoveJointsAsync        → 已返回，但关节没动
+    #   MoveJointsWithTcpTarget→ **超时阻塞** ✘
+    #   MoveTcpTargetWithJoints→ **超时阻塞** ✘
+    #   MoveTcpTarget          → 14:29 实测阻塞 13 分钟 ✘
+    # ⇒ **所有 Move* 系列都会阻塞，只有 Reach* 系列能用！**
+    #   （推测：Move* 走插值动画，要等仿真循环推进 ⇒ 死等；
+    #     Reach* 是直接设定，瞬时完成。）
+    cands = []
+
+    # 1) ReachJoints —— ★ 实测唯一可用的（0.2s）
+    if j_target is not None:
+        cands.append(('ReachJoints',
+                      lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
+
+    # 2) ReachTcpTarget —— 另一条 Reach 路线
+    cands.append(('ReachTcpTarget',
+                  lambda: RobotUtil.ReachTcpTarget(mgr, mkarr(target), None)))
+
+    # 3) MoveJointsAsync —— 官方标「异步」，但实测没让关节动（留作备选）
+    if j_target is not None:
+        cands.append(('MoveJointsAsync',
+                      lambda: RobotUtil.MoveJointsAsync(mgr, mkarr(j_target), ex)))
+
+    # 4) MoveJoints —— 关节驱动（直线）
+    if j_target is not None:
+        cands.append(('MoveJoints',
+                      lambda: RobotUtil.MoveJoints(mgr, mkarr(j_target), ex)))
+
+    # 5) MoveTcpTargetWithJoints / MoveJointsWithTcpTarget / MoveTcpTarget
+    #    —— 实测全部阻塞，放最后（每个 15 秒超时，共 45 秒，可接受）
+    if j_target is not None:
+        cands.append(('MoveTcpTargetWithJoints',
+                      lambda: RobotUtil.MoveTcpTargetWithJoints(mgr, mkarr(target), None)))
+    cands.append(('MoveJointsWithTcpTarget',
+                  lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None)))
+    cands.append(('MoveTcpTarget',
+                  lambda: RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)))
+
+    for name, fn in cands:
+        log('  尝试 %s ...' % name)
+        flush_log()
+        done, moved = _call_with_timeout(mgr, fn, name, timeout_s=15.0)
+        if moved:
+            log('  OK %s 驱动成功（关节动了）' % name)
+            flush_log()
+            time.sleep(MOVE_SETTLE)
+            return True
+
+    log('  X 六种驱动方式都没让关节动')
+    flush_log()
+    return False
+
+
+
+def move_tcp_dragframe(mgr, Common, xyz_mm, label):
+    """兜底：Common.DragTcpFromDragFrame。单位是毫米，不要除 1000。"""
+    log('[motion] %s (DragFrame 兜底) 目标(基座系)=%s' % (label, fmt(xyz_mm)))
+    flush_log()
+    try:
+        # 参考系用 GetCurrentToolRelFrame（探针4 实测返回 Base_1 = 基座系）。
+        # ⚠️ 不要用 FindPartByName('Base_1') —— 实测返回 None。
+        rel = None
+        try:
+            rel = Common.GetCurrentToolRelFrame(mgr)
+        except Exception as e:
+            log('  GetCurrentToolRelFrame err: %s' % str(e).split('\n')[0][:70])
+        log('  参考系 = %s' % getattr(rel, 'PartName', 'None(world)'))
+        log('  即将调用 GetTcpDragFrame...')
+        flush_log()
+        frame = Common.GetTcpDragFrame(mgr, 'Tool_1', rel)
+        if frame is None or len(frame) < 16:
+            log('  GetTcpDragFrame 返回异常')
+            flush_log()
+            return False
+        frame = list(frame)
+        # 毫米直接写，不除 1000
+        frame[12] = float(xyz_mm[0])
+        frame[13] = float(xyz_mm[1])
+        frame[14] = float(xyz_mm[2])
+        log('  即将调用 DragTcpFromDragFrame...')
+        flush_log()
+        Common.DragTcpFromDragFrame(frame, mgr, 'Tool_1', rel)
+        log('  DragTcpFromDragFrame 已返回')
         flush_log()
         time.sleep(MOVE_SETTLE)
         return True
     except Exception as e:
-        log('  MoveTcpTarget err: %s' % str(e).split('\n')[0][:140])
+        log('  DragTcpFromDragFrame err: %s' % str(e).split('\n')[0][:140])
         flush_log()
         return False
+
+
+def _move(mgr, RobotUtil, Common, cal, xyz_mm, label):
+    if cal is not None and cal.ok:
+        if move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
+            return True
+        log('  ⚠️ MoveTcpTarget 失败，退回 DragTcpFromDragFrame')
+    if Common is not None:
+        return move_tcp_dragframe(mgr, Common, xyz_mm, label)
+    return False
+
+
+def _move_home(mgr, RobotUtil):
+    """回原点：官方 MoveJoints（自动开关仿真）。"""
+    log('[motion] 返回原位')
+    flush_log()
+    try:
+        RobotUtil.MoveJoints(mgr, mkarr(HOME_JOINTS), None)
+        log('  MoveJoints 已返回')
+        flush_log()
+        time.sleep(MOVE_SETTLE)
+        return True
+    except Exception as e:
+        log('  MoveJoints err: %s' % str(e).split('\n')[0][:140])
+        flush_log()
+        return False
+
+
+# ==============================================================================
+#  抓取 / 放下
+# ==============================================================================
+def dump_api_reflect():
+    """
+    ★ 反射 Lab3dCore 的关键 API 并落盘（**只读，不影响任何行为**）
+
+    【为什么放在搬运脚本里】
+    2026-10-27 14:29：MoveTcpTarget 之后日志停了 13 分钟，机器人没动。
+    必须搞清楚「它到底在等什么」。
+    ⚠️ REA(Ghidra) **不支持 .NET 程序集**（managed_target_unsupported），
+       Hopper 只支持 macOS ⇒ 只能靠 .NET 反射。
+    而本脚本就运行在 IronPython 里 ⇒ **反射顺手就能做**。
+
+    【产出】D:\\机器人大赛\\probe_api8.txt
+    """
+    out = []
+
+    def w(s):
+        out.append(str(s))
+
+    try:
+        import Lab3dCore
+    except Exception as e:
+        w('import Lab3dCore 失败: %s' % e)
+        _write_reflect(out)
+        return
+
+    def dump(t, title):
+        w('')
+        w('=' * 70)
+        w(title)
+        w('=' * 70)
+        try:
+            w('  类型 = %s' % t.FullName)
+        except Exception:
+            pass
+        # ⚠️ IronPython 下 `GetMethods()` / `GetProperties()` **返回空**
+        #   （实测：RobotUtil 反射出 0 个方法，而它明明有 30+ 个）
+        # ⇒ 改用 `dir()` + `__doc__`（IronPython 能拿到 .NET 方法的 docstring）
+        lines = []
+        try:
+            for n in dir(t):
+                if n.startswith('_'):
+                    continue
+                try:
+                    member = getattr(t, n)
+                except Exception:
+                    continue
+                doc = ''
+                try:
+                    d = getattr(member, '__doc__', None)
+                    if d:
+                        doc = ' '.join(str(d).split())[:150]
+                except Exception:
+                    pass
+                lines.append('    %-26s %s' % (n, doc))
+        except Exception as e:
+            w('  dir() 失败: %s' % str(e)[:100])
+        w('  --- 成员 (%d) ---' % len(lines))
+        for x in sorted(set(lines)):
+            w(x)
+
+    # Q1/Q4: Simulation
+    try:
+        sim_ns = Lab3dCore.Lab3dSimulation
+        w('Lab3dCore.Lab3dSimulation 成员:')
+        for n in dir(sim_ns):
+            w('    %s' % n)
+        t = getattr(sim_ns, 'Simulation', None)
+        if t is not None:
+            dump(t, 'Q1/Q4: Lab3dSimulation.Simulation')
+        try:
+            S = sim_ns.Simulation.Self
+            w('')
+            try:
+                w('  ★ Simulation.Self 类型 = %s' % type(S))
+            except Exception:
+                w('  ★ Simulation.Self 类型 = ?')
+            for pn in ('IsSimulating', 'HasStoped', 'IsPaused',
+                       'Interval', 'IntervalEnable', 'StepTime'):
+                try:
+                    w('      %-16s = %s' % (pn, getattr(S, pn)))
+                except Exception as e:
+                    w('      %-16s ! %s' % (pn, str(e)[:60]))
+        except Exception as e:
+            w('  取 Self 失败: %s' % str(e)[:120])
+    except Exception as e:
+        w('Lab3dSimulation 反射失败: %s' % str(e)[:150])
+
+    # Q2: RobotUtil
+    try:
+        dump(Lab3dCore.Lab3dPart.PartUtility.RobotUtil, 'Q2: RobotUtil')
+    except Exception as e:
+        w('RobotUtil 反射失败: %s' % str(e)[:150])
+
+    # Q3: RobotManager
+    try:
+        dump(Lab3dCore.Lab3dPart.Action.RobotManager, 'Q3: RobotManager')
+    except Exception as e:
+        w('RobotManager 反射失败: %s' % str(e)[:150])
+
+    _write_reflect(out)
+
+
+def _write_reflect(lines):
+    try:
+        f = open(r'D:\机器人大赛\probe_api8.txt', 'wb')
+        for ln in lines:
+            try:
+                b = str(ln).encode('utf-8')
+            except Exception:
+                b = b'(encode-fail)'
+            if not b.endswith(b'\n'):
+                b = b + b'\n'
+            f.write(b)
+        f.close()
+    except Exception:
+        pass
+
+
+def _selfcheck():
+    """
+    ★ 自检：确认跑的是**修好的**代码，而不是编辑器里的旧缓冲区。
+
+    ⚠️【2026-10-27 现场教训】修好磁盘文件后重跑，报错**一字不差** ——
+       因为 Sim IPT 的脚本编辑器【打开】后，内容就在**编辑器缓冲区**里，
+       改磁盘文件它完全不知道 ⇒ 跑的还是旧代码。
+       ⇒ 光看报错无法分辨「修复无效」和「没跑到新代码」。
+       ⇒ 这里主动检查关键修复点是否在当前运行的代码里。
+
+    判据一：inspect.getsource —— 看源码里有没有 ord() 修复
+    判据二：实际探针 —— 造一个假响应走一遍解析，看会不会炸
+           （不依赖源码文本，只看**行为**，任何宿主下都有效）
+    """
+    src = None
+    try:
+        import inspect
+        src = inspect.getsource(read_coil)
+    except Exception:
+        src = None
+    if src is not None:
+        if 'ord(' in src:
+            return 'OK'
+        return ('STALE: 你跑的是旧代码！read_coil 里没有 ord() 修复 —— '
+                'Sim IPT 编辑器里还是旧缓冲区内容。'
+                '请关掉当前编辑的文件，重新【文件】->【打开】'
+                '选带 _v4 后缀的新文件。')
+
+    try:
+        class _Body(object):
+            # 模拟 IronPython：str[i] 返回 str，切片也返回 str
+            def __init__(self, s):
+                self._s = s
+
+            def __getitem__(self, k):
+                return self._s[k]
+
+            def __len__(self):
+                return len(self._s)
+
+        fake = _Body('\x01\x01\x01')
+        bytecount = ord(fake[1:2])
+        data = fake[2:2 + bytecount]
+        val = bool(ord(data[0:1]) & 0x01)
+        if val in (True, False):
+            return 'OK（探针法）'
+        return 'STALE: 探针法解析结果异常'
+    except Exception as e:
+        return ('STALE: 字节解析在 IronPython 语义下失败（%s）—— '
+                '跑的是旧代码，请重新【文件】->【打开】选 _v4 文件'
+                % str(e)[:60])
 
 
 def move_tcp_dragframe(mgr, Common, xyz_mm, label):
