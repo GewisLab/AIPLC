@@ -800,9 +800,31 @@ async def agent_parse(req: AgentRunRequest):
     """只做意图理解，不生成程序。用于展示解析准确率。"""
     from backend.app.services.industrial_agent import agent
     if req.use_llm == "auto":
-        agent._spawn_parse_task(req.text)
-        return agent._parse_with_keywords(req.text) | {"source": "keyword",
-                                                        "ai_pending": True}
+        # 【2026-10-27 修正 —— PR #33 评审的 High Priority】
+        # 原来这里调 `agent._spawn_parse_task(req.text)`（1 个参数），
+        # 而本 PR 把签名改成了 `_spawn_parse_task(job_id, text)`（2 个必填参数），
+        # 这行**没跟着改** ⇒ 任何不带 use_llm 的请求都会
+        # TypeError: missing 1 required positional argument: 'text'
+        # ⇒ 端点直接 500。
+        # 而本 PR 之前这个端点是能正常返回的公开端点
+        # （auth.py 的 OPEN_WRITE_ENDPOINTS 里列着「意图解析，纯文本处理」），
+        # 属**确定性回归**，只要调用必现。
+        #
+        # 修法：与 industrial_agent.run() 用同一套写法 ——
+        # 先 allocate 拿 job_id，再把 job_id 传给 _spawn_parse_task，
+        # 并按 started 决定 ai_pending / parse_job_id。
+        #
+        # 顺带修掉「谎报」：原来这个分支**无条件**返回 ai_pending=True，
+        # 但信号量抢不到时后台任务根本没启动 ——
+        # 前端会拿着永远不会出结果的 job_id 白等到 TTL 过期。
+        parse_job_id = agent._parse_store.allocate(req.text)
+        started = agent._spawn_parse_task(parse_job_id, req.text)
+        return agent._parse_with_keywords(req.text) | {
+            "source": "keyword",
+            "ai_pending": started,
+            # 没抢到信号量时不给 job_id —— 前端据此知道不必轮询
+            "parse_job_id": parse_job_id if started else None,
+        }
     if req.use_llm is True:
         got = agent._parse_with_llm(req.text)
         if got:
