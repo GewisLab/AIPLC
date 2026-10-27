@@ -38,13 +38,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v17.py", "v17-20261027-2215"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v17.py",
-     "v17-20261027-2215"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v18.py", "v18-20261027-2230"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v18.py",
+     "v18-20261027-2230"),
     # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
     #   （推荐用这个，Sim IPT 编辑器加载最稳）
-    ("aiplc_pickplace_v17lite.py", "aiplc_pickplace_v17lite.py",
-     "v17-20261027-2215"),
+    ("aiplc_pickplace_v18lite.py", "aiplc_pickplace_v18lite.py",
+     "v18-20261027-2230"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -55,6 +55,8 @@ REQUIRED = [
     # ★ v17 固定抓取姿态 + 真实速度限制
     "GRASP_POSE = [",
     "JOINT_VEL_LIMITS_DEG",
+    # ★ v18 高度修正（治后仰的决定性修复）
+    "TCP_HOME_Z = 1460.0",
     "ReachJoints(PTP 关节)",
     "SCRIPT_VERSION",
     "def main(",
@@ -81,6 +83,8 @@ REQUIRED = [
     # ★ v17 固定抓取姿态 + 真实速度限制
     "GRASP_POSE = [",
     "JOINT_VEL_LIMITS_DEG",
+    # ★ v18 高度修正（治后仰的决定性修复）
+    "TCP_HOME_Z = 1460.0",
 ]
 
 

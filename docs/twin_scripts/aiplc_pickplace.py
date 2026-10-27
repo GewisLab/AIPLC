@@ -51,7 +51,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v17-20261027-2215'
+SCRIPT_VERSION = 'v18-20261027-2230'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -92,9 +92,22 @@ STATION_NAME = '工作台'
 # 基座系目标坐标 (mm)
 PICK_XYZ = (-387.1412, 1354.0158, 0.0)
 PLACE_XYZ = (933.8835, 0.0, 0.0)
-APPROACH_Z = 250.0
-GRASP_DZ = 30.0
-PLACE_DZ = 30.0
+#: ★★【2026-10-27 22:20】**TCP 原位高度**（探针17/18 实测：关节全0 时
+#:   TCP 平移 = [1030.000, 0.000, **1460.000**]）
+#:
+#: 【★★ 这是「后仰」的真正根因 —— 之前一直算错高度！】
+#:   旧代码：`pick_at = (PICK_XYZ[0], PICK_XYZ[1], PICK_XYZ[2] + GRASP_DZ)`
+#:         = (-387.141, 1354.016, **30.000**)   ← TCP 目标 Z 只有 30mm！
+#:   而 TCP 原位在 Z=**1460mm** ⇒ 机械臂要**趴到地上 1400mm** 去抓
+#:   ⇒ 视觉上就是「后仰/趴下」（用户 21:34 截图正是这个姿态）
+#:
+#: 【正确算法】所有高度都是**相对 TCP 原位的偏移**：
+#:     上方位 Z = TCP_HOME_Z - APPROACH_DZ   = 1460 - 250 = 1210
+#:     抓取位 Z = TCP_HOME_Z - GRASP_DZ      = 1460 - 30  = 1430
+TCP_HOME_Z = 1460.0
+APPROACH_DZ = 250.0     # 上方位比抓取位高多少（毫米）
+GRASP_DZ = 30.0         # 抓取位比 TCP 原位低多少（毫米）
+PLACE_DZ = 30.0         # 放置位比 TCP 原位低多少（毫米）
 REL_HOME_JOINTS = [0.0] * 6   # 回原点目标（度），与双文件版同名
 #: ★★【2026-10-27 17:45】**自建插值的步数与每步间隔**
 #:
@@ -1827,10 +1840,10 @@ def main():
     ok = False
     try:
         if code == CMD_PICK_PLACE:
-            pick_up = (PICK_XYZ[0], PICK_XYZ[1], APPROACH_Z)
-            pick_at = (PICK_XYZ[0], PICK_XYZ[1], PICK_XYZ[2] + GRASP_DZ)
-            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], APPROACH_Z)
-            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], PLACE_XYZ[2] + PLACE_DZ)
+            pick_up = (PICK_XYZ[0], PICK_XYZ[1], TCP_HOME_Z - APPROACH_DZ)
+            pick_at = (PICK_XYZ[0], PICK_XYZ[1], TCP_HOME_Z - GRASP_DZ)
+            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], TCP_HOME_Z - APPROACH_DZ)
+            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], TCP_HOME_Z - PLACE_DZ)
             ok1 = _move(mgr, RobotUtil, Common, cal, pick_up, '移动到工件上方')
             ok2 = _move(mgr, RobotUtil, Common, cal, pick_at, '下降到抓取位')
             ok3 = grab(wp, mount, oset)
@@ -1861,8 +1874,8 @@ def main():
             ok = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
         elif code == CMD_GRASP_ONLY:
             # ★ 只抓取：走到工件上方 → 下降 → 夹住 → 抬升（**不搬走**）
-            pick_up = (PICK_XYZ[0], PICK_XYZ[1], APPROACH_Z)
-            pick_at = (PICK_XYZ[0], PICK_XYZ[1], PICK_XYZ[2] + GRASP_DZ)
+            pick_up = (PICK_XYZ[0], PICK_XYZ[1], TCP_HOME_Z - APPROACH_DZ)
+            pick_at = (PICK_XYZ[0], PICK_XYZ[1], TCP_HOME_Z - GRASP_DZ)
             ok1 = _move(mgr, RobotUtil, Common, cal, pick_up, '移动到工件上方')
             ok2 = _move(mgr, RobotUtil, Common, cal, pick_at, '下降到抓取位')
             ok3 = grab(wp, mount, oset)
@@ -1879,8 +1892,8 @@ def main():
             ok = ok1 and ok2 and ok3 and ok4
         elif code == CMD_RELEASE_ONLY:
             # ★ 只放下：把手上物料放到工位（不重新抓取）
-            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], APPROACH_Z)
-            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], PLACE_XYZ[2] + PLACE_DZ)
+            place_up = (PLACE_XYZ[0], PLACE_XYZ[1], TCP_HOME_Z - APPROACH_DZ)
+            place_at = (PLACE_XYZ[0], PLACE_XYZ[1], TCP_HOME_Z - PLACE_DZ)
             ok5 = _move(mgr, RobotUtil, Common, cal, place_up, '移动到工位上方')
             ok6 = _move(mgr, RobotUtil, Common, cal, place_at, '下降到放置位')
             ok7 = release(wp, drop_target, oset)

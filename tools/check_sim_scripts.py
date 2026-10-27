@@ -221,6 +221,22 @@ def check_file(path: Path) -> list:
         problems.append(
             ("ERR", "找不到「重复执行」分支（elif done_code == code）"
                     "—— 命令协议可能被改坏了", None))
+    # ---- 高度坐标自检（2026-10-27 22:25 加）----
+    # ★ 「后仰」的真正根因：抓取位 TCP 目标 Z 被算成 30mm（贴着地面），
+    #   而 TCP 原位在 Z=1460mm ⇒ 机械臂要趴下 1400mm 去抓 ⇒ 视觉上后仰。
+    # ⇒ 所有高度必须写成 `TCP_HOME_Z - XXX_DZ`（相对原位的偏移）。
+    _code_only = '\n'.join(ln for ln in _src.split('\n')
+                            if not ln.strip().startswith('#'))
+    for bad in ('PICK_XYZ[2] + GRASP_DZ', 'PLACE_XYZ[2] + PLACE_DZ'):
+        if bad in _code_only:
+            problems.append(
+                ("ERR", "抓取/放置高度用了 `%s` ⇒ Z 会算成 30mm（贴地）"
+                        "⇒ 机械臂趴下 1400mm ⇒ 视觉上「后仰」。"
+                        "应写 `TCP_HOME_Z - GRASP_DZ`" % bad, None))
+    if 'TCP_HOME_Z' not in _code_only:
+        problems.append(
+            ("ERR", "缺少 TCP_HOME_Z（TCP 原位高度 1460mm）", None))
+
     # 命令码必须**不清零**（清了就没命令了 ⇒ 只有第一次能执行）
     if _is_pick and "write_hr(HR_CMD_CODE, 0)" in _src:
         problems.append(
