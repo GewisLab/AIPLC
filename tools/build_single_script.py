@@ -121,7 +121,18 @@ def _strip_toplevel_imports(src: str) -> str:
     tree = ast.parse(src)
     drop = set()
     for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
+        if isinstance(node, ast.Import):
+            # ⚠️【2026-10-27 20:40】**带别名的 import 不能删**！
+            #   `import time as _time_mod` 是**代码里实际用到的**（算时间戳），
+            #   删了 ⇒ NameError: name '_time_mod' is not defined
+            #   ⇒ 单文件版**模块都加载不了** ⇒ 脚本完全不执行。
+            #   ⇒ 只有「无别名且模块名已在 HEADER 里」的才删。
+            aliased = any(a.asname for a in node.names)
+            if aliased:
+                continue
+            for ln in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                drop.add(ln)
+        elif isinstance(node, ast.ImportFrom):
             for ln in range(node.lineno, (node.end_lineno or node.lineno) + 1):
                 drop.add(ln)
     if not drop:

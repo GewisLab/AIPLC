@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-# ★★ v9-lite 版本（2026-10-27 17:25）—— 单文件自包含 + ReachJoints 驱动 + 提前回写反馈码
-#   ★ 必须选**带 _v9lite 后缀**的文件。
+# ★★ v12 版本（2026-10-27 20:45）
+#   ★ 新命令协议：**命令码 HR200 != 0 就是「有待执行命令」**
+#     ⇒ 不再用一次性触发位判定 ⇒ 每次点【启动】都能成功
+#     ⇒ 执行完清 HR200；想再演示就再双击一次 arm_pickplace_cmd.bat
+#   ★ 必须选**带 _v12 后缀**的文件。
 # ==============================================================================
 #  孪生搬运 · 极简启动版（给 Sim IPT 内置脚本编辑器用）
 # ==============================================================================
@@ -29,7 +32,19 @@ import struct
 import sys
 import time
 
-OUT = r'D:\机器人大赛\pickplace_log.txt'
+#: 日志输出路径。
+#: ⚠️【2026-10-27 17:38】**带时间戳**，否则每次运行都覆盖上一份
+#:    ⇒ 排查「上次到底跑到哪」时看不到历史。
+#:    同时把最新一份复制到 pickplace_log.txt，方便监控脚本读固定路径。
+#: ★ 可用环境变量 AIPLC_LOG_OUT 覆盖（本地回归测试用；
+#:   否则测试会写到真实路径，测试读不到 ⇒ 假失败）。
+import os as _os_mod
+import time as _time_mod
+_TS = _time_mod.strftime('%H%M%S')
+OUT = _os_mod.environ.get('AIPLC_LOG_OUT') or \
+    r'D:\机器人大赛\pickplace_log_%s.txt' % _TS
+OUT_LATEST = _os_mod.environ.get('AIPLC_LOG_LATEST') or \
+    r'D:\机器人大赛\pickplace_log.txt'
 result = ["OK", None, "None"]
 
 # ★★ 脚本版本戳 —— **每次改脚本都要改这里**
@@ -38,15 +53,29 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v9-20261027-1720'
+SCRIPT_VERSION = 'v12-20261027-2045'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
 MODBUS_PORT = 1502
 MODBUS_UNIT = 1
-HR_CMD_CODE = 200
-HR_CMD_FEEDBACK = 204
-COIL_CMD_EXECUTING = 5
+# ★★ 命令通道（HR200 起）与触发位
+#:
+#: 【协议】2026-10-27 20:30 改版 —— **不再用「一次性触发位」判断有无命令**
+#:
+#:   旧协议：平台写 HR200=cmd + 拉高 Coil5 ⇒ 孪生看到 trigger=True 才执行
+#:          ⇒ 脚本执行完复位 Coil5 ⇒ **第二次点【启动】必然空转**
+#:          ⇒ 用户问「为什么不是每次点启动都能成功」（2026-10-27 20:27）
+#:
+#:   新协议：**HR200（命令码）本身 = 「有待执行命令」标志**
+#:          · HR200 != 0 ⇒ 有命令要执行（不管 Coil5）
+#:          · 孪生执行完 ⇒ **清掉 HR200**（命令码归零）+ 复位 Coil5
+#:          · 平台想再演示 ⇒ **重新写一次 HR200** 即可
+#:
+#:   ⇒ 每次点【启动】都会执行「最近一次下发的命令」，行为可预期。
+HR_CMD_CODE = 200        # 命令码：!= 0 表示有待执行命令
+HR_CMD_FEEDBACK = 204    # 反馈码：执行完回写命令码（成功）或 0（失败）
+COIL_CMD_EXECUTING = 5   # 触发位：仅作**状态指示**（平台可读），不再用于判定
 CMD_PICK_PLACE = 4001
 CMD_GO_HOME = 4002
 ROBOT_NAME = 'IRB 2600-12/1.85'
@@ -60,16 +89,30 @@ APPROACH_Z = 250.0
 GRASP_DZ = 30.0
 PLACE_DZ = 30.0
 REL_HOME_JOINTS = [0.0] * 6   # 回原点目标（度），与双文件版同名
+#: ★★【2026-10-27 17:45】**自建插值的步数与每步间隔**
+#:
+#: 为什么要插值：`ReachJoints` 是**瞬时到位**（直接设定关节角，0.2s 返回），
+#: 六步搬运全程 ≈ 1 秒 ⇒ **肉眼几乎看不见** ⇒ 现场演示像是「没反应」。
+#: ⇒ 自己在 `ReachJoints` 之前插几帧，逐帧 sleep ⇒ 运动有过程，看得清。
+#:
+#: ★ 为什么不直接用官方的 `Move*`（自带插值动画）：
+#:   探针14 实测 MoveTcpTarget / MoveJointsWithTcpTarget /
+#:   MoveTcpTargetWithJoints **全部阻塞**（要等仿真循环推进，
+#:   而脚本在 GUI 线程同步执行 ⇒ 死等）⇒ 官方动画在脚本里用不了。
+#: ⇒ 自己插值是**唯一可行**的平滑方案。
+#: ★ 本地回归测试时置 1（跳过插值里的 sleep）—— 见 reach_joints_interp 里的说明
+SKIP_INTERP_SLEEP = bool(_os_mod.environ.get('AIPLC_SKIP_INTERP_SLEEP'))
+
+INTERP_STEPS = 12            # 每次运动分几步
+INTERP_STEP_SLEEP = 0.055    # 每步间隔（秒）⇒ 一步约 0.66 秒
+INTERP_MIN_DEG = 1.0         # 关节变化小于此值就不插值（原地不动）
+
 #: 每次运动后的等待（秒）
 #: ⚠️【2026-10-27 17:15】ReachJoints 是**瞬时到位**（探针14 实测 0.2s 返回），
 #:    原值 1.0 秒 × 5 步 = 5 秒，测试会超时 ⇒ 降到 0.15。
 MOVE_SETTLE = 0.15
 
 _LOG = []
-
-#: 落盘诊断开关（排查 flush_log 卡住时打开）
-FLUSH_TRACE = False
-
 
 def log(msg):
     """
@@ -96,10 +139,6 @@ def flush_log():
     必须用 open(OUT,'wb') 二进制模式。
     """
     lines = list(_LOG)
-    if FLUSH_TRACE:
-        _ft = open(OUT + '.trace', 'ab')
-        _ft.write(('flush begin lines=%d\n' % len(lines)).encode('ascii'))
-        _ft.close()
     for enc in ('utf-8', 'gb18030', 'gbk'):
         try:
             encoded = []
@@ -115,32 +154,26 @@ def flush_log():
             continue
         if any(b is None for b in encoded):
             continue
-        if FLUSH_TRACE:
-            _ft = open(OUT + '.trace', 'ab')
-            _ft.write(('  enc=%s open...\n' % enc).encode('ascii'))
-            _ft.close()
         try:
             f = open(OUT, 'wb')
         except Exception:
             continue
-        if FLUSH_TRACE:
-            _ft = open(OUT + '.trace', 'ab')
-            _ft.write(('  enc=%s opened\n' % enc).encode('ascii'))
-            _ft.close()
         try:
             for b in encoded:
                 if not b.endswith(b'\n'):
                     b = b + b'\n'
                 f.write(b)
-            if FLUSH_TRACE:
-                _ft = open(OUT + '.trace', 'ab')
-                _ft.write(('  enc=%s wrote all\n' % enc).encode('ascii'))
-                _ft.close()
             f.close()
-            if FLUSH_TRACE:
-                _ft = open(OUT + '.trace', 'ab')
-                _ft.write(('  enc=%s closed ok\n' % enc).encode('ascii'))
-                _ft.close()
+            # ★ 同时写一份「最新」到固定路径，方便监控脚本读
+            try:
+                f2 = open(OUT_LATEST, 'wb')
+                for b in encoded:
+                    if not b.endswith(b'\n'):
+                        b = b + b'\n'
+                    f2.write(b)
+                f2.close()
+            except Exception:
+                pass
             return
         except Exception:
             try:
@@ -279,196 +312,6 @@ class ModbusClient(object):
     def write_coil(self, addr, on):
         """写单个线圈（FC05）。"""
         pdu = struct.pack('>BHH', 5, addr, 0xFF00 if on else 0x0000)
-        self._transact(pdu)
-        return True
-
-
-# ==============================================================================
-#  内联 Modbus 客户端（从 mbmini.py 摘出，单文件自包含）
-# ==============================================================================
-
-FC_READ_COIL = 1
-FC_READ_HR = 3
-FC_WRITE_COIL = 5
-FC_WRITE_HR = 6
-
-# ---- 异常码（Modbus 异常响应：功能码最高位置 1）----
-EXC_ILLEGAL_FUNC = 1
-EXC_ILLEGAL_ADDR = 2
-EXC_ILLEGAL_VALUE = 3
-EXC_SLAVE_FAILURE = 4
-
-
-class ModbusError(Exception):
-    """Modbus 通信或协议错误。"""
-
-
-class ModbusClient(object):
-    """
-    极简 Modbus TCP 客户端。
-
-    用法：
-        c = ModbusClient('127.0.0.1', 1502, 1)
-        regs = c.read_hr(200, 6)      # 读 6 个保持寄存器
-        c.write_hr(204, 4001)         # 写 1 个保持寄存器
-        c.close()
-    """
-
-    def __init__(self, host='127.0.0.1', port=1502, unit_id=1, timeout=3.0):
-        self.host = host
-        self.port = port
-        self.unit_id = unit_id
-        self.timeout = timeout
-        self._tid = 0
-        self._sock = None
-        self.connect()
-
-    # ---------- 连接 ----------
-
-    def connect(self):
-        """建立 TCP 连接。失败抛 ModbusError。"""
-        self.close()
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        try:
-            s.connect((self.host, self.port))
-        except Exception as e:
-            try:
-                s.close()
-            except Exception:
-                pass
-            raise ModbusError("连接 %s:%d 失败: %s" % (self.host, self.port, e))
-        self._sock = s
-        return True
-
-    def close(self):
-        """关闭连接。"""
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except Exception:
-                pass
-            self._sock = None
-
-    def is_connected(self):
-        return self._sock is not None
-
-    # ---------- 底层收发 ----------
-
-    def _recv_exact(self, n):
-        """精确收 n 字节，少收就报错（TCP 是字节流，不能假设一次 recv 拿全）。"""
-        buf = b''
-        while len(buf) < n:
-            if self._sock is None:
-                raise ModbusError("连接已关闭")
-            try:
-                chunk = self._sock.recv(n - len(buf))
-            except socket.timeout:
-                raise ModbusError("接收超时（已收 %d/%d 字节）" % (len(buf), n))
-            if not chunk:
-                raise ModbusError("连接被对端关闭")
-            buf += chunk
-        return buf
-
-    def _transact(self, pdu):
-        """发一帧收一帧，返回响应 PDU（不含 MBAP）。"""
-        if self._sock is None:
-            raise ModbusError("连接未建立")
-        self._tid = (self._tid + 1) & 0xFFFF
-        head = struct.pack('>HHHB', self._tid, 0, len(pdu) + 1, self.unit_id)
-        try:
-            self._sock.sendall(head + pdu)
-        except Exception as e:
-            raise ModbusError("发送失败: %s" % e)
-        rsp_head = self._recv_exact(7)
-        tid, pid, length, uid = struct.unpack('>HHHB', rsp_head)
-        if pid != 0:
-            raise ModbusError("协议标识异常: %d" % pid)
-        if length < 2:
-            raise ModbusError("响应长度异常: %d" % length)
-        body = self._recv_exact(length - 1)
-        fc = ord(body[0:1])     # ★ ord：IronPython 的 str[0] 返回 str 不是 int
-        if fc & 0x80:
-            if len(body) < 2:
-                raise ModbusError("异常响应不完整")
-            raise ModbusError("从站异常码 %d (功能码 %d)"
-                              % (ord(body[1:2]), fc & 0x7F))
-        return body
-
-    # ---------- 功能码实现 ----------
-
-    def read_hr(self, address, count=1):
-        """
-        读保持寄存器（FC03）。
-
-        返回：整数列表（未做字节序转换，REAL32 需自行拼两字）
-        """
-        pdu = struct.pack('>BHH', FC_READ_HR, address, count)
-        body = self._transact(pdu)
-        n = ord(body[1:2])      # ★ ord：IronPython 的 str[i] 返回 str 不是 int
-        data = body[2:2 + n]
-        if len(data) < n:
-            raise ModbusError("响应数据不完整")
-        return list(struct.unpack('>%dH' % (n // 2), data))
-
-    def read_hr_float(self, address, count=1):
-        """
-        读保持寄存器并按 REAL32 大端（ABCD）解码。
-
-        赛题地址表约定字节序 ABCD：第一个寄存器是高 16 位。
-        """
-        regs = self.read_hr(address, count * 2)
-        out = []
-        for i in range(count):
-            hi = regs[i * 2]
-            lo = regs[i * 2 + 1]
-            out.append(struct.unpack('>f', struct.pack('>HH', hi, lo))[0])
-        return out
-
-    def write_hr(self, address, value):
-        """写单个保持寄存器（FC06）。"""
-        pdu = struct.pack('>BHH', FC_WRITE_HR, address, value & 0xFFFF)
-        self._transact(pdu)
-        return True
-
-    def read_coil(self, address):
-        """
-        读单个线圈（FC01），返回 bool。
-
-        响应 PDU 布局：功能码(1) + 字节数(1) + 数据(N)
-        ⚠️ 数据在 body[2]，body[1] 是字节数。
-        （曾把 body[1] 当数据取，因字节数恰好是 0x01 而「碰巧」正确，
-          线圈为 False 时就读不出 —— 静默失效的坑，必须按协议解析。）
-
-        ⚠️⚠️【2026-10-27 现场实测修正】**不能用 `data[0] & 0x01`**！
-           IronPython 2.7 的 `str[i]` 返回的是**1 字符的 str**，不是 int
-           ⇒ `str & int` 抛：
-             联编程序"IronPython.Runtime.Binding.BinaryRetTypeBinder"
-             生成的动态绑定的结果类型"System.Object"与调用站点期望的
-             结果类型"System.Boolean"不兼容。
-           ⇒ 现场表现：脚本一路跑到「读取命令通道」才炸，
-             前面 20 行日志全对，看着像"网络问题"。
-           ⇒ 修法：**用 `ord()` 取字节值**（Py2/Py3 语义一致）。
-             `bytearray(body)[2]` 在 Py3 也能用，但 Py2 的 bytearray
-             索引返回 int，两边语义都对的写法是 ord(body[2:3])。
-        """
-        pdu = struct.pack('>BHH', FC_READ_COIL, address, 1)
-        body = self._transact(pdu)
-        bytecount = ord(body[1:2])          # ★ ord：Py2/Py3 都是 int
-        data = body[2:2 + bytecount]
-        if not data:
-            raise ModbusError("响应无数据字节")
-        return bool(ord(data[0:1]) & 0x01)  # ★ ord
-
-    def write_coil(self, address, value):
-        """
-        写单个线圈（FC05）。
-
-        注意：FC05 的值域是 0xFF00 / 0x0000，不是 0/1。
-        PDU = 功能码(1) + 地址(2) + 值(2)
-        """
-        v = 0xFF00 if value else 0x0000
-        pdu = struct.pack('>BHH', FC_WRITE_COIL, address, v)
         self._transact(pdu)
         return True
 
@@ -760,6 +603,75 @@ def _call_with_timeout(mgr, fn, label, timeout_s=20.0, use_thread=False):
 J0_SNAPSHOT = [None]
 
 
+def reach_joints_interp(mgr, RobotUtil, j_target, label):
+    """
+    ★ **自建插值**到位：把 `ReachJoints` 拆成 N 帧，逐帧 sleep。
+
+    【为什么需要】
+    `ReachJoints` 瞬时到位（0.2s 返回），六步搬运全程 ≈ 1 秒
+    ⇒ 肉眼几乎看不见 ⇒ 现场像「没反应」（2026-10-27 17:40 实测：
+    用户连点四次【启动】，其实**每次都成功**了，只是太快看不见）。
+
+    【为什么不用官方的 Move*】
+    探针14 实测 Move* 系列**全部阻塞** ⇒ 官方动画在脚本里用不了。
+    ⇒ 自己插帧是唯一可行的平滑方案。
+
+    【安全】
+    · 每帧都用 `ReachJoints`（实测不阻塞、不会挂死）
+    · 关节变化 < 1 度 ⇒ 不插值（原地不动，没必要）
+    · 插值途中任何异常 ⇒ 直接跳到终点（保证最终一定到位）
+
+    返回 True 表示到位。
+    """
+    try:
+        cur = [float(x) for x in mgr.GetJointsValue()]
+    except Exception:
+        cur = None
+    if cur is None or j_target is None:
+        return False
+    try:
+        max_delta = max(abs(float(j_target[k]) - cur[k])
+                        for k in range(min(len(cur), len(j_target))))
+    except Exception:
+        max_delta = 999.0
+    if max_delta < INTERP_MIN_DEG:
+        # 几乎不用动 ⇒ 直接到位
+        try:
+            RobotUtil.ReachJoints(mgr, mkarr(j_target), None)
+            return True
+        except Exception:
+            return False
+
+    n = INTERP_STEPS
+    for i in range(1, n + 1):
+        frac = float(i) / n
+        frame = list(cur)
+        for k in range(min(len(frame), len(j_target))):
+            frame[k] = cur[k] + (float(j_target[k]) - cur[k]) * frac
+        try:
+            RobotUtil.ReachJoints(mgr, mkarr(frame), None)
+        except Exception as e:
+            log('    插值第 %d/%d 帧 err: %s'
+                % (i, n, str(e).split('\n')[0][:70]))
+            flush_log()
+            # 出错也保证到位
+            try:
+                RobotUtil.ReachJoints(mgr, mkarr(j_target), None)
+            except Exception:
+                pass
+            return False
+        # ★ 本地回归测试里**跳过 sleep**：
+        #   脚本在 runner 的**子线程**里跑，而主线程在连续读 Modbus
+        #   （`for _ in range(80): read_holding_registers`），
+        #   主线程几乎不释放 GIL ⇒ 子线程的 `time.sleep` 等不到 GIL ⇒ 卡死。
+        #   真机里脚本跑在 GUI 线程，没有这个问题 ⇒ 插值正常。
+        #   ⇒ 用环境变量让测试环境跳过 sleep（只影响等待，不影响逻辑）。
+        if not SKIP_INTERP_SLEEP:
+            time.sleep(INTERP_STEP_SLEEP)
+    flush_log()
+    return True
+
+
 def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     """
     驱动机器人到 TCP 目标。**六路回退**，谁先奏效用谁。
@@ -822,7 +734,13 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     #     Reach* 是直接设定，瞬时完成。）
     cands = []
 
-    # 1) ReachJoints —— ★ 实测唯一可用的（0.2s）
+    # 1) ★ 自建插值（★ 现场演示用：运动有过程，看得见）
+    if j_target is not None:
+        cands.append(('ReachJoints(插值)',
+                      lambda: reach_joints_interp(mgr, RobotUtil,
+                                                  j_target, label)))
+
+    # 1b) ReachJoints —— 直接到位（插值的兜底）
     if j_target is not None:
         cands.append(('ReachJoints',
                       lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
@@ -934,8 +852,10 @@ def _move_home(mgr, RobotUtil):
     log('[motion] 返回原位')
     flush_log()
     try:
-        RobotUtil.ReachJoints(mgr, mkarr(REL_HOME_JOINTS), None)
-        log('  ReachJoints(回原点) 已返回')
+        # ★ 回原点也走插值（现场演示要看得见复位过程）
+        ok_interp = reach_joints_interp(mgr, RobotUtil,
+                                         list(REL_HOME_JOINTS), '回原点')
+        log('  ReachJoints(回原点) 已返回（插值=%s）' % ok_interp)
         flush_log()
         return True
     except Exception as e:
@@ -1162,6 +1082,7 @@ def release(wp, parent):
 # ==============================================================================
 def main():
     log('=== AIPLC 搬运脚本启动 %s ===' % time.strftime('%H:%M:%S'))
+    log('日志文件: %s' % OUT)
     log('脚本版本: %s' % SCRIPT_VERSION)
     _sc = _selfcheck()
     log('自检: %s' % _sc)
@@ -1280,13 +1201,17 @@ def main():
     log('  命令码 HR%d = %d，触发位 Coil%d = %s'
         % (HR_CMD_CODE, code, COIL_CMD_EXECUTING, trigger))
 
-    if not trigger or code == 0:
+    # ★★【2026-10-27 20:30 改版】**只看命令码，不看触发位**
+    #   旧：if not trigger or code == 0 ⇒ 空转
+    #      脚本执行完复位 Coil5 ⇒ 第二次点【启动】必然空转（用户反馈的痛点）
+    #   新：命令码非 0 就是「有命令」⇒ 每次点【启动】都能执行
+    #      执行完清掉命令码（见下方），下次平台重新下发即可
+    if code == 0:
         log('')
-        log('当前没有待执行命令（触发位=%s，命令码=%d）' % (trigger, code))
+        log('当前没有待执行命令（命令码=0）')
         log('若要演示搬运：')
-        log('  ① 平台侧下发命令（写 HR%d=%d 后拉高 Coil%d）'
-            % (HR_CMD_CODE, CMD_PICK_PLACE, COIL_CMD_EXECUTING))
-        log('  ② 再点一次【运行】')
+        log('  ① 平台侧下发命令（写 HR%d=%d）' % (HR_CMD_CODE, CMD_PICK_PLACE))
+        log('  ② 点【启动】')
         log('')
         log('场景自检：')
         log('  工件 %s（IsGrasp=%s）父节点=%s'
@@ -1376,6 +1301,16 @@ def main():
             log('  反馈码 <- %d（兜底写入）' % (code if ok else 0))
         except Exception as e:
             log('  反馈码写入失败: %s' % e)
+    # ★★【2026-10-27 20:30 改版】**清掉命令码**（命令已消费）
+    #   新协议下「有没有命令」看 HR200 ⇒ 执行完必须清零，
+    #   否则下次点【启动】会**重复执行**上一次命令。
+    #   （平台想再演示 ⇒ 重新写一次 HR200 即可）
+    try:
+        mb.write_hr(HR_CMD_CODE, 0)
+        log('  命令码已清零（HR%d=0）' % HR_CMD_CODE)
+    except Exception as e:
+        log('  清命令码失败: %s' % str(e)[:80])
+    # 触发位仅作状态指示，复位无害（平台可据此知道「已处理完」）
     try:
         mb.write_coil(COIL_CMD_EXECUTING, False)
     except Exception as e:

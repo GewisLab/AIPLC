@@ -78,13 +78,16 @@ def main() -> int:
     # ---------- 2. 先拉触发位，再写命令码 ----------
     # ★ 顺序很重要：脚本读命令时两个都要就位。
     #   若先写命令码再拉触发位，中间有个窗口期脚本可能读到「有命令无触发」。
-    print("[1] 拉高触发位 Coil5=1")
-    cli.write_coil(COIL_CMD_EXECUTING, True, device_id=SLAVE_ID)
-    time.sleep(0.3)
-    print("[2] 写命令码 HR200=%d" % CMD_PICK_PLACE)
+    # ★★【2026-10-27 20:32 新协议】**命令码本身就是「有待执行命令」标志**
+    #   ⇒ 平台只需写 HR200，触发位只作状态指示。
+    #   ⇒ 孪生执行完会清 HR200 ⇒ 平台要再演示就再写一次。
+    print("[1] 写命令码 HR200=%d" % CMD_PICK_PLACE)
     cli.write_register(HR_CMD_CODE, CMD_PICK_PLACE, device_id=SLAVE_ID)
     cli.write_register(HR_CMD_PAYLOAD, 0, device_id=SLAVE_ID)
-    time.sleep(0.3)
+    time.sleep(0.2)
+    print("[2] 拉高触发位 Coil5=1（状态指示）")
+    cli.write_coil(COIL_CMD_EXECUTING, True, device_id=SLAVE_ID)
+    time.sleep(0.2)
 
     code = cli.read_holding_registers(HR_CMD_CODE, count=1, device_id=SLAVE_ID).registers[0]
     trig = cli.read_coils(COIL_CMD_EXECUTING, count=1, device_id=SLAVE_ID).bits[0]

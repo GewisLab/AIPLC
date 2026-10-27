@@ -38,13 +38,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v11.py", "v11-20261027-1815"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v11.py",
-     "v11-20261027-1815"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v12.py", "v12-20261027-2045"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v12.py",
+     "v12-20261027-2045"),
     # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
     #   （推荐用这个，Sim IPT 编辑器加载最稳）
-    ("aiplc_pickplace_v11lite.py", "aiplc_pickplace_v11lite.py",
-     "v11-20261027-1815"),
+    ("aiplc_pickplace_v12lite.py", "aiplc_pickplace_v12lite.py",
+     "v12-20261027-2045"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -61,6 +61,9 @@ REQUIRED = [
     "ReachJoints(回原点)",
     # ★ 必须有自建插值（否则运动瞬移，肉眼看不见）
     "def reach_joints_interp",
+    # ★ 新协议：只看命令码，执行完清命令码
+    "if code == 0:",
+    "命令码已清零",
 ]
 
 

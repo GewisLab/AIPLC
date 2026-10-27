@@ -25,7 +25,7 @@ echo.
 
 echo.
 echo   ============================================================
-echo    命令已就位：HR200=4001  Coil5=True
+echo    命令已就位：HR200=4001
 echo.
 echo    现在到 Sim IPT 点【启动】跑 aiplc_pickplace_v11lite.py
 echo    （机器人会分 12 帧走过去，看得见）
