@@ -24,7 +24,7 @@ rem
 rem   WHY (2026-10-23): the symptom was "double-click the shortcut,
 rem   window flashes and disappears". uvicorn fails to bind
 rem   ([Errno 10048]) and exits immediately, then the script hits
-rem   the trailing pause and closes — the operator never sees why.
+rem   the trailing pause and closes - the operator never sees why.
 rem   It is the single most confusing failure mode for a
 rem   zero-knowledge operator: no error text on screen at all.
 rem
@@ -77,7 +77,7 @@ rem   Implementation note: this compares the mtime of
 rem   dist\index.html against the newest file under web\src by
 rem   asking PowerShell once and matching its output.
 rem   A previous version ran a multi-line `for /f` + PowerShell
-rem   with ^ continuation — that nesting of quotes, parentheses
+rem   with ^ continuation - that nesting of quotes, parentheses
 rem   and line continuations inside cmd is fragile (the PowerShell
 rem   snippet itself contained parentheses, which cmd tries to
 rem   interpret). It was replaced with a script file so the batch

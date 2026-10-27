@@ -43,7 +43,7 @@ set RC=%ERRORLEVEL%
 echo.
 if "%RC%"=="0" (
   echo [OK] All checks passed.
-  echo      Next: do the Sim IPT steps in docs\鎿嶄綔鎵嬪唽.md 5.1路涓�,
+  echo      Next: do the Sim IPT steps in docs\操作手册.md 5.1.一,
   echo      then run scripts\verify_twin_closed_loop.bat
 ) else (
   echo [NOT READY] Some checks failed -- see the hints above.

@@ -16,7 +16,7 @@ rem     - whether the pick-and-place script has started and
 rem       how far it got
 rem
 rem   Steps to do in Sim IPT (watch this window while doing them):
-rem     1) open scene  CAMData\Layout\产线搭建2.hemz
+rem     1) open scene  CAMData\Layout\���ߴ2.hemz
 rem     2) Modbus panel 127.0.0.1 / 1502 / Slave 00001 / FC 03
 rem     3) click the [Start] button at bottom-left
 rem     4) built-in script editor: open

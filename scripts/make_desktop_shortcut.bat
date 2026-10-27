@@ -1,48 +1,48 @@
 @echo off
 rem ============================================================
-rem   重建桌面快捷方式（2026-10-23 新增）
+rem   �ؽ������ݷ�ʽ��2026-10-23 ������
 rem
-rem  为什么需要：原来的三个快捷方式
+rem  Ϊʲô��Ҫ��ԭ����������ݷ�ʽ
 rem   1_start_slave / 2_start_backend / 3_start_twin_slave
-rem   在桌面上已被删除，而 AIPLC.bat 一个文件其实就能起全套
-rem   （502 从站 + 1502 从站 + 后端 + 打开页面），
-rem   所以最简做法是**只给 AIPLC.bat 做一个快捷方式** ——
-rem   答辩现场只需要点一个。
+rem   ���������ѱ�ɾ������ AIPLC.bat һ���ļ���ʵ������ȫ��
+rem   ��502 ��վ + 1502 ��վ + ��� + ��ҳ�棩��
+rem   �������������**ֻ�� AIPLC.bat ��һ����ݷ�ʽ** --
+rem   ����ֳ�ֻ��Ҫ��һ����
 rem
-rem   用法：右键本文件 →「以管理员身份运行」（其实不需要管理员，
-rem        但右键菜单里更容易找到），或直接双击。
+rem   �÷����Ҽ����ļ� ->���Թ���Ա�������С�����ʵ����Ҫ����Ա��
+rem        ���Ҽ��˵���������ҵ�������ֱ��˫����
 rem ============================================================
 setlocal
 set "ROOT=%~dp0"
 set "DESKTOP=%USERPROFILE%\Desktop"
 
 if not exist "%DESKTOP%" (
-  echo [ERROR] 找不到桌面目录: %DESKTOP%
+  echo [ERROR] �Ҳ�������Ŀ¼: %DESKTOP%
   pause
   exit /b 1
 )
 
-rem ---- 用 PowerShell 创建快捷方式（COM 接口在纯 bat 里不好调）----
+rem ---- �� PowerShell ������ݷ�ʽ��COM �ӿ��ڴ� bat �ﲻ�õ���----
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%DESKTOP%\AIPLC 监控平台.lnk');" ^
+  "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('%DESKTOP%\AIPLC ���ƽ̨.lnk');" ^
   "$s.TargetPath='%ROOT%AIPLC.bat';" ^
   "$s.WorkingDirectory='%ROOT%';" ^
-  "$s.Description='启动 AIPLC 监控平台（从站 + 后端 + 自动打开页面）';" ^
+  "$s.Description='���� AIPLC ���ƽ̨����վ + ��� + �Զ���ҳ�棩';" ^
   "$s.Save()"
 
-if not exist "%DESKTOP%\AIPLC 监控平台.lnk" (
-  echo [ERROR] 快捷方式创建失败。
-  echo         你可以直接把项目根目录的 AIPLC.bat 拖到桌面。
+if not exist "%DESKTOP%\AIPLC ���ƽ̨.lnk" (
+  echo [ERROR] ��ݷ�ʽ����ʧ�ܡ�
+  echo         �����ֱ�Ӱ���Ŀ��Ŀ¼�� AIPLC.bat �ϵ����档
   pause
   exit /b 1
 )
 
 echo.
-echo [OK] 已在桌面创建快捷方式：AIPLC 监控平台.lnk
+echo [OK] �������洴����ݷ�ʽ��AIPLC ���ƽ̨.lnk
 echo.
-echo     双击它即可启动：502 从站 + 1502 从站 + 后端 + 自动打开页面。
-echo     **只需点这一个**，不用再找其它脚本。
+echo     ˫��������������502 ��վ + 1502 ��վ + ��� + �Զ���ҳ�档
+echo     **ֻ�����һ��**���������������ű���
 echo.
-echo     重复双击不会重复起进程（脚本里有端口检查）。
+echo     �ظ�˫�������ظ�����̣��ű����ж˿ڼ�飩��
 echo.
 pause

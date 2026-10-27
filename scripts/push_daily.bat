@@ -10,11 +10,11 @@ set STAMP=!STAMP:.=!
 set LOG=%ROOT%\docs\logs\push_!STAMP!.log
 
 git add -A >> "%LOG%" 2>&1
-git commit -m "ã€%date%ã€‘è¡¥æŽ¨" >> "%LOG%" 2>&1
+git commit -m "¡¾%date%¡¿²¹ÍÆ" >> "%LOG%" 2>&1
 git push >> "%LOG%" 2>&1
 if %errorlevel%==0 (
-  echo æŽ¨é€æˆåŠŸï¼Œæ—¥å¿—: %LOG%
+  echo ÍÆËÍ³É¹¦£¬ÈÕÖ¾: %LOG%
 ) else (
-  echo æŽ¨é€å¤±è´¥ï¼Œè¯·æŠŠæ—¥å¿—å†…å®¹å‘ç»™æˆ‘ã€‚æ—¥å¿—: %LOG%
+  echo ÍÆËÍÊ§°Ü£¬Çë°ÑÈÕÖ¾ÄÚÈÝ·¢¸øÎÒ¡£ÈÕÖ¾: %LOG%
 )
 pause
