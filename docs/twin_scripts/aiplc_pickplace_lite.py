@@ -36,7 +36,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v7-20261027-1600'
+SCRIPT_VERSION = 'v8-20261027-1610'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -534,36 +534,45 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
         except Exception:
             ex = None
 
-    # ---- 六路候选，按「最可能不阻塞」排序 ----
+    # ---- 候选顺序（★ 按 2026-10-27 16:06 探针14 **实测** 排序）----
+    #
+    # 探针14 实测结果（probe_drive3.txt）：
+    #   ReachJoints            → **0.2 秒就动了**（关节变化 5.000 度）✔✔✔
+    #   MoveJointsAsync        → 已返回，但关节没动
+    #   MoveJointsWithTcpTarget→ **超时阻塞** ✘
+    #   MoveTcpTargetWithJoints→ **超时阻塞** ✘
+    #   MoveTcpTarget          → 14:29 实测阻塞 13 分钟 ✘
+    # ⇒ **所有 Move* 系列都会阻塞，只有 Reach* 系列能用！**
+    #   （推测：Move* 走插值动画，要等仿真循环推进 ⇒ 死等；
+    #     Reach* 是直接设定，瞬时完成。）
     cands = []
 
-    # 1) MoveJointsAsync —— 官方 XML 明确标「异步」
+    # 1) ReachJoints —— ★ 实测唯一可用的（0.2s）
+    if j_target is not None:
+        cands.append(('ReachJoints',
+                      lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
+
+    # 2) ReachTcpTarget —— 另一条 Reach 路线
+    cands.append(('ReachTcpTarget',
+                  lambda: RobotUtil.ReachTcpTarget(mgr, mkarr(target), None)))
+
+    # 3) MoveJointsAsync —— 官方标「异步」，但实测没让关节动（留作备选）
     if j_target is not None:
         cands.append(('MoveJointsAsync',
                       lambda: RobotUtil.MoveJointsAsync(mgr, mkarr(j_target), ex)))
-
-    # 2) MoveJointsWithTcpTarget —— 关节插值
-    cands.append(('MoveJointsWithTcpTarget',
-                  lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None)))
-
-    # 3) MoveTcpTargetWithJoints —— 按关节值的直线运动
-    if j_target is not None:
-        cands.append(('MoveTcpTargetWithJoints',
-                      lambda: RobotUtil.MoveTcpTargetWithJoints(mgr, mkarr(target), None)))
 
     # 4) MoveJoints —— 关节驱动（直线）
     if j_target is not None:
         cands.append(('MoveJoints',
                       lambda: RobotUtil.MoveJoints(mgr, mkarr(j_target), ex)))
 
-    # 5) ReachJoints / ReachTcpTarget —— 到位（无插值）
+    # 5) MoveTcpTargetWithJoints / MoveJointsWithTcpTarget / MoveTcpTarget
+    #    —— 实测全部阻塞，放最后（每个 15 秒超时，共 45 秒，可接受）
     if j_target is not None:
-        cands.append(('ReachJoints',
-                      lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
-    cands.append(('ReachTcpTarget',
-                  lambda: RobotUtil.ReachTcpTarget(mgr, mkarr(target), None)))
-
-    # 6) MoveTcpTarget —— 最后才试（已知会阻塞）
+        cands.append(('MoveTcpTargetWithJoints',
+                      lambda: RobotUtil.MoveTcpTargetWithJoints(mgr, mkarr(target), None)))
+    cands.append(('MoveJointsWithTcpTarget',
+                  lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None)))
     cands.append(('MoveTcpTarget',
                   lambda: RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)))
 
