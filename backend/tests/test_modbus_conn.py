@@ -207,6 +207,8 @@ def main():
     print()
 
     all_ok = True
+    abcd_hits = 0        # ABCD 解出正确值的点数
+    cdab_hits = 0        # CDAB 解出正确值的点数
     for idx, (label, unit) in enumerate(zip(labels, units)):
         pair = regs[idx*2: idx*2+2]
         hi_first = decode_real(pair, "ABCD")
@@ -214,6 +216,11 @@ def main():
         expect = known[idx]
         ok = abs(hi_first - expect) < 0.01
         all_ok = all_ok and ok
+        # 统计两种字节序各自「猜对」的点数，用于后面的建议文案
+        if abs(hi_first - expect) < 0.01:
+            abcd_hits += 1
+        if abs(lo_first - expect) < 0.01:
+            cdab_hits += 1
         flag = "一致" if ok else "不一致"
         print(f"  {label:10} 期望 {expect:>8}{unit}  "
               f"ABCD(大端)={hi_first:>12.4f}  CDAB(字交换)={lo_first:>12.4f}   "
@@ -228,12 +235,28 @@ def main():
         #   但 BYTE_ORDER 早在下面就从 config 导入了（第 57 行），
         #   改本文件根本没用——照着做会白忙一场。
         #   正确做法是改 config.py 里的那一处定义。
+        #
+        # 【2026-10-27 修正 —— 建议文案用错了变量】
+        #   原文用 `decode_real(pair, 'ABCD') - known[0]` 来判断哪个字节序更接近，
+        #   但 `pair` 与 `known[0]` 都是上面 **for 循环最后一次迭代的残留值**
+        #   （只代表最后一个数据点，不是整体）。
+        #   更糟的是：评审指出**推荐条件方向反了** ——
+        #   `abs(...) >= 0.01` 为真（**不**接近）时，却推荐 'ABCD(大端)'，
+        #   逻辑正好拧了。
+        #
+        #   修法：用**全部采样点的统计**来判断，且方向纠正为
+        #   「命中更多的那种更可能是正确的」。
+        if cdab_hits > abcd_hits:
+            _suggest = "CDAB(字交换)"
+        elif abcd_hits > cdab_hits:
+            _suggest = "ABCD(大端)"
+        else:
+            _suggest = "两者命中数相同，需人工核对上表"
         print(f"  结论：当前 BYTE_ORDER='{BYTE_ORDER}' 不匹配。")
         print(f"        字节序定义在 backend/app/device/config.py 的 BYTE_ORDER 常量，")
         print(f"        请把那里的 BYTE_ORDER 改成与实测一致的值后重跑。")
-        print(f"        （从上面的对照表看，"
-              f"{'ABCD(大端)' if abs(decode_real(pair, 'ABCD') - known[0]) >= 0.01 else 'CDAB(字交换)'}"
-              f" 更接近期望值）")
+        print(f"        （按全部采样点统计：ABCD 命中 {abcd_hits} 个、"
+              f"CDAB 命中 {cdab_hits} 个 → {_suggest} 更可能正确）")
     print()
 
     # ---------- 步骤7：采集频率抽测（指标 >=10Hz）----------

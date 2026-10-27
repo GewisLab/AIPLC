@@ -176,7 +176,7 @@ print("=" * 62)
 print("三、诊断层注入路径（端到端：确认告警文案里的负载率是真实推算值）")
 print("=" * 62)
 
-from backend.app.services.diagnostics import diagnostics, THRESHOLDS
+from backend.app.services.diagnostics import CRITICAL, diagnostics, THRESHOLDS
 
 RATED = THRESHOLDS["current_rated"]
 print(f"    额定电流基准 current_rated = {RATED}A")
@@ -302,17 +302,43 @@ check("阈值不再被称作「额定值」（消除两套口径）",
 diagnostics.inject_fault("recover")
 
 # ---------- 3.4 温度/电压类故障的负载率也是真值 ----------
-# 这类故障不进过载文案，但报警快照里的 sensors.load_rate 应该是真实推算值，
+# 这类故障不进过载文案，但报警快照里的 load_rate 应该是真实推算值，
 # 而不是老恒等式下的 100%。
+#
+# 【2026-10-27 修正 —— 原来的断言是「自比自」的恒真式】
+#   原写法：
+#       expected_warm = estimate_load_rate(2.0, RATED)
+#       check(..., abs(expected_warm - estimate_load_rate(2.0, RATED)) < 1e-9, ...)
+#   两边算的是**同一个表达式**，差值恒为 0 —— 断言必然通过，
+#   与被测代码（注入路径是否真的算对了负载率）毫无关系。
+#   这正是 review 指出的「warm 场景负载率断言自比自」。
+#
+# 现在的断言拿**系统实际产出的值**（从 on_sample 的返回值里取）
+# 与独立算出的期望值比 —— 注入路径回退成老恒等式时，
+# 实际值会是 100%，与期望值不符，断言立刻失败。
 diagnostics.inject_fault("recover")
 diagnostics.inject_fault("warm")
 for _ in range(3):
     r_warm = diagnostics.on_sample({}, connected=True)
-warm_sensors = r_warm.get("alarms")
 expected_warm = estimate_load_rate(2.0, RATED)
-check("warm 注入对应的负载率推算正确",
-      abs(expected_warm - estimate_load_rate(2.0, RATED)) < 1e-9,
-      f"2A/额定{RATED}A -> {expected_warm:.2f}%")
+
+# 从报警快照里取出**系统实际算出来的**负载率。
+# 快照结构：alarms[].sensors.load_rate
+_alarms = r_warm.get("alarms") or []
+_actual_warm = None
+for _a in _alarms:
+    _s = (_a.get("sensors") or {}).get("load_rate")
+    if _s is not None:
+        _actual_warm = _s
+        break
+
+check("warm 场景的负载率能从报警快照里读出来",
+      _actual_warm is not None,
+      f"快照里读到 {_actual_warm}")
+check("warm 场景的负载率与按额定值推算的结果一致（不再自比自）",
+      _actual_warm is not None
+      and abs(float(_actual_warm) - expected_warm) < 1e-6,
+      f"实际 {_actual_warm} vs 期望 {expected_warm:.2f}")
 check("warm 场景的负载率不再是恒 100%（老实现下是 100%）",
       expected_warm < 100.0,
       f"{expected_warm:.2f}%")
@@ -337,6 +363,86 @@ check("对照：老恒等式在同区间只有 1 个取值（这正是被修掉�
       len(set(old_band)) == 1,
       f"{[f'{v:.0f}%' for v in old_band]}")
 
+# ============================================================
+# 四、2026-10-27 评审意见的修复验证
+# ============================================================
+print()
+print("=" * 62)
+print("四、评审意见修复验证（2026-10-27）")
+print("=" * 62)
+
+# ---------- 4.1 「1.5 倍」文案与实际触发值不再矛盾 ----------
+# 评审：文案写「已达额定值 22.5A 的 1.5 倍」（= 33.75A），
+# 但实际触发门槛是 crit_high(15A) × 1.5 = 22.5A ——
+# 评委按一下计算器就会发现差了 11.25A。
+# 修法：文案直接说实际触发值。
+TRIP_A = THRESHOLDS["current_crit_high"] * THRESHOLDS["overload_trip_ratio"]
+_d_trip = _overload_detail(26.0)
+check("CRITICAL 文案直接给出实际触发阈值（不再说「额定 × 1.5 倍」）",
+      "紧急停机阈值" in _d_trip and "的 1.5 倍" not in _d_trip,
+      _d_trip[:80] or "无")
+check("文案里的触发阈值数字等于实际触发值",
+      f"{TRIP_A:.1f}A" in _d_trip,
+      f"实际触发 {TRIP_A:.1f}A，文案 {_d_trip[:60]}")
+
+# ---------- 4.2 overload 注入预设能触发自动停机 ----------
+# 评审：overload 预设原来 cur=22A < 触发线 22.5A，
+# 只判到 WARNING，而它的演示意图是「电机过载 → 自动停机」。
+diagnostics.inject_fault("recover")
+diagnostics.inject_fault("overload")
+_ov_sev = None
+for _ in range(30):
+    _r = diagnostics.on_sample({}, connected=True)
+    _found = [d for d in _r["diagnostics"] if d["code"] == "MOTOR_OVERLOAD"]
+    if _found:
+        _ov_sev = _found[0]["severity"]
+diagnostics.inject_fault("recover")
+check("overload 注入预设能触发紧急级（CRITICAL 才会自动停机）",
+      _ov_sev == CRITICAL,
+      f"级别={_ov_sev}")
+
+# ---------- 4.3 真实采集路径不说「额定 22.5A」 ----------
+# 评审：真实路径的负载率是**从站**按各设备自己的 rated_curr
+# （5.0 / 7.5 / 3.2A）算的，平台这边并不知道那个值。
+# 文案若说「额定 22.5A」，就与从站数据互相矛盾 ——
+# 同样 cur=5A，从站算 100%，平台按 22.5A 算 0%。
+# 修法：真实路径的文案不带「额定」字样。
+#
+# 【必须走真实的 on_sample 路径】
+# 第一版这里直接调 `rule.detect(frame, {"rated_basis": None})` ——
+# 那等于**自己把 rated_basis 写死成 None 再去验它**，
+# 绕过了 on_sample 里「真实路径 ⇒ rated_basis=None」的赋值逻辑。
+# 反向验证时把 on_sample 里的赋值改回「总是说额定」，
+# 这个用例照样 PASS —— 它没在测被测代码。
+#
+# 现在改为：**不注入故障**，走真实的采集路径
+# （diagnostics.on_sample(frame) 里没有 _injected ⇒ 走真实分支）。
+# 负载率由 frame 直接给出（模拟从站读回的 HR 106~107）。
+diagnostics.inject_fault("recover")
+_real_frame = {
+    "sensors": {"current_1": 12.0, "voltage_1": 220.0, "temp_1": 30.0},
+    "load_rate": 65.0,          # 从站算好的值
+}
+_real_detail = ""
+for _ in range(25):
+    _r = diagnostics.on_sample(_real_frame, connected=True)
+    _found = [d for d in _r["diagnostics"] if d["code"] == "MOTOR_OVERLOAD"]
+    if _found:
+        _real_detail = _found[0].get("detail") or ""
+check("真实采集路径产出了过载文案（场景构造成功）",
+      bool(_real_detail), _real_detail[:70] or "无")
+check("真实路径的文案不说「额定 22.5A」（避免与从站口径矛盾）",
+      "额定" not in _real_detail,
+      _real_detail[:80] or "无")
+check("真实路径的文案仍带负载率（定量信息没丢）",
+      "负载率" in _real_detail,
+      _real_detail[:80] or "无")
+
+# 注入路径则**保留**「额定」字样（它确实知道基准是 22.5A）
+_d_inj = _overload_detail(16.0)
+check("注入路径仍说「额定」（它确实知道基准值）",
+      f"额定 {RATED}A" in _d_inj,
+      _d_inj[:70] or "无")
 
 # ============================================================
 # 汇总
