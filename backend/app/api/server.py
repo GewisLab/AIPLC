@@ -13,7 +13,9 @@
 然后浏览器打开 http://127.0.0.1:8000
 """
 
+import asyncio
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -1063,6 +1065,105 @@ async def diag_simulate(req: FaultSimulateRequest):
 
 # ================= HTTP 指令接口 =================
 
+#: 搬运命令码（Sim IPT 侧约定；见 integration/contract.py COMMAND_CODES）
+CMD_PICK_PLACE = 4001
+
+
+async def _do_pick_place(payload: int = 0) -> dict:
+    """
+    下发搬运命令，并等孪生侧回传反馈。
+
+    ★ 这是「平台 → 孪生」闭环的**平台侧入口**：
+      网页按钮 / 中文口令 → 本函数 → 命令握手协议
+      → Sim IPT 脚本执行搬运 → 写反馈码 HR204 → 本函数轮询到 → 返回
+
+    【与 Sim IPT 脚本 v14 的协议对齐】
+      写 HR200 命令码（**不清零**）→ 写 HR202 附加值 → 拉高 Coil5
+      → 轮询 HR204 直到 == 命令码 → 复位 Coil5
+    ⇒ 平台只写一次命令码，孪生侧每次点【启动】都能重复执行。
+
+    【为什么不在这里直接调 send_command 的同步版】
+    `send_command` 是同步函数，会**阻塞事件循环**（轮询反馈最长几十秒）
+    ⇒ 放到线程里跑，HTTP 立即返回「已受理」，
+      真正的结果由 /api/twin/pickplace/status 或日志给出。
+    """
+    from backend.app.integration import command_channel
+    from backend.app.device.modbus_client import device_client
+
+    if not device_client.connected:
+        return {"ok": False, "error": "设备未连接，无法下发命令"}
+
+    loop = asyncio.get_running_loop()
+    result_holder: Dict[str, Any] = {}
+
+    def _run():
+        try:
+            res = command_channel.send_command(
+                device_client, CMD_PICK_PLACE, int(payload or 0))
+            result_holder["res"] = res.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            result_holder["res"] = {
+                "ok": False, "command_code": CMD_PICK_PLACE,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    # 后台线程跑握手（不阻塞事件循环）
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    # 给一点时间让命令真正写出去（写命令码+附加值+拉触发位约 1 秒）
+    await asyncio.sleep(1.2)
+    return {
+        "ok": True,
+        "accepted": True,
+        "command_code": CMD_PICK_PLACE,
+        "payload": int(payload or 0),
+        "note": ("命令已下发；孪生侧需在 Sim IPT 里点【启动】执行。"
+                 "反馈码 HR204 会在执行完成后写入。"),
+        "result": result_holder.get("res"),
+    }
+
+
+@app.get("/api/twin/pickplace/status", summary="查询孪生搬运状态")
+async def twin_pickplace_status():
+    """
+    读孪生命令通道的四个寄存器，供前端显示「命令 / 反馈 / 完成 / 触发」。
+
+    ★【2026-10-27 21:10 新增】现场演示时，前端要能看到
+      「命令码 → 反馈码 → 完成码」三个值的变化，
+      才能直观证明「平台下发 → 孪生执行 → 反馈回传」是通的。
+    """
+    from backend.app.device.modbus_client import device_client
+    from backend.app.integration import contract
+
+    def _rd(addr: int) -> Optional[int]:
+        try:
+            return int(device_client.read_register(addr))
+        except Exception:
+            return None
+
+    def _coil() -> Optional[bool]:
+        try:
+            return bool(device_client.read_coil(contract.COIL_CMD_EXECUTING))
+        except Exception:
+            return None
+
+    code = _rd(contract.HR_CMD_CODE)
+    fb = _rd(contract.HR_CMD_FEEDBACK)
+    done = _rd(contract.HR_CMD_DONE)
+    trig = _coil()
+    return {
+        "ok": True,
+        "connected": bool(device_client.connected),
+        "command_code": code,
+        "feedback": fb,
+        "done": done,
+        "executing": trig,
+        # 有命令但还没反馈 ⇒ 孪生侧尚未执行（需要在 Sim IPT 点【启动】）
+        "pending": bool(code) and (fb != code),
+        "matched": bool(code) and (fb == code),
+    }
+
+
 @app.post("/api/command", summary="下发控制指令")
 async def command(req: CommandRequest):
     """
@@ -1073,6 +1174,7 @@ async def command(req: CommandRequest):
         robot_off      停止机器人
         gripper_close  夹爪闭合
         gripper_open   夹爪张开
+        pick_place     **下发搬运命令**（走孪生命令握手协议）
 
     返回里带 elapsed_ms，用于向评委证明「指令下发 <=100ms」。
     """
@@ -1085,6 +1187,12 @@ async def command(req: CommandRequest):
             return data_service.set_gripper(True)
         if req.action == "gripper_open":
             return data_service.set_gripper(False)
+        if req.action == "pick_place":
+            # ★★ 搬运命令：走孪生侧的命令握手协议
+            #   （写命令码 → 写附加值 → 拉高触发位 → 轮询反馈 → 复位）
+            #   与 Sim IPT 脚本 v14 的协议一致（命令码 HR200 不清零，
+            #   孪生侧用完成码 HR206 判断是否重复执行）。
+            return await _do_pick_place(req.value)
         return {"ok": False, "error": f"未知指令: {req.action}"}
     except ModbusError as e:
         return {"ok": False, "error": str(e)}
