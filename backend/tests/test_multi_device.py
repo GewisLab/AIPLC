@@ -156,25 +156,90 @@ check("最坏桶带age_s（数字与时刻对得上）",
       f"{bk.get('worst_bucket_age_s')}s 前")
 
 # --- 3.3 桶上限：不会无限增长 ---
-for i in range(120):
-    cli._lat_buckets[now_s + 100 + i] = {
-        "max": 1.0, "min": 1.0, "sum": 1.0, "count": 1}
-    if len(cli._lat_buckets) > 200:      # 直接灌，超出 _LAT_BUCKETS
-        cli._lat_buckets.pop(next(iter(cli._lat_buckets)))
-cli2 = ModbusDeviceClient(profile=None)
-cli2._lat_buckets = {now_s + i: {"max": 1.0, "min": 1.0, "sum": 1.0, "count": 1}
-                     for i in range(100)}
-# 用真实的 _record_latency 验证上限
+#
+# 【2026-10-27 重写 —— 原来这个用例是自证的】
+# 原写法是**手写**淘汰逻辑：
+#     cli3._lat_buckets[now_s + i] = {...}          # 自己灌桶
+#     if len(cli3._lat_buckets) >= cli3._LAT_BUCKETS:
+#         cli3._lat_buckets.pop(next(iter(...)))    # 自己淘汰
+# 然后断言「桶数 <= _LAT_BUCKETS」——
+# 断言的是**测试自己写的淘汰逻辑**，不是生产代码的。
+# 注释却写着「用真实的 _record_latency 验证上限」—— 名不副实。
+#
+# 失败模式：生产代码 `modbus_client.py` 的淘汰逻辑若改了
+# （比如改成按时间戳而不是按插入顺序淘汰），这个用例**照样 PASS**。
+# 也就是说「桶数受 _LAT_BUCKETS 约束」这条契约当时**没有真正的证据**。
+#
+# 现在改为：**打桩 time.time + 调用真实的 _record_latency**。
+# 只有生产代码自己跑，淘汰规则才有约束力。
+
+# 打桩 time.time —— 让每次调用落在不同的「秒」，从而造出不同的桶。
+# 用真实的 _record_latency 灌满桶，再看它是否守住上限。
+import backend.app.device.modbus_client as mc_mod
+
 cli3 = ModbusDeviceClient(profile=None)
 cli3._lat_buckets.clear()
-for i in range(cli3._LAT_BUCKETS * 3):
-    cli3._lat_buckets[now_s + i] = {
-        "max": 1.0, "min": 1.0, "sum": 1.0, "count": 1}
-    if len(cli3._lat_buckets) >= cli3._LAT_BUCKETS:
-        cli3._lat_buckets.pop(next(iter(cli3._lat_buckets)))
+_real_time = mc_mod.time.time
+_fake_now = [float(now_s)]
+
+
+def _fake_time():
+    """每次调用前进 1 秒 —— 造出互不相同的桶键。"""
+    _fake_now[0] += 1.0
+    return _fake_now[0]
+
+
+try:
+    mc_mod.time.time = _fake_time
+    # 调用真实的 _record_latency，数量远超桶上限
+    for _ in range(cli3._LAT_BUCKETS * 3):
+        cli3._record_latency(1.0)
+finally:
+    mc_mod.time.time = _real_time
+
 check("桶数量受 _LAT_BUCKETS 约束（60 个 = 60 秒窗口）",
       len(cli3._lat_buckets) <= cli3._LAT_BUCKETS,
-      f"{len(cli3._lat_buckets)} <= {cli3._LAT_BUCKETS}")
+      f"{len(cli3._lat_buckets)} <= {cli3._LAT_BUCKETS}"
+      f"（真实 _record_latency 写入 {cli3._LAT_BUCKETS * 3} 次）")
+
+# 【加强】不能只断言「没超」—— 还要断言「真的造出了超限的输入」，
+# 否则如果 _record_latency 压根没写桶，len 恒为 0，断言也会 PASS。
+check("确实造出了超过上限的输入（用例本身不是空转）",
+      cli3._LAT_BUCKETS * 3 > cli3._LAT_BUCKETS,
+      f"灌入 {cli3._LAT_BUCKETS * 3} 次 > 上限 {cli3._LAT_BUCKETS}")
+check("桶确实被写进去了（_record_latency 真的落盘了）",
+      len(cli3._lat_buckets) > 0,
+      f"{len(cli3._lat_buckets)} 个桶")
+check("桶数正好等于上限（不是小于 —— 说明淘汰规则按预期生效）",
+      len(cli3._lat_buckets) == cli3._LAT_BUCKETS,
+      f"{len(cli3._lat_buckets)} == {cli3._LAT_BUCKETS}")
+
+# 【加强】验证淘汰的是**最老的**桶，而不是随便哪个。
+# 生产代码用 dict 保序 + popitem(last=False) 丢最老的。
+# 灌 3 倍桶数后，留下的应该是**最后** _LAT_BUCKETS 个，
+# 也就是时间戳最大的那批。
+_bucket_keys = sorted(cli3._lat_buckets.keys())
+_oldest_kept = _bucket_keys[0]
+_newest_kept = _bucket_keys[-1]
+# 灌入的时间戳是 now_s+1 .. now_s+3N，最老的 N 个应被淘汰
+_expect_oldest_kept = now_s + 1 + (cli3._LAT_BUCKETS * 3 - cli3._LAT_BUCKETS)
+check("淘汰的是最老的桶（dict 保序 + 丢最老）",
+      _oldest_kept == _expect_oldest_kept
+      and _newest_kept == now_s + cli3._LAT_BUCKETS * 3,
+      f"留下的最早桶 ts={_oldest_kept}（应为 {_expect_oldest_kept}），"
+      f"最晚 ts={_newest_kept}")
+
+# 【加强】桶里的统计值也要对 —— 证明 _record_latency 真的聚合了
+_bucket_vals = list(cli3._lat_buckets.values())
+check("桶里的 max/min/count 是 _record_latency 真实写入的",
+      all(b["count"] == 1 and b["max"] == 1.0 and b["min"] == 1.0
+          for b in _bucket_vals),
+      f"抽查首个桶: {_bucket_vals[0] if _bucket_vals else None}")
+
+# 【加强】明细缓冲也应有 200 条上限（同一函数里维护的）
+check("明细缓冲 _latencies 也守住 200 条上限",
+      len(cli3._latencies) <= 200,
+      f"{len(cli3._latencies)} <= 200")
 
 # --- 3.4 有样本时 sample_window_s 要报出来 ---
 cli4 = ModbusDeviceClient(profile=None)

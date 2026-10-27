@@ -15,9 +15,15 @@
 核实运行时行为后的准确表述是：
 
     本文件（`ADDR_*`）是**运行时首选**——`modbus_client.py` 直接消费它们；
-    `contract.SIGNALS` 是**兜底与一致性校验**（本文件 `describe()` 会比对）。
+    `contract.SIGNALS` 是**兜底**——`describe()` 按它生成前端要展示的
+    `registers[]`，页面显示的地址与后端实际使用的地址因此一致。
 
-    两处内容必须保持一致，`backend/tests/test_load_rate.py` 锁住了这个契约。
+    两处内容必须保持一致。
+
+    ✅ 这个一致性**有自动校验**：
+    `backend/tests/test_address_consistency.py` 逐项比对
+    `config.ADDR_*` 与 `contract.SIGNALS` 的地址与读写方向。
+    地址一旦漂移，该测试立即失败。
 
     ⚠️ 例外：仿真从站私有的两个线圈（指示灯 / 风扇，地址 3 / 4）
     不在 `contract.SIGNALS` 里——契约的 `COIL_CMD_EXECUTING = 5` 跳过了 3、4。
