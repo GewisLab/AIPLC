@@ -203,6 +203,43 @@ class _RobotUtil:
         # 真实 IK 会让 TCP 到达目标 ⇒ 更新当前 TCP 目标
         _RobotUtil._tcp = [float(x) for x in tcp]
 
+    # ★★【2026-10-27】v7 脚本有**六路驱动回退**，
+    #   官方 XML 里 `MoveJointsAsync` 明确标「异步」，
+    #   而 `MoveTcpTarget` 没标 ⇒ 也许阻塞的是后者。
+    #   ⇒ mock 必须实现全部六路，否则测试覆盖不到新路径。
+
+    @staticmethod
+    def MoveJointsAsync(mgr, joints, ex):
+        _RobotUtil.calls.append("MoveJointsAsync")
+        mgr.calls.append("MoveJointsAsync")
+        for j, v in zip(mgr._joints, list(joints)):
+            j.jointValue = float(v)
+
+    @staticmethod
+    def MoveJointsWithTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("MoveJointsWithTcpTarget")
+        mgr.calls.append("MoveJointsWithTcpTarget")
+        _RobotUtil._tcp = [float(x) for x in tcp]
+
+    @staticmethod
+    def MoveTcpTargetWithJoints(mgr, tcp, ex):
+        _RobotUtil.calls.append("MoveTcpTargetWithJoints")
+        mgr.calls.append("MoveTcpTargetWithJoints")
+        _RobotUtil._tcp = [float(x) for x in tcp]
+
+    @staticmethod
+    def ReachJoints(mgr, joints, ex):
+        _RobotUtil.calls.append("ReachJoints")
+        mgr.calls.append("ReachJoints")
+        for j, v in zip(mgr._joints, list(joints)):
+            j.jointValue = float(v)
+
+    @staticmethod
+    def ReachTcpTarget(mgr, tcp, ex):
+        _RobotUtil.calls.append("ReachTcpTarget")
+        mgr.calls.append("ReachTcpTarget")
+        _RobotUtil._tcp = [float(x) for x in tcp]
+
     @staticmethod
     def MoveJoints(mgr, joints, ex):
         _RobotUtil.calls.append("MoveJoints")
@@ -480,20 +517,27 @@ def main():
     all_calls = scene["mgr"].calls + _Common.calls + _RobotUtil.calls
     check("有驱动动作被调用", len(all_calls) > before_calls,
           "共 %d 次：%s" % (len(all_calls), "; ".join(all_calls[:8])))
-    # ⚠️【2026-10-26】新版脚本优先走**官方 RobotUtil.MoveTcpTarget**
-    #    （自带仿真开关），失败才退回 Common.DragTcpFromDragFrame。
-    #    两条路都算「驱动到位」。
-    n_movetcp = sum(1 for c in all_calls if "MoveTcpTarget" in c)
+    # ⚠️【2026-10-27】v7 脚本有**六路驱动回退**，官方 XML 里
+    #    `MoveJointsAsync` 明确标「异步」，而 `MoveTcpTarget` 没标
+    #    ⇒ 断言**不能写死某一个 API**，要统计所有驱动类调用。
+    _DRIVE_APIS = ('MoveTcpTarget', 'MoveJointsAsync',
+                   'MoveJointsWithTcpTarget', 'MoveTcpTargetWithJoints',
+                   'MoveJoints', 'ReachJoints', 'ReachTcpTarget',
+                   'DragTcpFromDragFrame')
+    n_movetcp = sum(1 for c in all_calls
+                    if any(k in c for k in _DRIVE_APIS))
     n_drag = sum(1 for c in all_calls if "DragTcpFromDragFrame" in c)
+    which = sorted(set(c.split(' ')[0] for c in all_calls
+                       if any(k in c for k in _DRIVE_APIS)))
     check("执行了「移到工件位」（TCP 驱动）",
           (n_movetcp + n_drag) >= 1,
-          "MoveTcpTarget %d 次 / DragTcpFromDragFrame %d 次" % (n_movetcp, n_drag))
+          "驱动 %d 次，用到：%s" % (n_movetcp, which))
     check("执行了「抓取」（工件父节点改成末端挂载点）",
           any("SetParent" in c for c in scene["workpiece"].calls),
           "; ".join(scene["workpiece"].calls))
     check("执行了「移到工位」（TCP 驱动 >= 2 次）",
           (n_movetcp + n_drag) >= 2,
-          "MoveTcpTarget %d 次 / DragTcpFromDragFrame %d 次" % (n_movetcp, n_drag))
+          "驱动 %d 次，用到：%s" % (n_movetcp, which))
     check("执行了「回原点」（关节驱动）",
           any("ReachJoints" in c or "MoveTo" in c or "MoveJoints" in c
               for c in all_calls))
@@ -514,9 +558,9 @@ def main():
                 tcp_targets.append([float(x) for x in body.split(",")])
             except ValueError:
                 pass
-    check("调用了 MoveTcpTarget（官方 RobotUtil 路径）",
-          len(tcp_targets) > 0,
-          "共 %d 次" % len(tcp_targets))
+    check("调用了官方 RobotUtil 驱动 API",
+          n_movetcp > 0,
+          "驱动 %d 次，用到：%s" % (n_movetcp, which))
 
     def _tpos(t):
         """从 TCP 目标数组里取平移分量。

@@ -36,7 +36,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v6-20261027-1450'
+SCRIPT_VERSION = 'v7-20261027-1600'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -487,10 +487,19 @@ J0_SNAPSHOT = [None]
 
 def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     """
-    官方 RobotUtil.MoveTcpTarget（直线运动）。
+    驱动机器人到 TCP 目标。**六路回退**，谁先奏效用谁。
 
-    ⚠️【2026-10-27 14:29 实测】直接同步调用会**阻塞**（日志停 13 分钟）。
-    ⇒ 改用后台线程 + 主线程轮询（见 _call_with_timeout 的说明）。
+    【为什么有六路】
+    2026-10-27 14:29 实测：`MoveTcpTarget` 调用后**日志停了 13 分钟**，
+    机器人没动 ⇒ 它阻塞了（等仿真推进，而脚本在 GUI 线程同步执行 ⇒ 死等）。
+    ⇒ 官方 XML 里还有 `MoveJointsAsync`（**明确标「异步」**），
+      而 `MoveTcpTarget` **没标异步** ⇒ 也许阻塞的是后者。
+    ⇒ 于是把候选驱动方式全列出来，逐个试，每个都有超时保护。
+
+    【每种方式都在后台线程调用】
+    主线程 `time.sleep` 让出消息循环 ⇒ 仿真才有机会推进。
+
+    【安全】任一方式成功即返回；全部失败则返回 False（不假装成功）。
     """
     log('[motion] %s 目标(基座系)=%s' % (label, fmt(xyz_mm)))
     flush_log()
@@ -503,58 +512,75 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
         flush_log()
         return False
 
-    # 记录驱动前关节角
+    # 记录驱动前关节角（供 _call_with_timeout 判断有没有动）
     try:
         J0_SNAPSHOT[0] = [float(x) for x in mgr.GetJointsValue()]
     except Exception:
         J0_SNAPSHOT[0] = None
 
-    done, moved = _call_with_timeout(
-        mgr, lambda: RobotUtil.MoveTcpTarget(mgr, mkarr(target), None),
-        'MoveTcpTarget')
-    if moved:
-        log('  ✔ MoveTcpTarget 驱动成功（关节动了）')
-        flush_log()
-        time.sleep(MOVE_SETTLE)
-        return True
-
-    # ---- 回退 1：MoveJointsWithTcpTarget（关节插值，不需要仿真推进）----
-    log('  ⚠ MoveTcpTarget 未产生运动，试 MoveJointsWithTcpTarget ...')
-    flush_log()
-    done2, moved2 = _call_with_timeout(
-        mgr, lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None),
-        'MoveJointsWithTcpTarget')
-    if moved2:
-        log('  ✔ MoveJointsWithTcpTarget 驱动成功')
-        flush_log()
-        time.sleep(MOVE_SETTLE)
-        return True
-
-    # ---- 回退 2：MoveJointsAsync（官方明确标注"异步"）----
-    log('  ⚠ 仍无运动，试 MoveJointsAsync ...')
-    flush_log()
+    # 反算关节角（给关节类 API 用）
+    j_target = None
     try:
-        # 用 TCP 目标反算关节角，再走关节异步驱动
-        j_target = RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(target), None)
-        j_target = [float(x) for x in j_target]
-        log('    反算关节角 = %s' % fmt(j_target))
+        j_target = [float(x) for x in
+                    RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(target), None)]
+        log('  反算关节角 = %s' % fmt(j_target))
+    except Exception as e:
+        log('  反算关节角失败: %s' % str(e).split('\n')[0][:90])
+
+    ex = None
+    if j_target is not None:
+        try:
+            ex = mkarr([0.0] * len(j_target))
+        except Exception:
+            ex = None
+
+    # ---- 六路候选，按「最可能不阻塞」排序 ----
+    cands = []
+
+    # 1) MoveJointsAsync —— 官方 XML 明确标「异步」
+    if j_target is not None:
+        cands.append(('MoveJointsAsync',
+                      lambda: RobotUtil.MoveJointsAsync(mgr, mkarr(j_target), ex)))
+
+    # 2) MoveJointsWithTcpTarget —— 关节插值
+    cands.append(('MoveJointsWithTcpTarget',
+                  lambda: RobotUtil.MoveJointsWithTcpTarget(mgr, mkarr(target), None)))
+
+    # 3) MoveTcpTargetWithJoints —— 按关节值的直线运动
+    if j_target is not None:
+        cands.append(('MoveTcpTargetWithJoints',
+                      lambda: RobotUtil.MoveTcpTargetWithJoints(mgr, mkarr(target), None)))
+
+    # 4) MoveJoints —— 关节驱动（直线）
+    if j_target is not None:
+        cands.append(('MoveJoints',
+                      lambda: RobotUtil.MoveJoints(mgr, mkarr(j_target), ex)))
+
+    # 5) ReachJoints / ReachTcpTarget —— 到位（无插值）
+    if j_target is not None:
+        cands.append(('ReachJoints',
+                      lambda: RobotUtil.ReachJoints(mgr, mkarr(j_target), None)))
+    cands.append(('ReachTcpTarget',
+                  lambda: RobotUtil.ReachTcpTarget(mgr, mkarr(target), None)))
+
+    # 6) MoveTcpTarget —— 最后才试（已知会阻塞）
+    cands.append(('MoveTcpTarget',
+                  lambda: RobotUtil.MoveTcpTarget(mgr, mkarr(target), None)))
+
+    for name, fn in cands:
+        log('  尝试 %s ...' % name)
         flush_log()
-        done3, moved3 = _call_with_timeout(
-            mgr, lambda: RobotUtil.MoveJointsAsync(
-                mgr, mkarr(j_target), mkarr([0.0] * len(j_target))),
-            'MoveJointsAsync')
-        if moved3:
-            log('  ✔ MoveJointsAsync 驱动成功')
+        done, moved = _call_with_timeout(mgr, fn, name, timeout_s=15.0)
+        if moved:
+            log('  OK %s 驱动成功（关节动了）' % name)
             flush_log()
             time.sleep(MOVE_SETTLE)
             return True
-    except Exception as e:
-        log('    MoveJointsAsync 失败: %s' % str(e).split('\n')[0][:120])
-        flush_log()
 
-    log('  ✗ 三种驱动方式都没让关节动')
+    log('  X 六种驱动方式都没让关节动')
     flush_log()
     return False
+
 
 
 def move_tcp_dragframe(mgr, Common, xyz_mm, label):
