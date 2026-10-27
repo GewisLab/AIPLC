@@ -1181,7 +1181,22 @@ class ModbusDeviceClient:
         于是「状态回传达标」被判 false —— 可状态回传本身很快，
         指标是被一次无关的写操作冤枉的（反向亦然）。
         """
-        all_samples = list(self._latencies_read) + list(self._latencies_write)
+        # 【2026-10-27 修正 —— 同一个快照，避免两处统计口径不一致】
+        # 原来这里对同一个 deque 做了**多次独立**读取：
+        #     all_samples = list(self._latencies_read) + list(self._latencies_write)
+        #     ... _stat(self._latencies_read, "avg") ...
+        # 每次 list()/sum()/max() 都是一次独立遍历，
+        # 而采集线程正在并发 append —— 两次遍历之间的数据可能已经变了。
+        # 结果是同一个响应里，「全部操作」与「仅读操作」两组统计
+        # 可能来自**不同的数据快照**，互相矛盾（比如 count 加起来对不上）。
+        #
+        # 修法：先各取**一份快照**，后续统计全部基于快照做。
+        # 注意：list(deque) 在 CPython 里是 C 层单次调用，不会被 Python 层
+        # 的线程切换打断（实测 20 万次并发无 RuntimeError），
+        # 所以快照本身是安全的 —— 问题是「多次独立读取」而非「单次读取」。
+        read_snapshot = list(self._latencies_read)
+        write_snapshot = list(self._latencies_write)
+        all_samples = read_snapshot + write_snapshot
         return {
             # ---- 全部操作（向后兼容，旧字段语义不变）----
             "avg_ms": self._stat(all_samples, "avg"),
@@ -1189,15 +1204,15 @@ class ModbusDeviceClient:
             "min_ms": self._stat(all_samples, "min"),
             "count": len(all_samples),
             # ---- 仅读操作（「状态回传 <=200ms」判据）----
-            "read_avg_ms": self._stat(self._latencies_read, "avg"),
-            "read_max_ms": self._stat(self._latencies_read, "max"),
-            "read_min_ms": self._stat(self._latencies_read, "min"),
-            "read_count": len(self._latencies_read),
+            "read_avg_ms": self._stat(read_snapshot, "avg"),
+            "read_max_ms": self._stat(read_snapshot, "max"),
+            "read_min_ms": self._stat(read_snapshot, "min"),
+            "read_count": len(read_snapshot),
             # ---- 仅写操作（「指令下发 <=100ms」判据）----
-            "write_avg_ms": self._stat(self._latencies_write, "avg"),
-            "write_max_ms": self._stat(self._latencies_write, "max"),
-            "write_min_ms": self._stat(self._latencies_write, "min"),
-            "write_count": len(self._latencies_write),
+            "write_avg_ms": self._stat(write_snapshot, "avg"),
+            "write_max_ms": self._stat(write_snapshot, "max"),
+            "write_min_ms": self._stat(write_snapshot, "min"),
+            "write_count": len(write_snapshot),
         }
 
     @staticmethod

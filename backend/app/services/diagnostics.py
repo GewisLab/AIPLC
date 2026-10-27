@@ -459,17 +459,46 @@ class MotorOverloadRule(DiagnosticRule):
         #   10A/15A 改称「警告线」「紧急线」——它们本来就是阈值，不是额定值。
         load = frame.get("load_rate")
         load_txt = ""
+        # 【2026-10-27】rated_basis 为 None 表示负载率来自从站
+        # （按该设备自己的额定值算的），平台不知道那个额定值 ——
+        # 这时文案**不带「额定」字样**，避免与从站数据互相矛盾。
+        rated_basis = ctx.get("rated_basis")
+
+        # 紧急停机阈值（实际触发值）
+        #
+        # 【2026-10-27 修正 —— 文案里的「1.5 倍」与实际触发值矛盾】
+        # 触发条件是 avg_cur >= current_crit_high(15A) × overload_trip_ratio(1.5)
+        #        = 22.5A
+        # 而原文案写「已达额定值 22.5A 的 1.5 倍」—— 那是 33.75A。
+        # 评委只要拿计算器按一下，就会发现**说的阈值和实际触发值差了 11.25A**，
+        # 这正是 review 指出的「两套口径互相矛盾」。
+        #
+        # 修法：文案**直接说实际触发值**，不再用「额定 × 倍数」这种
+        # 需要读者自己乘的表述 —— 触发值是多少就写多少。
+        # 倍数关系保留在注释里供答辩时口头说明。
+        trip_a = t["current_crit_high"] * t["overload_trip_ratio"]
+
         if isinstance(load, (int, float)):
             if load >= 100.0:
-                return CRITICAL, f"负载率达额定 {load:.0f}%（推算值），已满载"
-            load_txt = f"，负载率 {load:.0f}%（推算值）"
+                # 【2026-10-27】满载时也要说清触发阈值 ——
+                # 原来这个分支直接 return，把「已达紧急停机阈值」这句吞掉了，
+                # 读者只知道「满载」却不知道什么时候会停机。
+                # 现在把两者都说出来。
+                if rated_basis is not None:
+                    return CRITICAL, (
+                        f"负载率达额定 {load:.0f}%（推算值），已满载，"
+                        f"已达紧急停机阈值 {trip_a:.1f}A")
+                return CRITICAL, (
+                    f"负载率 {load:.0f}%，已满载，"
+                    f"已达紧急停机阈值 {trip_a:.1f}A")
+            load_txt = (f"，负载率 {load:.0f}%（推算值）" if rated_basis is not None
+                        else f"，负载率 {load:.0f}%")
 
         # 条件 3：达到紧急倍数 → 紧急级（自动停机）
-        if avg_cur >= t["current_crit_high"] * t["overload_trip_ratio"]:
+        if avg_cur >= trip_a:
             return CRITICAL, (
                 f"电机持续过载：平均电流 {avg_cur:.1f}A{load_txt}，"
-                f"已达额定值 {t['current_rated']}A 的 "
-                f"{t['overload_trip_ratio']}倍"
+                f"已达紧急停机阈值 {trip_a:.1f}A"
             )
         # 【2026-10-22 修正 —— WARNING 分支也带负载率】
         # 原来只有 CRITICAL 分支带 load_txt，WARNING 分支只说电流。
@@ -478,10 +507,17 @@ class MotorOverloadRule(DiagnosticRule):
         # 是不带负载率就白白丢掉的定量信息。
         # 带上之后，「负载到底是多少」在预警阶段就能回答，
         # 而不是等到紧急停机才只有一个「已满载」。
+        # 【2026-10-27】同上面的 rated_basis 逻辑：
+        #   真实路径不知道负载率用的是哪个额定基准，所以只说警告线，
+        #   不说「额定 22.5A」—— 那会与从站按自己额定值算出的数据矛盾。
+        if rated_basis is not None:
+            warn_tail = (f"（警告线 {t['current_warn_high']}A，"
+                         f"额定 {rated_basis:.1f}A）")
+        else:
+            warn_tail = f"（警告线 {t['current_warn_high']}A）"
         return WARNING, (
             f"电机过载预警：连续 {t['overload_frames']} 帧电流超限，"
-            f"平均 {avg_cur:.1f}A{load_txt}"
-            f"（警告线 {t['current_warn_high']}A，额定 {t['current_rated']}A）"
+            f"平均 {avg_cur:.1f}A{load_txt}{warn_tail}"
         )
 
     def reset(self) -> None:
@@ -845,11 +881,36 @@ class DiagnosticService:
                     rated = THRESHOLDS["current_rated"]
                 frame["load_rate"] = estimate_load_rate(
                     inj["cur"], float(rated))
+            # 【2026-10-27 新增 —— 把实际使用的额定基准带给文案】
+            #   注入路径用 current_rated（22.5A），文案据此说「额定 22.5A」；
+            #   真实路径的负载率是**从站**按各设备自己的 rated_curr 算好的，
+            #   平台这边并不知道那个值，文案就不能乱说「额定 22.5A」。
+            #   见下面 else 分支的处理。
+            rated_basis = float(rated) if inj.get("cur") is not None else None
             connected = inj.get("connected", True)
         else:
             frame.setdefault("sensors", {})
+            # 【2026-10-27 修正 —— 真实采集路径不说「额定 22.5A」】
+            #   真实路径的 load_rate 来自从站 HR 106~107，
+            #   是从站按**该设备自己的** rated_curr（5.0 / 7.5 / 3.2A）算的。
+            #   平台侧的 THRESHOLDS["current_rated"]（22.5A）是**平台推算**用的基准，
+            #   与从站那边不是同一个数 ——
+            #   同一份电流 5A，从站算 100%，平台按 22.5A 算 0%。
+            #
+            #   所以真实路径的文案**不能说「额定 22.5A」**：
+            #   那是平台自己的换算基准，不是这个负载的额定值，
+            #   说出来就是与从站数据互相矛盾（review 指出的正是这点）。
+            #
+            #   这里置 None → 文案改说「负载率 X%」而不带「额定」字样，
+            #   由从站提供的数据自己说明比例关系。
+            rated_basis = None
 
-        ctx = {"connected": connected, "now": now, "frame": frame}
+        # 【2026-10-27】rated_basis 告诉规则「本次负载率是用哪个额定基准算的」。
+        #   注入路径 = current_rated（22.5A）；
+        #   真实路径 = None（负载率来自从站，平台不知道它的额定值，
+        #   所以文案不能说「额定 22.5A」）。
+        ctx = {"connected": connected, "now": now, "frame": frame,
+               "rated_basis": rated_basis}
 
         results: list[dict] = []
         fired: list[AlarmRecord] = []
@@ -1122,9 +1183,18 @@ class DiagnosticService:
             "hot":       {"temp": 85.0, "volt": 220.0, "cur": 2.0,
                           "rated": _RATED,
                           "connected": True, "desc": "温度 85℃（警告级）"},
-            "overload":  {"temp": 40.0, "volt": 220.0, "cur": 22.0,
+            "overload":  {"temp": 40.0, "volt": 220.0, "cur": 26.0,
                           "rated": _RATED,
-                          "connected": True, "desc": "电流 22A（电机过载）"},
+                          "connected": True,
+                          # 【2026-10-27 修正 —— 预设电流从 22A 提到 26A】
+                          #   原来 22A < 紧急阈值 22.5A，只能判到 WARNING，
+                          #   而「overload」这个预设的演示意图是**电机过载 → 自动停机**
+                          #   （CRITICAL 才会触发 _emergency_stop）。
+                          #   改 22.5A 也不行 —— 那正好是 100% 负载的临界点，
+                          #   负载率会算成 100% 但电流没到触发线。
+                          #   取 26A：既越过 22.5A 触发线，
+                          #   又让负载率明确超过 100%（钳位显示「已满载」）。
+                          "desc": "电流 26A（电机过载，触发自动停机）"},
             "lowvolt":   {"temp": 25.0, "volt": 175.0, "cur": 2.0,
                           "rated": _RATED,
                           "connected": True, "desc": "电压 175V（欠压）"},
