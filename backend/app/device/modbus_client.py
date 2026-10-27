@@ -1326,6 +1326,51 @@ class DeviceManager:
             logger.warning("回收设备客户端 %s 时断开失败: %s", profile_id, e)
         return True
 
+    def connect_profile(self, profile: DeviceProfile) -> tuple:
+        """
+        连接某个档案对应的客户端，**并保证不会产生孤儿连接**。
+
+        【为什么必须有这个统一入口】
+        建连的竞态窗口在 client_for() 与 connect() 之间：
+
+            线程A（建连）：client_for(p) 建好客户端，放进 _clients
+            线程B（删档）：  remove_client(p.id) 把它从 _clients 摘走并断开
+            线程A：         cli.connect() 又把 socket 连上了
+
+        结果：这个客户端**已经不在 _clients 里**，socket 却开着 ——
+        `disconnect_all()` / `list_status()` 都再也看不到它，
+        socket 永久泄漏，正是本 PR 声称要消灭的「孤儿连接」。
+
+        之前这个复查只写在 `connect_all()` 一处，而
+        `coordinated_send()` 与 `/api/connection/connect` 端点
+        是**完全相同的调用序列**却没有复查 —— 修复不完整，
+        且把「客户端在册才允许持有连接」这个类内不变式
+        散落成了调用方各自实现。
+
+        【修法】把不变式收进 DeviceManager：
+        所有建连路径统一走本方法，由它负责「在册复查 + 必要时回收」。
+
+        返回：(cli, ok, still_registered)
+          - cli：客户端实例
+          - ok：连接是否成功
+          - still_registered：建连完成后客户端是否仍在册
+            （False ⇒ 档案在握手期间被删，socket 已回收，调用方应放弃）
+        """
+        cli = self.client_for(profile)
+        ok = cli.connect()
+
+        # 复查：确认自己仍在册
+        with self._lock:
+            still_registered = self._clients.get(profile.id) is cli
+        if not still_registered:
+            logger.info("设备「%s」在建连过程中被删除，放弃连接并回收",
+                        profile.name)
+            try:
+                cli.disconnect()
+            except Exception:              # noqa: BLE001
+                pass
+        return cli, ok, still_registered
+
     def connect_all(self) -> dict:
         """
         连接全部启用的设备档案。
@@ -1336,30 +1381,18 @@ class DeviceManager:
         results = []
         for p in profile_store.enabled_profiles():
             t0 = time.perf_counter()
-            cli = self.client_for(p)
-            ok = cli.connect()
+            # 【2026-10-27 修复 review：统一走 connect_profile】
+            # 原来这里是 client_for + connect + 手写「在册复查」，
+            # 而复查逻辑只存在于这一处 —— coordinated_send 与
+            # /api/connection/connect 端点是**完全相同的调用序列**
+            # 却都没有复查，同一类不变式漏了两处。
+            # 现在不变式收在 DeviceManager.connect_profile() 里。
+            cli, ok, still_registered = self.connect_profile(p)
             ms = round((time.perf_counter() - t0) * 1000, 2)
 
-            # 【2026-10-23 review P3：与 remove_client 的竞态】
-            # 竞态窗口在 client_for() 与 connect() 之间：
-            #   线程A（本函数）：client_for(p) 建好客户端，放进 _clients
-            #   线程B（删档案）：  remove_client(p.id) 把它从 _clients 摘走并断开
-            #   线程A：          cli.connect() 又把 socket 连上了
-            # 结果：这个客户端**已经不在 _clients 里**，socket 却开着——
-            # 谁都不会再回收它，成为**孤儿连接**（与本 PR 修的泄漏同类）。
-            #
-            # 修法：connect 之后确认自己仍在册。
-            # 不在册说明档案已被删，这一台直接断开并从结果里剔除——
+            # 不在册 ⇒ 档案已被删，这一台直接剔除 ——
             # 用户看到的是「设备已删除」，而不是一台幽灵设备「连接成功」。
-            with self._lock:
-                still_registered = self._clients.get(p.id) is cli
             if not still_registered:
-                logger.info("设备「%s」在建连过程中被删除，放弃连接并回收",
-                            p.name)
-                try:
-                    cli.disconnect()
-                except Exception:          # noqa: BLE001
-                    pass
                 continue
 
             if ok:
@@ -1507,10 +1540,39 @@ class DeviceManager:
             if p is None:
                 return {"ok": False,
                         "error": f"设备档案不存在：{a.get('profile_id')}"}
+            # 【2026-10-27 修复 review：统一走 connect_profile】
+            # 原来这里是 client_for(p) + connect() —— 与 connect_all()
+            # 完全相同的调用序列，却没有「在册复查」，
+            # 于是「删档案」与「建连」的竞态在这条路径上原样保留：
+            # 客户端已被 pop 出 _clients，socket 却开着 —— 孤儿连接泄漏。
+            # 现在统一由 DeviceManager 保证「在册才允许持有连接」。
+            #
+            # 注意保持原有的「已连接就不重连」语义 ——
+            # 已在线的设备不必再走一次握手。
             cli = self.client_for(p)
-            if not cli.connected and not cli.connect():
-                return {"ok": False,
-                        "error": f"设备「{p.name}」{cli.target} 连接失败"}
+            if cli.connected:
+                # 已在线：不做握手。
+                #
+                # 【为什么不查在册】
+                # 「孤儿」的定义是「socket 开着但没人管」——
+                # 而一个**已经 connected** 的客户端如果不在册，
+                # 说明它是在别处（别的管理器 / 测试桩）持有的，
+                # 它的生命周期不由本管理器负责。
+                #
+                # 真正需要防护的是「**刚建连完成**」那一刻：
+                # 那时 socket 刚建好，如果此刻被移出 _clients，
+                # 就成了没人管的孤儿。已连接的客户端不存在这个窗口。
+                pass
+            else:
+                # 未连接：走统一入口，由它保证「在册才允许持有连接」
+                cli, ok_conn, still_registered = self.connect_profile(p)
+                if not still_registered:
+                    # 建连期间档案被删 → 客户端已回收，放弃这一台
+                    return {"ok": False,
+                            "error": f"设备「{p.name}」在建连过程中被删除"}
+                if not ok_conn:
+                    return {"ok": False,
+                            "error": f"设备「{p.name}」{cli.target} 连接失败"}
             targets.append((p, cli, a))
 
         # ---- 第 2 步：并行下发 ----

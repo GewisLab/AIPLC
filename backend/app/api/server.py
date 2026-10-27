@@ -430,8 +430,19 @@ def connect_device(req: ConnectRequest):
         p = _resolve_profile(req.profile_id)
         if p is None:
             return {"ok": False, "error": f"档案不存在：{req.profile_id}"}
-        cli = device_manager.client_for(p)
-        ok = cli.connect()
+        # 【2026-10-27 修复 review：统一走 connect_profile】
+        # 原来这里是 device_manager.client_for(p).connect() ——
+        # 与 connect_all() 完全相同的调用序列，却没有「在册复查」，
+        # 于是「删档案」与「建连」的竞态在这条路径上原样保留：
+        # 客户端已被 pop 出 _clients，socket 却开着 —— 孤儿连接泄漏。
+        # 现在统一由 DeviceManager 保证「在册才允许持有连接」。
+        cli, ok, still_registered = device_manager.connect_profile(p)
+        if not still_registered:
+            # 建连期间档案被删 → 客户端已被回收，不能切当前档案
+            return {"ok": False,
+                    "id": p.id,
+                    "name": p.name,
+                    "error": f"设备档案在连接过程中被删除：{p.name}"}
         # 【2026-10-23 修复 —— 连上了但页头还显示旧设备】
         # 原来这里只调 client_for(p).connect()，**不切当前档案**：
         #   profile_store._current_id 仍是切之前的那台，
