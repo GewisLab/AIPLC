@@ -145,7 +145,7 @@ Sim IPT 与我们自研从站之间是**双向**的，两条通道地址不重�
 REM 1) 下发命令（会停在从站里等着）
 .venv\Scripts\python.exe scripts\send_pick_cmd.py
 
-REM 2) 到 Sim IPT 点【启动】跑孪生脚本（aiplc_pickplace_v5.py）
+REM 2) 到 Sim IPT 点【启动】跑孪生脚本（aiplc_pickplace_v19lite.py）
 
 REM 3) 回到 send_pick_cmd 窗口看结果
 ```

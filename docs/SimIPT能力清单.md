@@ -173,6 +173,103 @@ HedraSim.hsCommand.Const.getVrepPointList
 
 ---
 
+## 📌 2026-10-27 全面更新（实测验证）
+
+> ★ 完整版见 [`docs/今日孪生联调总结_2026-10-27.md`](今日孪生联调总结_2026-10-27.md)
+
+### 一、唯一可用的驱动 API（探针14 实测，一次试 6 种）
+
+| API | 结果 |
+| --- | --- |
+| **`RobotUtil.ReachJoints`** | ★★ **0.2 秒响应，关节真的动** ✔✔✔ |
+| `RobotUtil.MoveJointsAsync` | 返回了但关节**没动** |
+| `RobotUtil.MoveJointsWithTcpTarget` | 超时阻塞 ✘ |
+| `RobotUtil.MoveTcpTargetWithJoints` | 超时阻塞 ✘ |
+| `RobotUtil.MoveTcpTarget` | 阻塞 13 分钟 ✘ |
+
+**为什么 `Move*` 阻塞**：它们走**插值动画**，需仿真循环推进；
+脚本在 Sim IPT **GUI 线程**同步执行 ⇒ 脚本等仿真、GUI 等脚本 ⇒ 死等。
+⇒ 官方动画在脚本里不可用 ⇒ 只能自己插帧 + `ReachJoints`。
+
+### 二、坐标系统（探针19/19b/20/21 实测）
+
+```
+Base_1      世界平移 = [0.000, 0.000, 0.000]     ★ 基座系原点 = 世界系原点
+工作台        世界平移 = [617.483, 0.000, 0.000]    ★ 工位在基座系 X=617.5
+机器人        世界平移 = [-316.400, 0.000, 0.000]
+工件 Cuboid_1 = [65824.779, -67051.355, 427.702]  ★ 数值荒谬不可信
+```
+★ 工件是「工作台」的**子节点** ⇒ 工件在工作台上。
+★ 读位置要用 `GetProperty('Position')`（`Part.GetMatrix` 不存在）。
+★ 4x4 矩阵是**列主序**。
+
+### 三、工具朝下的必要条件（探针19b 扫描）
+
+**TCP 必须在 Y=0 平面**（其它 Y 值腕角 90~180°）。
+沿 Y=0 扫 X 的腕角：
+```
+X=  0 → 37°   X= 400 → 13.5°   X= 800 → ★0.0°★   X=1000 → 2.1°
+```
+
+### 四、官方 API 补充（XML 文档 + 反射挖出）
+
+```python
+# RobotManager
+GetJointsVelLimits()               # ★ [1.75,1.75,1.75,3.60,3.60,5.00] rad/s
+GetMotionType()                    # ['Rotation'×6, 'None']
+getRobotJointInterp(rt, Tf)        # ★ 官方插值器 JointInterpolation
+calRobotTime(rt)                   # ★ 官方算运动时间
+GetAllInterPoInBaseWithTwoPoints(rt)# ★ 两点间中间点
+GetTwistCalculator(...)             # ★ 速度规划器
+# RobotUtil
+GetClosestPTarget(initJ, tcp, ex, cfg)  # ★ 修正旋转关节到离初始最近
+# Part
+SetProperty / FindAction / GetTypeAction
+```
+
+★ `getRobotJointInterp` 返回的对象有
+`.getEveryInterpoPoint(t) -> List[float]` ⇒ **官方插值器可用**，
+下一步可替代自写插值。
+
+### 五、命令总线的真实命令名（探针10/13 扫出 1085 条候选）
+
+```
+getcurrentjoint Joint      ← 不是 'getcurrentjoint robot'
+getmatrix base / tcp / model
+selectedcount Point|Path|Job|JobList
+getproperty %select:Single:JobList ModelName
+simsetrootid JobRoot_0
+```
+⚠️ 官方示例的 `setcurrentjoint` **在任何 DLL 里都不存在** ⇒ 已废弃。
+
+### 六、场景里**没有夹爪**
+
+探针17 遍历全场景树，`平口夹爪`/`弧口夹爪` 的 `FindPartByName` 返回 **None**
+⇒ 它们是 `.hemz` 外部资源引用，场景树访问不到
+⇒ 抓取只能靠「挂父节点 + `IsGrasp` 标志」，**不可能靠夹爪合拢动作表现**。
+
+### 七、真实工业机器人的轨迹指令
+
+| 指令 | 插值空间 | TCP 路径 | 用途 |
+| --- | --- | --- | --- |
+| **PTP** | 关节空间 | 弧线 | 大范围转位 |
+| **LIN** | 笛卡尔空间 | **直线**，姿态不变 | 接近/离开 |
+
+⇒ 正确做法是**分段混合**：下降/抬升走 LIN（220mm），
+转位走 PTP（1900mm）。
+★ 纯关节空间插值 ⇒ TCP 走弧线 ⇒ 视觉上「后仰」。
+
+### 八、抓取姿态（探针18 标定）
+
+```
+[ 0.0000   0.0000  -1.0000]     ★ 工具 Z 轴朝下
+[ 0.0000   0.0000   1.0000]
+[ 0.0000   0.0000   1.0000]
+```
+固定此姿态后 A4/A5/A6 从 ±95~107° 翻转变成 **54°→0° 连续变化**。
+
+---
+
 ## 五、当前最该解决的一件事
 
 **14:29 实测**：v5 脚本用 ① `MoveTcpTarget` 驱动，**日志停在调用处 13 分钟**，机器人没动。
