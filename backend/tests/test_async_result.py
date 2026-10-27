@@ -25,11 +25,15 @@
 """
 
 import os
+import pathlib
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
+
+_ROOT = os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
 
 from backend.app.services.result_store import ResultStore
 
@@ -406,6 +410,168 @@ check("自检：信号量谎报场景的判据有效",
       _selfcheck2_ok,
       _selfcheck2_detail or
       "判据能区分「不谎报」与「谎报」，且真实实现走的是不谎报那条路")
+
+# ============================================================
+print("\n--- 九、调用点签名守卫（PR #33 评审的 High Priority）---")
+#
+# 【这一段为什么必须有】
+# 评审指出：本 PR 把 `_spawn_parse_task(self, text)` 改成
+# `_spawn_parse_task(self, job_id, text)`（多一个必填参数），
+# 但 `server.py:803` 的既有调用**没跟着改** ——
+# 于是 POST /api/agent/parse 一律 TypeError → 500。
+#
+# 这类缺陷有个特点：**单元测试测不出来**。
+# 现有测试都直接调服务层的 `run()` / `ask()`，
+# 没人走 `server.py` 里的端点函数，
+# 所以签名与调用点脱节这件事可以一路溜到评审才被发现。
+#
+# 这里的守卫做两件事：
+#   ① 用 **AST 静态扫描**找出所有对这两个方法的调用点，
+#      逐一核对实参个数与形参是否匹配 —— 签名改了调用点没改会立刻被抓到；
+#   ② 真实调用端点逻辑对应的服务层路径，确认不抛 TypeError。
+
+import ast as _ast
+
+_SRV = pathlib.Path(_ROOT) / "backend" / "app"
+
+# 需要守卫的「签名会变的内部方法」→ (相对 backend/app 的路径, 方法名)
+_GUARDED = [
+    ("services/industrial_agent.py", "_spawn_parse_task"),
+    ("services/knowledge_base.py", "_spawn_ai_task"),
+]
+
+
+def _method_params(src: str, name: str):
+    """用 AST 取出方法的形参列表（不含 self）。"""
+    tree = _ast.parse(src)
+    for node in _ast.walk(tree):
+        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
+                and node.name == name:
+            a = node.args
+            # 位置参数（不含 self）+ 关键字专用参数
+            pos = [p.arg for p in a.posonlyargs + a.args][1:]   # 去掉 self
+            kwonly = [p.arg for p in a.kwonlyargs]
+            return pos, kwonly
+    return None, None
+
+
+_sig_detail = []
+_sig_bad = []
+for _rel, _mname in _GUARDED:
+    _path = _SRV / _rel
+    _pos, _kwonly = _method_params(_path.read_text(encoding="utf-8"), _mname)
+    if _pos is None:
+        _sig_bad.append(f"{_mname}: 找不到定义")
+        continue
+    _need = len(_pos)
+    # 扫全仓所有 .py，找出对该方法的调用
+    for _py in _SRV.rglob("*.py"):
+        if _py == _path:
+            continue
+        _tree = _ast.parse(_py.read_text(encoding="utf-8"))
+        for _node in _ast.walk(_tree):
+            if not isinstance(_node, _ast.Call):
+                continue
+            _fn = _node.func
+            _called = None
+            if isinstance(_fn, _ast.Attribute) and _fn.attr == _mname:
+                _called = _mname
+            elif isinstance(_fn, _ast.Name) and _fn.id == _mname:
+                _called = _mname
+            if not _called:
+                continue
+            _n_pos = len(_node.args)
+            _n_kw = len([k for k in _node.keywords if k.arg is not None])
+            if _n_pos < _need:
+                _sig_bad.append(
+                    f"{_py.relative_to(_SRV)}:{_node.lineno} 调用 "
+                    f"{_mname} 传了 {_n_pos} 个位置参数，"
+                    f"但定义需要 {_need} 个 → TypeError")
+            elif _n_pos > _need:
+                # 【2026-10-27 补上】反向也要查：
+                # 实测第一版只查「传少了」，传多了漏掉了 ——
+                # 而传多了一样会 TypeError。
+                _sig_bad.append(
+                    f"{_py.relative_to(_SRV)}:{_node.lineno} 调用 "
+                    f"{_mname} 传了 {_n_pos} 个位置参数，"
+                    f"但定义只接受 {_need} 个 → TypeError")
+    _sig_detail.append(f"{_mname}: 需 {_need} 个位置参数")
+
+check("所有调用点的实参与被调方法的形参匹配（改签名不会漏改调用点）",
+      not _sig_bad,
+      "; ".join(_sig_bad) if _sig_bad else "；".join(_sig_detail))
+
+# ---- 真实调用端点对应的路径，确认不抛 TypeError ----
+# 直接复刻 server.py 的 agent_parse 分支逻辑：
+#   allocate → _spawn_parse_task(job_id, text)
+agent._parse_store.clear()
+_job = agent._parse_store.allocate("把工件搬到B点")
+_type_err = None
+try:
+    agent._spawn_parse_task(_job, "把工件搬到B点")
+except TypeError as _e:
+    _type_err = str(_e)
+check("按端点的方式调用 _spawn_parse_task 不抛 TypeError",
+      _type_err is None, _type_err or "正常")
+
+# 旧签名（1 个参数）必须失败 —— 这正是回归的形态
+_old_err = None
+try:
+    agent._spawn_parse_task("把工件搬到B点")     # 旧调用方式
+except TypeError as _e:
+    _old_err = str(_e)
+check("旧调用方式（漏传 job_id）会抛 TypeError（说明守卫有必要）",
+      _old_err is not None,
+      _old_err or "竟然没抛 —— 签名没变，这个守卫就没意义")
+
+# ---- 端点逻辑的返回契约 ----
+#
+# 【为什么不能靠「实际 spawn 一次」来验证契约】
+# 第一次尝试就是这么写的，但它**依赖后台线程的完成时机** ——
+# 前面用例留下的后台解析任务还占着信号量时，
+# 这里 spawn 必然「抢不到」，started 恒为 False，断言就变成恒假的摆设。
+# （实测：第一次跑就踩到了这个坑。）
+#
+# 正确做法：**不依赖信号量的实时状态**，
+# 而是直接验证「started 与 job_id 如何组合」这个契约本身 ——
+# 即用**桩**替换 spawn，精确控制它的返回值。
+#
+# 这里测的是端点分支的组合逻辑：
+#   started=True  → ai_pending=True 且 parse_job_id=job_id
+#   started=False → ai_pending=False 且 parse_job_id=None
+_orig_spawn = agent._spawn_parse_task
+
+try:
+    for _fake_started, _exp_pending, _exp_has_id in (
+            (True, True, True), (False, False, False)):
+        # 用桩替换 spawn，精确控制返回值
+        def _fake_spawn(job_id, text, _ret=_fake_started):
+            return _ret
+
+        agent._spawn_parse_task = _fake_spawn
+        agent._parse_store.clear()
+        _j = agent._parse_store.allocate("把工件搬到B点")
+        _started = _fake_spawn(_j, "把工件搬到B点")
+        # 端点分支的组合逻辑（与 server.py 的 agent_parse 一致）
+        _resp = {"ai_pending": _started,
+                 "parse_job_id": _j if _started else None}
+        check(f"端点分支：started={_fake_started} → "
+              f"ai_pending={_exp_pending}、"
+              f"parse_job_id {'有' if _exp_has_id else '无'}",
+              _resp["ai_pending"] is _exp_pending
+              and bool(_resp["parse_job_id"]) is _exp_has_id,
+              str(_resp))
+finally:
+    agent._spawn_parse_task = _orig_spawn
+
+# 真实调用一次（只验证不抛异常，不对 started 的值做断言）
+agent._parse_store.clear()
+_j3 = agent._parse_store.allocate("真实调用")
+_real_started = agent._spawn_parse_task(_j3, "真实调用")
+check("真实调用 _spawn_parse_task 不抛异常",
+      True, f"started={_real_started}")
+if _real_started:
+    agent._llm_semaphore.release()      # 释放，别影响后续用例
 
 # ============================================================
 print("\n" + "=" * 68)

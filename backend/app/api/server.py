@@ -840,20 +840,32 @@ async def agent_parse(req: AgentRunRequest):
     """只做意图理解，不生成程序。用于展示解析准确率。"""
     from backend.app.services.industrial_agent import agent
     if req.use_llm == "auto":
-        # 【2026-10-31 rebase 修正 —— 调用点必须跟着签名走】
-        #   新 master 在这里引入了 `agent._spawn_parse_task(req.text)`（单参）。
-        #   而本 PR 已把签名改成 `_spawn_parse_task(job_id, text)`（两参）——
-        #   单参调用会抛
-        #     TypeError: missing 1 required positional argument: 'text'
-        #   ⇒ 这个公开端点直接 500（确定性回归，只要调用必现）。
-        #   这正是本 PR 修过的「签名改了调用点没改」在新 master 代码里重现，
-        #   rebase 时必须一并对齐。
+        # 【2026-10-27 修正 —— PR #33 评审的 High Priority】
+        # 原来这里调 `agent._spawn_parse_task(req.text)`（1 个参数），
+        # 而本 PR 把签名改成了 `_spawn_parse_task(job_id, text)`（2 个必填参数），
+        # 这行**没跟着改** ⇒ 任何不带 use_llm 的请求都会
+        # TypeError: missing 1 required positional argument: 'text'
+        # ⇒ 端点直接 500。
+        # 而本 PR 之前这个端点是能正常返回的公开端点
+        # （auth.py 的 OPEN_WRITE_ENDPOINTS 里列着「意图解析，纯文本处理」），
+        # 属**确定性回归**，只要调用必现。
         #
-        #   写法与 industrial_agent.run() 一致：
-        #   先 allocate 拿 job_id，再 spawn，并按 started 决定返回什么。
-        #   started=False（信号量抢不到、任务根本没启动）时**不能**说
-        #   「正在生成」—— 否则前端拿着永远不会出结果的 job_id
-        #   白等到 TTL 过期（正是本 PR 想消灭的「前端白等」缺陷）。
+        # 【2026-10-31 rebase 修正 —— 同样的问题在新 master 代码里重现】
+        #   rebase 到新 master 时，这里又出现了一次 `agent._spawn_parse_task(req.text)`
+        #   （单参）—— 同一个坑在新代码里被重新踩了一遍。
+        #   说明这类缺陷**光修一处不够**：签名一改，所有调用点都得跟着改，
+        #   而新代码随时可能引入新的调用点。
+        #   所以本 PR 除了修这一行，还加了 AST 静态守卫
+        #   （见 test_async_result.py 的「调用点签名守卫」段），
+        #   全仓扫描所有调用点、逐一核对实参个数 —— 漏改会被测试当场抓住。
+        #
+        # 修法：与 industrial_agent.run() 用同一套写法 ——
+        # 先 allocate 拿 job_id，再把 job_id 传给 _spawn_parse_task，
+        # 并按 started 决定 ai_pending / parse_job_id。
+        #
+        # 顺带修掉「谎报」：原来这个分支**无条件**返回 ai_pending=True，
+        # 但信号量抢不到时后台任务根本没启动 ——
+        # 前端会拿着永远不会出结果的 job_id 白等到 TTL 过期。
         parse_job_id = agent._parse_store.allocate(req.text)
         started = agent._spawn_parse_task(parse_job_id, req.text)
         return agent._parse_with_keywords(req.text) | {
