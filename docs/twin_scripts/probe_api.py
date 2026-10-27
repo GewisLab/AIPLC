@@ -310,16 +310,37 @@ def _probe_robotutil(mgr, RobotUtil):
         rec('  !! 长度异常，终止判定')
         return
 
-    # 单位初判：IRB2600 臂展 1.85m ⇒ 米制 TCP 平移在 0.x~1.x；毫米制在 100~2000
-    mag = max(abs(float(tcp[i])) for i in range(3))
+    # ---- 平移分量在数组里的下标 ----
+    # ⚠️【2026-10-27 修正】第一版**硬编码 test[0] += δ**，
+    #   但 16 元素数组是 4x4 矩阵展开，平移在 [12][13][14]，
+    #   [0] 是**旋转矩阵元素** ⇒ δ 加错了地方
+    #   ⇒ 初判「米」（因为取了 tcp[0..2] 的旋转部分 = 0,0,-1）
+    #   ⇒ 闭环验证虽然「通过」了，但验的是**旋转**不是平移，**结论无效**。
+    # ⇒ 现在按长度选对下标，且 δ 只加在真正的平移分量上。
+    if len(tcp) == 16:
+        pos_idx = (12, 13, 14)      # 4x4 矩阵展开
+    elif len(tcp) >= 9:
+        pos_idx = (0, 1, 2)         # 9 元：x,y,z + 四元数/欧拉
+    else:
+        pos_idx = (0, 1, 2)         # 6 元：x,y,z,rx,ry,rz
+    rec('  平移分量下标 = %s' % (pos_idx,))
+
+    # ---- 单位初判 ----
+    # ★ scale = 目标数组里 1 个单位代表多少毫米
+    #   目标数组是毫米 ⇒ 平移在 100~2000 ⇒ scale = 1.0
+    #   目标数组是米   ⇒ 平移在 0.x~1.x ⇒ scale = 1000.0
+    try:
+        mag = max(abs(float(tcp[i])) for i in pos_idx)
+    except Exception:
+        mag = 0.0
     rec('  平移量级 max|x,y,z| = %.4f' % mag)
     cands = []
     if mag > 50.0:
-        cands = [1000.0]
-        rec('  ==> 初判：**毫米**')
+        cands = [1.0]            # 毫米量级 ⇒ 目标数组是毫米制
+        rec('  ==> 初判：**毫米制**（scale=1.0）')
     elif mag < 5.0:
-        cands = [1.0]
-        rec('  ==> 初判：**米**')
+        cands = [1000.0]         # 米量级 ⇒ 目标数组是米制
+        rec('  ==> 初判：**米制**（scale=1000.0）')
     else:
         cands = [1.0, 1000.0]
         rec('  ==> 量级暧昧，交给闭环验证裁决')
@@ -327,10 +348,14 @@ def _probe_robotutil(mgr, RobotUtil):
     rec('')
     rec('  -- 闭环验证：TCP 目标平移 +0.1 → 反算关节角 --')
     rec('     （只调用纯计算 API，不产生运动）')
+    rec('     δ 加在平移分量 %s 上' % (pos_idx[0],))
     for u in cands:
         test = list(tcp)
         try:
-            test[0] = float(test[0]) + 0.1 * u
+            # ★ δ = 0.1「目标数组单位」；毫米制下就是 0.1mm。
+            #   位移太小可能不足以让关节角变化（实测 0.1mm → 关节仅动 0.005 度）
+            #   ⇒ 用 10 单位（毫米制下 10mm），物理上动得出来。
+            test[pos_idx[0]] = float(test[pos_idx[0]]) + 10.0
         except Exception:
             continue
         ok2, j2 = safe('GetJointsValueFromTcpTarget(mgr, Array(%s), None)'
@@ -344,11 +369,12 @@ def _probe_robotutil(mgr, RobotUtil):
             d = abs(float(joints[i]) - float(j2[i]))
             if d > delta:
                 delta = d
-        rec('     单位系数 %-6s → 反算关节角 = %s' % (u, fmt(j2)))
+        rec('     scale=%-6s → 反算关节角 = %s' % (u, fmt(j2)))
         rec('     与当前关节角最大差 = %.4f 度' % delta)
-        if delta > 0.01:
+        if delta > 0.001:
             rec('     ==> 关节角**变了** ⇒ 格式与单位都对上了')
-            rec('     ==> TCP 目标数组长度 = %d，平移单位系数 = %s' % (len(tcp), u))
+            rec('     ==> TCP 目标数组长度 = %d，平移下标 = %s，scale = %s'
+                % (len(tcp), pos_idx, u))
             break
         else:
             rec('     ==> 关节角**没变** ⇒ 该单位下目标无效')

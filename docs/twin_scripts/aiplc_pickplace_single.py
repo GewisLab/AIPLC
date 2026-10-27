@@ -563,24 +563,40 @@ class TcpCalibration(object):
     ⇒ 用**闭环判定**：把目标平移加一个小量 δ，再反算关节角，
        关节角变了 ⇒ 数组格式与单位都对上了。
 
-    ★【2026-10-26 修正】`scale` 的语义必须是**无歧义**的：
-       `scale` = **目标数组里 1 个单位代表多少毫米**。
-         · scale = 1.0  ⇒ 目标数组用**米**（1 单位 = 1mm? 不，是 1 单位=1mm）
-         · scale = 1000.0 ⇒ 目标数组用**毫米**（1 单位 = 1000mm）
-      换算公式恒为：`目标值 = 毫米值 / scale`
-      ⇒ 之前把 `unit` 同时当「单位标签」和「除数」用，
-         语义打架 ⇒ 毫米制被误当成除 1000 ⇒ **坐标缩小 1000 倍**
-         ⇒ 机器人几乎不动 ⇒ 现场表现「点了启动没反应」。
+    ★★★【探针4 实测结论（2026-10-27，权威）】
+    RobotUtil 的 TCP 目标数组是 **16 元素 = 4x4 矩阵展开**：
+        [0..11]    旋转部分
+        [12,13,14] 平移
+        [15]       = 1.0
+    实测：GetTcpTargetFromJointsValue → [0,0,-1, 0,0.309,0.951, 0,0.951,-0.309,
+                                        0,0,0, 979.588, -318.287, 1460.000, 1.0]
+    ⇒ 平移 Z=1460.000，臂展 1.85m ⇒ **单位是毫米**
+    ⇒ 且与 `GetTcpDragFrame(mgr,'Tool_1',Base_1)` **完全相等**
+      ⇒ **RobotUtil 的 TCP 目标 = 基座系**（不是世界系）
+
+    ⚠️ 曾误判为「6/9 元 + 米制」，那会导致两重错误：
+       长度错 ⇒ 写不进平移分量；单位错 ⇒ 坐标缩小 1000 倍。
+
+    为什么还保留运行时自标定：
+    官方文档只说「输入的 TCP 目标值数组」，没写长度与单位；
+    万一换场景/换版本契约变了，自标定能自动适配，
+    而不是让脚本在错误的假设上静默失败。
+
+    ★【scale 语义，钉死无歧义】
+       `scale` = 目标数组里 **1 个单位代表多少毫米**
+         · scale = 1.0    ⇒ 目标数组是毫米制 ⇒ 目标值 = 毫米值 ÷ 1
+         · scale = 1000.0 ⇒ 目标数组是米制   ⇒ 目标值 = 毫米值 ÷ 1000
     """
     def __init__(self):
         self.ok = False
         self.length = 0
-        self.pos_idx = (0, 1, 2)     # 平移分量在数组里的下标
-        # ★ scale = 目标数组里 1 个单位代表多少毫米
-        #   1.0    ⇒ 目标数组是毫米制（本场景实测值）
+        # ★ 16 元素 4x4 ⇒ 平移在 [12][13][14]（探针4 实测）
+        self.pos_idx = (12, 13, 14)
+        # ★ scale = 目标数组 1 单位对应的毫米数
+        #   1.0    ⇒ 目标数组是毫米制（**探针4 实测值**）
         #   1000.0 ⇒ 目标数组是米制
         self.scale = 1.0
-        self.base_tcp = None         # 当前 TCP 目标（原始数组）
+        self.base_tcp = None         # 当前 TCP 目标（原始 16 元素数组）
         self.joints = None           # 当前关节角
         self.note = 'not calibrated'
 
@@ -774,22 +790,20 @@ def move_tcp_dragframe(mgr, Common, xyz_mm, label):
     log('[motion] %s (DragFrame 兜底) 目标(基座系)=%s' % (label, fmt(xyz_mm)))
     flush_log()
     try:
-        base = None
+        # ★ 参考系：必须用 `GetCurrentToolRelFrame(mgr)`。
+        #   探针4 实测它返回 **Base_1**（基座系）—— 正好是本脚本要用的系。
+        #   ⚠️ 不要用 `oset.FindPartByName('Base_1')`：
+        #      探针4 实测 **返回 None**（FindPartByName 只认全路径名，
+        #      而坐标系 part 的全路径是 'IRB 2600-12/1.85::Base_1'），
+        #      拿不到就退成 None（世界系）⇒ 坐标系错 ⇒ 机器人跑偏。
+        rel = None
         try:
-            base = Common.GetCurrentToolRelFrame(mgr)
-            if base is None:
-                base = None
-        except Exception:
-            base = None
-        # 优先用 Base_1（基座系），拿不到就退回 None（世界系）
-        rel = base
-        try:
-            import Lab3dCore
-            b = Lab3dCore.Lab3dPart.World.CurrentWorld.GetObjectSet().FindPartByName('Base_1')
-            if b is not None:
-                rel = b
-        except Exception:
-            pass
+            rel = Common.GetCurrentToolRelFrame(mgr)
+        except Exception as e:
+            log('  GetCurrentToolRelFrame err: %s' % str(e).split('\n')[0][:70])
+        log('  参考系(rel) = %s'
+            % (getattr(rel, 'PartName', 'None(world)') if rel is not None
+               else 'None(world)'))
 
         log('  即将调用 GetTcpDragFrame...')
         flush_log()
@@ -834,21 +848,34 @@ def find_mount_point(mgr, oset, Common):
        2. 机器人子树里名字含 Flange/TCP/Tool 的 part
        3. ToolFrameList 里名字含 tool 的（排除 base）
        4. 都没有 → 退回 None（不抓取，只报告）
+
+    ★★【探针4 实测（2026-10-27）—— 这段现在的真实情况】
+      · `GetCurrentTool(mgr)` → **Tool_1**（可用！官方认定的当前工具坐标系）
+      · `GetCurrentBase(mgr)`  → **Base_1**
+      · `GetToolToFlangePos(mgr,'Tool_1')` = **单位矩阵**
+        ⇒ Tool_1 与法兰**完全重合** ⇒ 抓取时挂到 Tool_1 = 挂到法兰，物理正确 ✔
+      · ⚠️ `oset.FindPartByName('Tool_1')` / `('Base_1')` / `('Flange')`
+        **全部返回 None**（FindPartByName 只认全路径名）
+      · ⚠️ 机器人父子树里**没有** Flange / TCP / Tool_* 节点
+        （只有 Axis1~Axis6 + Base_1~Base_16 + Root）
+        ⇒ 场景里**没有**现成的法兰 part 可挂
+        ⇒ **唯一正确的挂载点就是 GetCurrentTool 返回的 Tool_1**
     """
-    # 1. 官方 API
+    # 1. 官方 API（探针4 实测可用，返回 Tool_1）
     try:
         import Lab3dCore
         RobotUtil = Lab3dCore.Lab3dPart.PartUtility.RobotUtil
         t = RobotUtil.GetCurrentTool(mgr)
         if t is not None:
             nm = getattr(t, 'PartName', str(t))
-            log('  末端候选 [官方GetCurrentTool] %s' % nm)
+            log('  末端挂载点 [官方GetCurrentTool] = %s' % nm)
             return t
     except Exception as e:
         log('  GetCurrentTool err: %s' % str(e).split('\n')[0][:80])
 
-    # 2. 常见名字
-    for nm in ('Flange', 'TCP', 'Tool_1'):
+    # 2. 常见名字 —— ⚠️ 必须用**全路径名**（FindPartByName 只认全路径）
+    for nm in ('IRB 2600-12/1.85::Flange', 'IRB 2600-12/1.85::TCP',
+               'IRB 2600-12/1.85::Tool_1', 'Flange', 'TCP', 'Tool_1'):
         try:
             p = oset.FindPartByName(nm)
         except Exception:
@@ -858,8 +885,21 @@ def find_mount_point(mgr, oset, Common):
                 par = p.Parent.PartName if p.Parent else 'None'
             except Exception:
                 par = '?'
-            log('  末端候选 [按名 %s] parent=%s' % (nm, par))
+            log('  末端挂载点 [按名 %s] parent=%s' % (nm, par))
             return p
+
+    # 3. RobotManager 自己的工具坐标系清单（排除基座）
+    try:
+        lst = mgr.get_ToolFrameList()
+        for i in range(len(lst)):
+            tf = lst[i]
+            nm = getattr(tf, 'PartName', '?')
+            if 'base' not in nm.lower():
+                log('  末端挂载点 [ToolFrameList] %s' % nm)
+                return tf
+    except Exception as e:
+        log('  get_ToolFrameList err: %s' % str(e).split('\n')[0][:70])
+
     return None
 
 
@@ -885,13 +925,24 @@ def grab(wp, mount):
 
 
 def release(wp, parent):
-    """放下：把工件父节点改回原父节点。"""
-    if wp is None or parent is None:
-        log('  release 缺对象')
+    """
+    放下：把工件父节点改回落点。
+
+    ⚠️【探针4 实测】工件 `Cuboid_1` 的**原父节点是 None**（不是「工作台」）
+       ⇒ 挂回 None 等于「扔回场景根」，位置会乱。
+    ⇒ 因此**落点优先用工位**（`工作台`），
+      只有工位拿不到时才退回原父节点。
+    """
+    if wp is None:
+        log('  release 缺工件')
+        return False
+    if parent is None:
+        log('  release 无落点 —— 跳过（工件保持在末端）')
         return False
     try:
         wp.SetParent(parent)
-        log('  release: %s parent -> %s' % (wp.PartName, parent.PartName))
+        log('  release: %s parent -> %s'
+            % (wp.PartName, getattr(parent, 'PartName', '?')))
         return True
     except Exception as e:
         log('  release err: %s' % str(e).split('\n')[0][:120])
@@ -968,6 +1019,14 @@ def main():
     orig_parent = wp.Parent
     log('工件原父节点=%s'
         % (orig_parent.PartName if orig_parent is not None else 'None'))
+
+    # ---- 落点（放下时的父节点）----
+    # ⚠️【探针4 实测】工件原父节点是 **None** ⇒ 挂回 None = 扔回场景根，位置乱。
+    # ⇒ 落点**优先用工位**（`工作台`），工位拿不到才退回原父节点。
+    drop_target = station if station is not None else orig_parent
+    log('放下落点 = %s'
+        % (getattr(drop_target, 'PartName', 'None') if drop_target is not None
+           else 'None'))
 
     mount = find_mount_point(mgr, oset, Common)
     log('末端挂载点 = %s'
@@ -1056,7 +1115,7 @@ def main():
                         place_up, '移动到工位上方')
             ok6 = _move(mgr, RobotUtil, Common, cal,
                         place_at, '下降到放置位')
-            ok7 = release(wp, orig_parent)
+            ok7 = release(wp, drop_target)
             # ⑧ 回原点 —— 官方 PickPlaceForm.py 的 mainAction 末尾
             #    也有这一步（self.MoveInterp(firstpos)）。
             #    少了它 ⇒ 机器人停在工位，产线看起来「没复位」，

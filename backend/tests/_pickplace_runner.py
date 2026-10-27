@@ -135,15 +135,15 @@ class _Common:
     @staticmethod
     def GetTcpDragFrame(mgr, name, rel):
         _Common.calls.append("GetTcpDragFrame %s" % name)
-        # ⚠️ 【2026-10-26 探针3 实测】单位是**毫米**。
-        #    真实值：None(世界系) = [678.5034, -266.5836, 1460.0]
-        #           Base_1(基座系) = [994.9036, -266.5836, 1460.0]
+        # ⚠️ 【2026-10-27 探针4 实测】单位是**毫米**。
+        #    真实值：None(世界系) = [663.188, -318.287, 1460.000]
+        #           Base_1(基座系) = [979.588, -318.287, 1460.000]
         #    mock 必须用**毫米量级** —— 若 mock 给 0.1/0.2/0.3，
         #    脚本会误判成「米制」，单位自标定就测不出真问题。
         return [1.0, 0, 0, 0,
                 0, 1.0, 0, 0,
                 0, 0, 1.0, 0,
-                994.9036, -266.5836, 1460.0, 1.0]
+                979.588185, -318.287495, 1460.000038, 1.0]
 
     @staticmethod
     def DragTcpFromDragFrame(frame, mgr, name, rel):
@@ -170,8 +170,14 @@ class _RobotUtil:
 
     calls = []
 
-    # 当前 TCP 目标（6 元，毫米）
-    _tcp = [994.9036, -266.5836, 1460.0, 0.0, 0.0, 0.0]
+    # ★★【探针4 实测（2026-10-27）】TCP 目标是 **16 元素 = 4x4 矩阵展开**：
+    #     [0..11] 旋转, [12,13,14] 平移, [15]=1
+    #     平移 = [979.588, -318.287, 1460.000]（**基座系**、**毫米**）
+    #   ⇒ mock 必须用 16 元素 + 平移在 [12][13][14]
+    #     若 mock 给 6 元素，脚本的 pos_idx 判定会走另一条分支 ⇒ 测的不是真实路径。
+    _tcp = [0.0, 0.0, -1.0, 0.0, 0.309017, 0.951057,
+            0.0, 0.0, 0.951057, -0.309017, 0.0, 0.0,
+            979.588185, -318.287495, 1460.000038, 1.0]
 
     @staticmethod
     def GetTcpTargetFromJointsValue(mgr, joints, ex):
@@ -182,10 +188,11 @@ class _RobotUtil:
     def GetJointsValueFromTcpTarget(mgr, tcp, ex):
         _RobotUtil.calls.append("GetJointsValueFromTcpTarget")
         # 平移变了 ⇒ 关节角必须跟着变（否则自标定会误判「无效」）
+        # ⚠️ 平移在 [12][13][14]（16 元素 4x4）
         base = _RobotUtil._tcp
-        dx = float(tcp[0]) - base[0]
-        dy = float(tcp[1]) - base[1]
-        dz = float(tcp[2]) - base[2]
+        dx = float(tcp[12]) - base[12]
+        dy = float(tcp[13]) - base[13]
+        dz = float(tcp[14]) - base[14]
         # 造一个与平移成比例的关节角变化，量级合理（度）
         return [dx * 0.05, dy * 0.05, dz * 0.05, 0.0, 0.0, 0.0]
 
@@ -303,7 +310,9 @@ def _install_mocks():
     workpiece = _Part("Cuboid_1", "Cuboid_1")
     station = _Part("工作台", "工作台")
     workpiece._props["IsGrasp"] = True
-    workpiece.Parent = station
+    # ⚠️【探针4 实测】工件 Cuboid_1 的**原父节点是 None**，不是「工作台」！
+    #   ⇒ 脚本必须把**工位**当落点，而不是挂回 None。
+    workpiece.Parent = None
     tool.Parent = robot
 
     # ⚠️ 末端挂载点：真实环境里 Tool_1~Tool_16 的世界坐标**全都相同**
@@ -408,7 +417,9 @@ def main():
     # ⚠️【2026-10-26】_tcp 是**类级可变状态**，上一轮的 MoveTcpTarget
     #    会把它改掉 ⇒ 下一轮自标定的起点就变了 ⇒ 跨轮串味。
     #    每个 runner 是独立子进程，但同一进程内若重跑脚本就会中招。
-    _RobotUtil._tcp = [994.9036, -266.5836, 1460.0, 0.0, 0.0, 0.0]
+    _RobotUtil._tcp = [0.0, 0.0, -1.0, 0.0, 0.309017, 0.951057,
+                       0.0, 0.0, 0.951057, -0.309017, 0.0, 0.0,
+                       979.588185, -318.287495, 1460.000038, 1.0]
 
     from pymodbus.client import ModbusTcpClient
 
@@ -417,7 +428,8 @@ def main():
 
     before_calls = (len(scene["mgr"].calls) + len(_Common.calls)
                     + len(_RobotUtil.calls))
-    before_parent = scene["workpiece"].Parent.PartName
+    before_parent = (scene["workpiece"].Parent.PartName
+                     if scene["workpiece"].Parent is not None else "None")
 
     # ⚠️ 【2026-10-26】脚本改成**单次执行**模式（原为死循环轮询，
     #    会把 Sim IPT 的 GUI 主线程堵死 —— 界面直接卡住）。
@@ -506,34 +518,45 @@ def main():
           len(tcp_targets) > 0,
           "共 %d 次" % len(tcp_targets))
 
+    def _tpos(t):
+        """从 TCP 目标数组里取平移分量。
+
+        ⚠️【探针4 实测】长度 = 16 ⇒ 4x4 矩阵展开 ⇒ 平移在 [12][13][14]；
+           长度 = 6/9 ⇒ 平移在 [0][1][2]。
+        """
+        if len(t) == 16:
+            return [t[12], t[13], t[14]]
+        return [t[0], t[1], t[2]]
+
     if tcp_targets:
         # 第一个 TCP 目标应是「工件上方」= (-387.1412, 1354.0158, 250)
-        t0 = tcp_targets[0]
+        t0 = _tpos(tcp_targets[0])
         want0 = [-387.1412, 1354.0158, 250.0]
-        ok0 = (len(t0) >= 3
-               and abs(t0[0] - want0[0]) < 0.5
+        ok0 = (abs(t0[0] - want0[0]) < 0.5
                and abs(t0[1] - want0[1]) < 0.5
                and abs(t0[2] - want0[2]) < 0.5)
         check("首个 TCP 目标 = 工件上方（基座系/毫米）",
-              ok0, "实际 %s 期望 %s" % (t0[:3], want0))
+              ok0, "实际 %s 期望 %s" % (t0, want0))
         check("TCP 目标是**毫米量级**（不是米）",
               max(abs(t0[0]), abs(t0[1])) > 50.0,
               "max|x,y| = %.3f —— 若 <50 说明被误除 1000 了"
               % max(abs(t0[0]), abs(t0[1])))
 
         # 最后一个 TCP 目标应是「工位放置位」= (933.8835, 0, 30)
-        tl = tcp_targets[-1]
+        tl = _tpos(tcp_targets[-1])
         wantl = [933.8835, 0.0, 30.0]
-        okl = (len(tl) >= 3
-               and abs(tl[0] - wantl[0]) < 0.5
+        okl = (abs(tl[0] - wantl[0]) < 0.5
                and abs(tl[1] - wantl[1]) < 0.5
                and abs(tl[2] - wantl[2]) < 0.5)
         check("末个 TCP 目标 = 工位放置位（基座系/毫米）",
-              okl, "实际 %s 期望 %s" % (tl[:3], wantl))
+              okl, "实际 %s 期望 %s" % (tl, wantl))
 
     after_parent = scene["workpiece"].Parent.PartName
-    check("工件父节点已复原（放下成功）", after_parent == before_parent,
-          "前=%s 后=%s" % (before_parent, after_parent))
+    # ⚠️【探针4 实测】工件原父节点是 None ⇒ 落点应是**工位（工作台）**，
+    #   不是挂回 None（挂回 None = 扔回场景根，位置乱）。
+    check("工件已落到工位（工作台）",
+          after_parent == "工作台",
+          "前=%s 后=%s（期望 工作台）" % (before_parent, after_parent))
 
     joints = scene["mgr"].GetJointsValue()
     check("回原点后关节角归零（目标本来就是零位）",
