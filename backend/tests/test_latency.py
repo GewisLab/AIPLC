@@ -41,14 +41,34 @@ from backend.app.device.device_profile import profile_store
 
 PASS = "\033[92m PASS \033[0m"
 FAIL = "\033[91m FAIL \033[0m"
+SKIP = "\033[93m SKIP \033[0m"
 
 results = []
+skipped = []
 
 
 def check(name: str, cond: bool, extra: str = "") -> None:
     results.append((name, cond))
     tag = PASS if cond else FAIL
     print(f"[{tag}] {name}" + (f"  {extra}" if extra else ""))
+
+
+def skip(name: str, reason: str) -> None:
+    """
+    记录一项**被跳过**的检查。
+
+    【2026-10-27 新增 —— 修 review 指出的「跳过 vs 失败」语义矛盾】
+    原来设备缺失时写的是：
+        check("真实设备验证", False, "没有可用设备档案，跳过")
+    提示语说「跳过」，实际却记成了**失败** ——
+    任何没启动从站模拟器的环境（干净 checkout / CI / 只跑离线单测的机器）
+    执行本文件都会退出码 1，与「读写分桶真的坏了」在退出码上完全不可区分。
+
+    现在引入第三态：skip 不进 results、不计入总数、不影响退出码，
+    批量跑测试时能据���区分「环境缺失」与「真实回归」。
+    """
+    skipped.append((name, reason))
+    print(f"[{SKIP}] {name}  {reason}")
 
 
 print("=" * 62)
@@ -174,8 +194,22 @@ print("\n--- 二、并发写入不丢样本（deque vs list 重绑定）---")
 
 cli._latencies_read.clear()
 cli._latencies_write.clear()
-cli._latencies_read = type(cli._latencies_read)(maxlen=200)
-cli._latencies_write = type(cli._latencies_write)(maxlen=200)
+# 【2026-10-27 修正 —— 不再自建 deque 替换被测缓冲】
+# 原来是：
+#     cli._latencies_read = type(cli._latencies_read)(maxlen=200)
+#     cli._latencies_write = type(cli._latencies_write)(maxlen=200)
+# 这行**把生产代码创建的缓冲换成了测试自己造的对象** ——
+# 断言的于是「测试自己造的 deque 有没有被截断」，
+# 而不是「生产代码的缓冲在并发下有没有丢样本」。
+# 换句话说：即使生产代码把 maxlen 写错成 1000，这个用例照样 PASS。
+#
+# 现在直接用生产代码 __init__ 里创建的那两个 deque
+# （只 clear 掉已有内容，不替换对象本身）——
+# 这样断言的才是真正的被测对象。
+assert cli._latencies_read.maxlen == 200, \
+    f"生产代码的读缓冲 maxlen 应为 200，实为 {cli._latencies_read.maxlen}"
+assert cli._latencies_write.maxlen == 200, \
+    f"生产代码的写缓冲 maxlen 应为 200，实为 {cli._latencies_write.maxlen}"
 
 # 起 4 个线程各记 300 条，缓冲上限 200
 # 用 list 重绑定截断时，重绑定那一刻正在 append 的线程会丢样本
@@ -214,7 +248,7 @@ print("\n--- 三、真实设备验证（需从站在线）---")
 
 profiles = list(profile_store.enabled_profiles())
 if not profiles:
-    check("真实设备验证", False, "没有可用设备档案，跳过")
+    skip("真实设备验证", "没有可用设备档案（环境缺失，非回归）")
 else:
     p = profiles[0]
     dev = dm.client_for(p)
@@ -222,7 +256,7 @@ else:
         dev.connect()
 
     if not dev.connected:
-        check("真实设备验证", False, "从站未在线，跳过")
+        skip("真实设备验证", "从站未在线（环境缺失，非回归）")
     else:
         dev._latencies_read.clear()
         dev._latencies_write.clear()
@@ -245,11 +279,31 @@ else:
               f"read={st4['read_count']} write={st4['write_count']} "
               f"total={st4['count']}")
 
-        # 状态回传判据用 read_max_ms
+        # 状态回传判据 —— 必须走**生产代码的 get_status()**
+        #
+        # 【2026-10-27 修正 —— 原来绕过了生产判据】
+        # 原写法是手写比较：
+        #     check("状态回传判据（read_max_ms <= 200ms）成立",
+        #           st4["read_max_ms"] <= cfg.METRIC_STATUS_MAX_MS, ...)
+        # 这只验证了「测试自己理解的判据」——
+        # 生产代码 get_status() 里的 latency_ok 判据若写错了
+        # （比如算成 max_ms 而不是 read_max_ms），
+        # 这个用例照样 PASS —— 因为它根本没调 get_status()。
+        #
+        # 现在改为**驱动真实的 get_status()**，
+        # 断言它的 latency_ok 与预期一致 ——
+        # 生产判据被改坏时，这条必然失败。
         from backend.app.device import config as cfg
-        check("状态回传判据（read_max_ms <= 200ms）成立",
-              st4["read_max_ms"] <= cfg.METRIC_STATUS_MAX_MS,
-              f"read_max={st4['read_max_ms']}ms / 限 "
+        from backend.app.services.data_service import data_service
+        _st = data_service.get_status()
+        check("状态回传判据由生产代码 get_status() 给出（不是手写比较）",
+              _st.get("latency_ok") is True,
+              f"get_status().latency_ok={_st.get('latency_ok')}")
+        check("状态回传判据的依据是读操作最大耗时（read_max_ms）",
+              _st.get("latency", {}).get("read_max_ms") is not None
+              and _st.get("latency", {}).get("read_max_ms")
+              <= cfg.METRIC_STATUS_MAX_MS,
+              f"read_max={_st.get('latency', {}).get('read_max_ms')}ms / 限 "
               f"{cfg.METRIC_STATUS_MAX_MS}ms")
 
 
@@ -261,6 +315,11 @@ print("=" * 62)
 passed = sum(1 for _, ok in results if ok)
 total = len(results)
 print(f"结果：{passed}/{total} 通过")
+if skipped:
+    # 【2026-10-27】跳过的项单独列出，不计入 total、不影响退出码
+    print(f"跳过 {len(skipped)} 项（环境缺失，非回归）：")
+    for _n, _r in skipped:
+        print(f"  - {_n}：{_r}")
 print("全部通过" if passed == total else "存在失败项")
 print("=" * 62)
 
