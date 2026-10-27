@@ -814,10 +814,17 @@ async def agent_parse(req: AgentRunRequest):
 
 
 @app.get("/api/agent/parse-result", summary="取后台解析结果")
-async def agent_parse_result(q: str):
-    """轮询取回后台大模型解析结果。"""
+async def agent_parse_result(q: str = "", job_id: str = ""):
+    """
+    轮询取回后台大模型解析结果。
+
+    【两种查询方式】
+      · job_id —— 推荐。从 /api/agent/run 的响应里拿 parse_job_id，
+        拿到的一定是自己那次请求的结果，不会与其他请求串味。
+      · q（原文）—— 向后兼容旧版前端。
+    """
     from backend.app.services.industrial_agent import agent
-    return agent.get_parse_result(q)
+    return agent.get_parse_result(text=q, job_id=job_id)
 
 
 @app.post("/api/agent/validate", summary="仅做安全校验")
@@ -874,14 +881,19 @@ async def knowledge_ask(req: AskRequest):
 
 
 @app.get("/api/knowledge/ai-result", summary="取异步 AI 答案")
-async def knowledge_ai_result(q: str):
+async def knowledge_ai_result(q: str = "", job_id: str = ""):
     """
     轮询取回后台生成的 AI 答案。
 
     返回 {ready: false} 表示还没生成好，前端继续轮询即可。
+
+    【两种查询方式】
+      · job_id —— 推荐。从 /api/knowledge/ask 的响应里拿 ai_job_id，
+        拿到的一定是自己那次请求的结果，不会与其他问题串味。
+      · q（问题原文）—— 向后兼容旧版前端。
     """
     from backend.app.services.knowledge_base import knowledge_base
-    return knowledge_base.get_ai_result(q)
+    return knowledge_base.get_ai_result(question=q, job_id=job_id)
 
 
 @app.get("/api/knowledge/stats", summary="取知识库统计")
