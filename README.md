@@ -4,6 +4,23 @@
 通过 Modbus TCP 实时采集 PLC/机器人/传感器数据，集成大模型意图识别、指令生成与语法校验、
 多设备并发监控、多类故障诊断与三级报警，并提供零依赖的单页监控前端。
 
+## ★ 数字孪生搬运闭环（2026-10-27 新增）
+
+平台侧下发命令 → Sim IPT 里的 IRB 2600 **真的走过去抓取物料** → 回传反馈码。
+
+**→ 落地指引见 [`docs/孪生搬运落地清单.md`](docs/孪生搬运落地清单.md)**
+
+```bat
+scriptsb_start_twin_slave_nocmd.bat    :: 起孪生从站 1502
+scripts_start_backend.bat              :: 起后端
+.venv\Scripts\python.exe scriptsun_pickplace.py   :: 一键闭环
+```
+
+现场脚本：`aiplc_pickplace_v19lite.py`（运行时自动定位坐标）
+后端接口：`POST /api/command`（`pick_place` / `grasp_only` / `release_only` / `go_home`）
+
+---
+
 ## 功能特性
 
 - **工业控制 AI 智能体**：自然语言 → PLC/机器人指令集 → 程序生成 ≤5s，语法校验 ≥95%

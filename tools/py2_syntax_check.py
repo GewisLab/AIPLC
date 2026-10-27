@@ -36,13 +36,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-TARGETS = [
-    ROOT / "docs" / "twin_scripts" / "aiplc_pickplace.py",
-    ROOT / "docs" / "twin_scripts" / "aiplc_pickplace_single.py",
-    ROOT / "docs" / "twin_scripts" / "mbmini.py",
-    ROOT / "docs" / "twin_scripts" / "probe_encoding.py",
-    ROOT / "docs" / "twin_scripts" / "probe_encoding2.py",
-]
+# ★ 探针脚本放在 `probes/` 子目录或主目录都兼容
+_TWIN = ROOT / "docs" / "twin_scripts"
+
+
+def _resolve(name):
+    for d in (_TWIN, _TWIN / "probes"):
+        p = d / name
+        if p.exists():
+            return p
+    return None
+
+
+TARGETS = [q for q in (
+    _resolve(n) for n in (
+        "aiplc_pickplace.py",
+        "aiplc_pickplace_single.py",
+        "aiplc_pickplace_lite.py",
+        "aiplc_pickplace_v19lite.py",
+        "mbmini.py",
+        "probe_encoding.py",
+        "probe_encoding2.py",
+    )) if q]
 
 # Py2 专有语法（Py3 下会直接 SyntaxError）
 # ⚠️ 每条都要求「在代码里」，注释里的不算 ⇒ 用 tokenize 精确判断

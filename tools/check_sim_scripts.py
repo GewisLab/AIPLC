@@ -42,14 +42,29 @@ ROOT = Path(__file__).resolve().parents[1]
 TWIN = ROOT / "docs" / "twin_scripts"
 
 # 默认检查的脚本（要送进 Sim IPT 的）
-DEFAULT_TARGETS = [
-    TWIN / "probe_api.py",
-    TWIN / "probe_coordinates.py",
-    TWIN / "probe_scene.py",
-    TWIN / "aiplc_pickplace.py",
-    TWIN / "aiplc_pickplace_single.py",
-    TWIN / "aiplc_pickplace_lite.py",
+# ★ 探针脚本放在 `probes/` 子目录（explore/probes 分支）或主目录都兼容
+_DEFAULT_LIST = [
+    "aiplc_pickplace.py",
+    "aiplc_pickplace_single.py",
+    "aiplc_pickplace_lite.py",
+    "aiplc_pickplace_v19lite.py",
+    "reset_state.py",
+    "probe_api.py",
+    "probe_coordinates.py",
+    "probe_scene.py",
 ]
+
+
+def _resolve(name):
+    """在主目录或 probes/ 子目录里找脚本，找不到返回 None。"""
+    for d in (TWIN, TWIN / "probes"):
+        p = d / name
+        if p.exists():
+            return p
+    return None
+
+
+DEFAULT_TARGETS = [q for q in (_resolve(n) for n in _DEFAULT_LIST) if q]
 
 # Py3 已移除、IronPython 2.7 里也没有的写法
 PY2_ONLY_BAD = [

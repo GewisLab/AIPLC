@@ -31,10 +31,20 @@ from typing import Any, List
 ROOT = Path(__file__).resolve().parents[2]
 TWIN = ROOT / "docs" / "twin_scripts"
 
-PROBES = [
-    (TWIN / "probe_api.py", "probe_api"),
-    (TWIN / "probe_coordinates.py", "probe_coordinates"),
-]
+# ★ 探针脚本放在 `probes/` 子目录（explore/probes 分支）或主目录都兼容
+def _resolve(name):
+    for d in (TWIN, TWIN / "probes"):
+        p = d / name
+        if p.exists():
+            return p
+    return None
+
+
+PROBES = [q for q in (
+    (_resolve(n), k) for n, k in (
+        ("probe_api.py", "probe_api"),
+        ("probe_coordinates.py", "probe_coordinates"),
+    )) if q[0] is not None]
 
 # 探针的真实输出路径（Sim IPT 里就是这个路径）
 REAL_OUT = {
