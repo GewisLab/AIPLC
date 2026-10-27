@@ -13,7 +13,6 @@
 然后浏览器打开 http://127.0.0.1:8000
 """
 
-import asyncio
 import logging
 import threading
 import time
@@ -1479,8 +1478,17 @@ def _do_pick_place(payload: int = 0,
     th = threading.Thread(target=_run, daemon=True)
     th.start()
     # 给一点时间让命令真正写出去（写命令码+附加值+拉触发位约 1 秒）
-    # 【2026-10-31 rebase 修正】await asyncio.sleep(1.2) → time.sleep(1.2)
-    #   本函数已改为同步（见上方 docstring 的说明）。
+    #
+    # 【2026-10-31 rebase 修正 —— await asyncio.sleep(1.2) → time.sleep(1.2)】
+    #   原本这里是 `await asyncio.sleep(1.2)`，因为本函数是 `async def`。
+    #   但调用方 `/api/command` 是**同步 def**（本 PR 把它从 async 改成 sync，
+    #   因为它会走 Modbus 同步写线圈、异常时要耗满 3 秒 TIMEOUT，
+    #   不能占住事件循环）⇒ 同步函数里 await 是**语法错误**。
+    #
+    #   为什么可以用 time.sleep：
+    #   真正的握手已经在**后台线程**里跑了（`th = threading.Thread(...)`），
+    #   这里等的 1.2 秒只是「给命令写出去的时间」——
+    #   同步端点本来就跑在 FastAPI 的线程池里，sleep 不影响事件循环。
     time.sleep(1.2)
     return {
         "ok": True,
