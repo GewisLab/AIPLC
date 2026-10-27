@@ -100,6 +100,46 @@ def _real_while_true(tree: ast.Module) -> list:
     return hits
 
 
+def _imports_local_modules(src: str, path: Path) -> bool:
+    """
+    这个文件是不是「被 import 的库模块」。
+
+    判据：它 import 了同目录的其它 .py（且那些不是 stdlib / CLR 模块）。
+    ⇒ 库模块**不该有 main()**，也不该在 import 时执行任何东西。
+
+    【为什么需要】
+    2026-10-27 加了 `drive_channel.py`（驱动通道适配层，被 probe_bus.py import），
+    检查器把它判成「缺少 def main()」⇒ 误报。
+    ⇒ 库模块必须豁免，否则真问题会被噪音淹没。
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return False
+    stdlib = {
+        'clr', 'System', 'os', 'sys', 'time', 'math', 'struct', 'socket',
+        'json', 're', 'io', 'traceback', 'threading', 'ctypes', 'logging',
+        'datetime', 'tempfile', 'subprocess', 'shutil', 'glob', 'types',
+        'collections', 'abc', 'copy', 'random', 'string', 'ast', 'enum',
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                name = a.name.split('.')[0]
+                if name in stdlib:
+                    continue
+                if (path.parent / (name + '.py')).exists():
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                name = node.module.split('.')[0]
+                if name in stdlib:
+                    continue
+                if (path.parent / (name + '.py')).exists():
+                    return True
+    return False
+
+
 def check_file(path: Path) -> list:
     """返回问题列表 [(级别, 说明, 行号或None)]。"""
     problems = []
