@@ -246,6 +246,90 @@ IRB 2600-12/1.85
   - `Conveyor_2` 世界坐标 = (133.34, -1320.45, 0.00)
   - `Cuboid_1` 相对 `工作台` = (-1321.02, 1354.02, 0.00)
 
+### ★★★ 探针4 实测契约（2026-10-27，**权威，以此为准**）
+
+探针4 `probe_api.py` 一次问清 7 件事，结果如下。
+
+#### Q1：`rj` 全局对象 —— **不存在**
+```
+globals() 里有 rj : False
+builtins 里有 rj   : False
+当前脚本全局里的非本地名: ['WeakParentAction']
+```
+⇒ **官方 `PickPlaceForm.py` / `settcpposition.py` 那条路彻底走不通**
+（官方脚本全靠 `rj.simcSetIKObjectMatrix` / `rj.simcGetJointsPosition`，
+且每个都 `import HedraSim`，而**本机没有 `HedraSim.dll`**）。
+⇒ **唯一可用通道 = `Lab3dCore.Common` / `Lab3dCore.Lab3dPart.PartUtility.RobotUtil`**
+
+#### Q4：RobotUtil 的 TCP 目标 = **16 元素 4x4 矩阵展开**
+```
+GetTcpTargetFromJointsValue → [0,0,-1, 0,0.309,0.951, 0,0.951,-0.309,
+                               0,0,0, 979.588, -318.287, 1460.000, 1.0]
+```
+| 位置 | 内容 |
+|---|---|
+| `[0..11]` | 旋转部分 |
+| `[12][13][14]` | **平移** |
+| `[15]` | 1.0 |
+
+⇒ **单位 = 毫米**（Z=1460.000，臂展 1.85m）
+⇒ **坐标系 = 基座系**（与 `GetTcpDragFrame(mgr,'Tool_1',Base_1)` **完全相等**）
+
+其它：
+| API | 值 | 含义 |
+|---|---|---|
+| `GetConfig(mgr)` | 8 | `GetTcpTarget` 文档说「临时设置配置值为 8」 |
+| `GetCurentToolIndex(mgr)` | 0 | 当前工具索引 |
+| `GetCurentBaseIndex(mgr)` | 0 | 当前基座索引 |
+| `GetCurrentBase(mgr)` | `Base_1` | 当前基座坐标系 |
+| `GetCurrentTool(mgr)` | `Tool_1` | **当前工具坐标系 = 抓取挂载点** |
+| `GetToolToFlangePos(mgr,'Tool_1')` | **单位矩阵** | ⇒ Tool_1 与法兰**重合** |
+
+#### Q5b：Common 拖拽帧
+```
+GetTcpDragFrame(mgr,"Tool_1",None)   = [663.188, -318.287, 1460.000]  ← 世界系
+GetTcpDragFrame(mgr,"Tool_1",Base_1) = [979.588, -318.287, 1460.000]  ← 基座系
+GetCurrentToolRelFrame(mgr)          = Base_1                          ← 基座系
+```
+
+#### Q5c：`CalFromDragFrame` 的重载
+```
+Double[] CalFromDragFrame(Double[] dragframet16, Double[] partindragframet16)
+Double[] CalFromDragFrame(Double[] dragframet16, Part part, Part relframe, Part _relativepart)
+```
+⚠️ 第二参要 **Part**（机器人 part），**不是 RobotManager** —— 传错会报
+`TypeError: expected Part, got RobotManager`。
+
+#### Q6：`Joint` part **没有任何关节角字段**
+反射结果里只有 `IsDragJoint / Locked / Visible / Wrapped / Geodata /
+NameSet / ActionList / Model / Parent / PartName / PartType` 等，
+**没有** `jointValue` / `Value` / `JointValue`。
+⇒ 读关节角**只能**用 `mgr.GetJointsValue()`。
+
+#### Q7：末端挂载点 —— 场景里**没有**现成法兰
+机器人子树结构：
+```
+IRB 2600-12/1.85
+  ::IRB 2600-12/1.85_1 → ::Axis1 → ::Axis1_1, ::Axis2, ::ShowProfile
+  ::Root, ::Base → ::Base_1 ~ ::Base_16
+```
+⚠️ **没有 Flange、没有 TCP、没有 Tool_\*** 节点。
+⇒ **唯一正确的抓取挂载点 = `RobotUtil.GetCurrentTool(mgr)` 返回的 `Tool_1`**
+（与法兰重合，物理正确）。
+
+⚠️⚠️ **`FindPartByName` 只认全路径名**：
+```
+FindPartByName('Tool_1')                    → None
+FindPartByName('Base_1')                    → None
+FindPartByName('IRB 2600-12/1.85::Base_1')  → ✅
+```
+⇒ 拿坐标系 part **必须**用 `GetCurrentTool` / `GetCurrentBase` /
+`GetCurrentToolRelFrame`，不要用 `FindPartByName`。
+
+⚠️ **工件 `Cuboid_1` 的原父节点是 `None`**（不是「工作台」）
+⇒ 放下时挂回 None = 扔回场景根，位置会乱
+⇒ **落点应该用工位 `工作台`**。
+
 ### ★★ 坐标系真相（探针 3 算术验证，非推测）
 
 | 调用 | 平移 (mm) | 含义 |
