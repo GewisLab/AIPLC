@@ -37,6 +37,8 @@ import threading
 import time
 from typing import Optional
 
+from backend.app.services.result_store import ResultStore
+
 logger = logging.getLogger(__name__)
 
 
@@ -709,7 +711,13 @@ class KnowledgeBase:
         self._llm_count = 0     # 成功调用大模型的次数
 
         # 异步 AI 答案暂存，供前端轮询取回
-        self._last_ai: dict | None = None
+        #
+        # 【2026-10-27 改造：单槽位 → 多槽位】
+        # 原来只有一个 self._last_ai，新问题会覆盖旧问题的结果：
+        # 前端问 A（生成中）→ 又问 B → B 写进槽位 → A 的结果永久丢失。
+        # 现在用 ResultStore：每次请求分配独立 job_id，结果互不干扰。
+        # 详见 backend/app/services/result_store.py 的模块说明。
+        self._ai_store = ResultStore(ttl=60.0, max_slots=32)
         self._ai_lock = threading.Lock()
         # 信号量：最多 1 个 AI 任务并发，避免打爆 API
         self._ai_semaphore = threading.Semaphore(1)
@@ -843,6 +851,7 @@ class KnowledgeBase:
               "source": keyword（立即返回）/ llm（异步补上后轮询可得）
               "cost_ms": 检索耗时
               "ai_pending": bool，AI 是否仍在后台生成
+              "ai_job_id": str，本次 AI 任务的 ID（前端拿它轮询）
             }
         """
         t0 = time.perf_counter()
@@ -908,12 +917,26 @@ class KnowledgeBase:
 
         # ---- 第三步：AI 异步补充，不阻塞当前响应 ----
         if use_llm:
-            result["ai_pending"] = True
-            self._spawn_ai_task(question, refs)
+            # 先分配 job_id 再起后台线程：
+            # 前端拿 job_id 轮询，拿到的一定是**自己这次**的结果，
+            # 不会被后来的问题覆盖，也不会串到别的问题上。
+            job_id = self._ai_store.allocate(question)
+            started = self._spawn_ai_task(job_id, question, refs)
+            # started=False 表示信号量没抢到（已有 AI 任务在跑）——
+            # 此时**不能**告诉前端「正在生成」，否则前端会白等
+            # （job_id 分配了但永远不会有结果，直到 TTL 过期）。
+            # 明确说「本次没有 AI 任务」，前端才知道不用等。
+            result["ai_pending"] = started
+            result["ai_job_id"] = job_id if started else None
+            result["ai_skipped"] = not started
+        else:
+            result["ai_job_id"] = None
+            result["ai_skipped"] = False
 
         return result
 
-    def _spawn_ai_task(self, question: str, refs: list[dict]) -> None:
+    def _spawn_ai_task(self, job_id: str, question: str,
+                       refs: list[dict]) -> bool:
         """
         在后台线程里生成 AI 答案。
 
@@ -925,12 +948,16 @@ class KnowledgeBase:
         【并发保护】实测连续 5 个提问会让 5 个线程同时打 API，
         全部超时失败。所以用信号量限制最多 1 个在跑，
         多的直接放弃 AI 任务（反正知识库答案已经返回了）。
+
+        返回：
+            bool —— True 表示任务已启动；False 表示没抢到许可、
+            任务未启动（调用方据此告诉前端「不用等」）。
         """
         # 拿不到许可就放弃 AI 生成，不排队——排队没意义，
         # 用户早就拿到答案了，AI 只是锦上添花
         if not self._ai_semaphore.acquire(blocking=False):
             logger.debug("AI 生成任务忙，本次跳过")
-            return
+            return False
 
         def worker():
             try:
@@ -942,14 +969,17 @@ class KnowledgeBase:
                     return
                 if ok and text:
                     self._llm_count += 1
-                    self._last_ai = {
+                    # 写入**自己那个** job_id 的槽位 —— 不再覆盖全局单槽位，
+                    # 所以并发提问时各自的 AI 结果都能被各自取回。
+                    self._ai_store.put(job_id, {
                         "question": question,
                         "answer": text,
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
                         "ts": time.time(),
-                    }
-                    logger.info("AI 答案已就绪，耗时 %.0fms",
-                                (time.perf_counter() - t0) * 1000)
+                        "job_id": job_id,
+                    })
+                    logger.info("AI 答案已就绪，job=%s，耗时 %.0fms",
+                                job_id, (time.perf_counter() - t0) * 1000)
                 else:
                     logger.warning("AI 问答失败，保留知识库答案")
             finally:
@@ -958,20 +988,39 @@ class KnowledgeBase:
 
         t = threading.Thread(target=worker, daemon=True, name="kb-ai")
         t.start()
+        return True
 
-    def get_ai_result(self, question: str) -> dict:
+    def get_ai_result(self, question: str = "", job_id: str = "") -> dict:
         """
         取异步生成的 AI 答案。
 
-        前端轮询这个接口拿AI 润色后的答案。
-        同一个问题只返回一次，避免重复覆盖。
+        前端轮询这个接口拿 AI 润色后的答案。
+
+        【两种查询方式】
+          · job_id —— **推荐**。前端从 /api/knowledge/ask 响应里拿到的
+            ai_job_id，拿到的一定是自己那次请求的结果，
+            不会与其他问题串味，也不会被后来的问题覆盖。
+          · question —— 向后兼容旧版前端（GET ?q=问题原文）。
+            同一段原文有多个任务时，返回**最新完成**的那个。
+
+        两种都查不到时返回 {"ready": False}，前端继续轮询即可。
         """
-        with self._ai_lock:
-            last = self._last_ai
-            # 问题不匹配说明是新问题，AI 还没好
-            if not last or last["question"] != question:
-                return {"ready": False}
-            return {"ready": True, **last}
+        if job_id:
+            got = self._ai_store.get(job_id)
+            if got is not None:
+                return got
+            # job_id 不存在有两种可能：还在生成中 / 已过期。
+            # 区分一下，前端才能决定是继续等还是放弃。
+            if self._ai_store.is_pending(job_id):
+                return {"ready": False, "pending": True}
+            return {"ready": False, "expired": True}
+
+        if question:
+            got = self._ai_store.query_by_text(question)
+            if got is not None:
+                return got
+
+        return {"ready": False}
 
     def _call_llm(self, question: str, refs: list[dict]) -> tuple:
         """

@@ -612,8 +612,19 @@ curl "http://127.0.0.1:8000/api/history?hours=24&limit=3000"
 #### `GET /api/knowledge/stats`
 条目数、分类分布、提问次数、命中率。
 
-#### `GET /api/knowledge/ai-result?q=<原问题>`
+#### `GET /api/knowledge/ai-result?job_id=<任务ID>`
 轮询取回后台 AI 润色答案。未就绪时 `{"ready":false,...}`。
+
+> **推荐用 `job_id` 轮询**（2026-10-27 起）。
+> `POST /api/knowledge/ask` 的响应里带 `ai_job_id`，
+> 拿它轮询拿到的一定是**自己那次请求**的结果 ——
+> 不会被后来的提问覆盖，也不会串到别的问题上。
+>
+> `?q=<原问题>` 仍然支持（向后兼容旧版前端），
+> 同一段原文有多个任务时返回**最新完成**的那个。
+
+`ai_pending=false` 表示本次**没有**排上 AI 任务（已有任务在跑），
+此时不应再轮询；`ai_pending=true` 时用 `ai_job_id` 轮询。
 
 #### `GET /api/kinematics/models`
 全部已登记机器人型号的运动学约束。
@@ -840,7 +851,8 @@ curl -X POST http://127.0.0.1:8000/api/agent/run \
 
 > ⚠️ **实测 `cost_ms` 为 0.07~2.8ms**，远优于官方 5 秒要求。
 > 原因是 `use_llm="auto"` 时 LLM 走后台异步，不计入 `cost_ms`。
-> AI 增强结果用 `GET /api/agent/parse-result?q=<text>` 轮询。
+> AI 增强结果用 `GET /api/agent/parse-result?job_id=<parse_job_id>` 轮询
+> （2026-10-27 起推荐；`?q=<text>` 仍向后兼容）。
 
 #### `POST /api/agent/parse` —— 仅解析意图
 响应为 `parsed` 对象 + `source` + `ai_pending`。`use_llm="auto"` 时立即返回关键词结果并后台跑 LLM。
@@ -881,12 +893,22 @@ curl -X POST http://127.0.0.1:8000/api/knowledge/ask \
 ```
 ```json
 {"ok":true,"question":"...","answer":"...","steps":["..."],"references":[...],
- "source":"keyword","cost_ms":0.09,"ai_pending":true}
+ "source":"keyword","cost_ms":0.09,"ai_pending":true,"ai_job_id":"a1b2c3d4"}
 ```
 
 > **渐进式增强设计**：同步只做关键词检索（实测 0.09ms）立即返回；
-> GLM-4 润色走后台线程，前端轮询 `GET /api/knowledge/ai-result`。
+> GLM-4 润色走后台线程，前端用 `ai_job_id` 轮询
+> `GET /api/knowledge/ai-result?job_id=<ai_job_id>`。
 > 原因：GLM-4 实测波动 0.4~7.9s，同步等待无法保证 ≤3s 指标。
+>
+> **每个请求有独立的 `ai_job_id`**（2026-10-27 起）——
+> 后端用多槽位暂存后台结果，互不覆盖。
+> 这修掉了一个真实缺陷：原来后端只有一个全局槽位，
+> 连问两次时后一次会覆盖前一次的结果，
+> 前一次的结果永远拿不到（旧版用「问题原文」做 key 也只是绕开症状）。
+>
+> `ai_pending=false` 表示本次没排上 AI 任务（已有任务在跑），
+> 此时 `ai_job_id` 为 `null`、`ai_skipped=true`，前端不必轮询。
 
 #### `POST /api/alarms/reset`
 清空报警历史与计数。返回 `{"ok":true}`。

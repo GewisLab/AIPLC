@@ -53,6 +53,7 @@ from backend.app.services.ladder import (
     _gen_tool_change,
 )
 from backend.app.services.llm_client import llm_client
+from backend.app.services.result_store import ResultStore
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +108,13 @@ class IndustrialAgent:
             "validate_pass": 0,
         }
         # 后台大模型解析暂存，供前端轮询
-        self._last_parse: dict | None = None
+        #
+        # 【2026-10-27 改造：单槽位 → 多槽位】
+        # 原来只有一个 self._last_parse，新问题会覆盖旧问题的解析结果，
+        # 导致前一个任务的轮询永远拿不到结果。
+        # 现在每次请求分配独立 job_id，结果互不干扰。
+        # 详见 backend/app/services/result_store.py 的模块说明。
+        self._parse_store = ResultStore(ttl=60.0, max_slots=32)
         self._ai_lock = threading.Lock()
         self._llm_semaphore = threading.Semaphore(1)
         self._initialized = True
@@ -423,9 +430,20 @@ class IndustrialAgent:
         # use_llm 支持 'auto' / True / False 三种模式
         parsed = self._parse_with_keywords(text)
         source = "keyword"
+        parse_job_id = None
+        ai_pending = False
 
         if use_llm == "auto":
-            self._spawn_parse_task(text)
+            # 先分配 job_id 再起后台线程：前端拿 job_id 轮询，
+            # 拿到的一定是自己那次请求的结果，不会被后来的请求覆盖。
+            parse_job_id = self._parse_store.allocate(text)
+            started = self._spawn_parse_task(parse_job_id, text)
+            # 没抢到信号量（已有解析任务在跑）时**不能**说「正在生成」——
+            # 否则前端会拿着永远不会出结果的 job_id 白等到 TTL 过期。
+            if not started:
+                parse_job_id = None
+            else:
+                ai_pending = True
         elif use_llm is True:
             got = self._parse_with_llm(text)
             if got:
@@ -517,41 +535,71 @@ class IndustrialAgent:
             "cost_ms": round(elapsed_ms, 2),
             "metric_ok": elapsed_ms <= 5000,   # 官方要求 ≤5 秒
             "metric_limit_ms": 5000,
-            "ai_pending": use_llm == "auto",
+            "ai_pending": ai_pending,
+            # 本次后台解析任务的 ID —— 前端拿它轮询 /api/agent/parse-result
+            "parse_job_id": parse_job_id,
         }
 
-    def _spawn_parse_task(self, text: str) -> None:
-        """后台跑大模型解析，信号量限并发。"""
+    def _spawn_parse_task(self, job_id: str, text: str) -> bool:
+        """后台跑大模型解析，信号量限并发。
+
+        返回 True 表示任务已启动；False 表示没抢到许可、任务未启动。
+        """
         if not self._llm_semaphore.acquire(blocking=False):
-            return
+            return False
+
+        # 【时序说明】t0 必须在 worker 定义**之前**赋值。
+        # Python 的闭包捕获的是**变量**不是值，所以即使定义在后面，
+        # worker 真正运行时也能拿到 —— 但那样写代码读起来像未定义变量，
+        # 是典型的可读性陷阱。放在前面就没有这个疑问。
+        t0 = time.perf_counter()
 
         def worker():
             try:
                 got = self._parse_with_llm(text)
                 if got:
-                    with self._ai_lock:
-                        self._last_parse = {
-                            "input": text, "result": got,
-                            "elapsed_ms": round(
-                                (time.perf_counter() - t0) * 1000, 1),
-                            "ts": time.time(),
-                        }
+                    # 写入自己那个 job_id 的槽位，不再覆盖全局单槽位
+                    self._parse_store.put(job_id, {
+                        "input": text, "result": got,
+                        "elapsed_ms": round(
+                            (time.perf_counter() - t0) * 1000, 1),
+                        "ts": time.time(),
+                        "job_id": job_id,
+                    })
             except Exception as e:
                 logger.debug("后台解析异常: %s", e)
             finally:
                 self._llm_semaphore.release()
 
-        t0 = time.perf_counter()
         t = threading.Thread(target=worker, daemon=True, name="agent-llm")
         t.start()
+        return True
 
-    def get_parse_result(self, text: str) -> dict:
-        """取后台大模型解析结果（供前端轮询）。"""
-        with self._ai_lock:
-            last = self._last_parse
-            if not last or last["input"] != text:
-                return {"ready": False}
-            return {"ready": True, **last}
+    def get_parse_result(self, text: str = "", job_id: str = "") -> dict:
+        """
+        取后台大模型解析结果（供前端轮询）。
+
+        【两种查询方式】
+          · job_id —— **推荐**。从 /api/agent/run 响应里拿到的
+            parse_job_id，拿到的一定是自己那次请求的结果。
+          · text —— 向后兼容旧版前端（GET ?q=原文）。
+
+        两种都查不到时返回 {"ready": False}。
+        """
+        if job_id:
+            got = self._parse_store.get(job_id)
+            if got is not None:
+                return got
+            if self._parse_store.is_pending(job_id):
+                return {"ready": False, "pending": True}
+            return {"ready": False, "expired": True}
+
+        if text:
+            got = self._parse_store.query_by_text(text)
+            if got is not None:
+                return got
+
+        return {"ready": False}
 
     def get_capabilities(self) -> dict:
         """返回智能体能力清单，答辩时给评委看。"""
