@@ -253,7 +253,11 @@ def build_dual(lite_text: str, dual_text: str) -> str:
 MUST_MATCH = [
     # ★ 2026-10-27 17:50：候选首项改成「自建插值」了
     #   （ReachJoints 瞬时到位 ⇒ 六步 1 秒 ⇒ 肉眼看不见）
-    ("插值排第一", r"1\) ★ 自建插值"),
+    # ★ 2026-10-27 21:45：候选首项改成「混合轨迹(LIN/PTP)」
+    ("混合轨迹(LIN/PTP)", r"ReachJoints\(LIN 直线\)"),
+    ("有笛卡尔直线实现", r"def move_tcp_lin"),
+    ("有 LIN 轨迹规划", r"def _traj_frames_lin"),
+    ("有 PTP 轨迹规划", r"def _traj_frames_ptp"),
     ("有插值函数", r"def reach_joints_interp"),
     # ★ 2026-10-27 21:30：插值常量改名 TRAJ_*（轨迹优化后）
     ("有插值常量", r"TRAJ_MIN_MOVE_DEG\s*="),

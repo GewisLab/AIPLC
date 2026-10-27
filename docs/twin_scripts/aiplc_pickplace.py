@@ -51,7 +51,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v15-20261027-2135'
+SCRIPT_VERSION = 'v16-20261027-2145'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -113,7 +113,153 @@ SKIP_INTERP_SLEEP = bool(_os_mod.environ.get('AIPLC_SKIP_INTERP_SLEEP'))
 #: （旧的固定 12 帧插值参数已废弃 ⇒ 改用下面的 TRAJ_* 轨迹规划器）
 
 # ══════════════════════════════════════════════════════════════
-#  轨迹规划（内联版 traj_plan.py —— 2026-10-27 21:20 优化）
+#  轨迹规划 v2（内联版 traj_plan_v2.py —— 2026-10-27 21:40）
+#  ★ 笛卡尔直线(LIN) + 关节点到点(PTP) 混合
+# ══════════════════════════════════════════════════════════════
+#:
+#: 【为什么 v1（纯关节空间）会「后仰」—— 用户 21:34 实测反馈】
+#:   v1 在关节空间同步插值：A1 0→-68°、A2 0→+83°、A3 0→-60° 同步推进
+#:   ⇒ 两个转动轴同时大幅旋转 ⇒ TCP 走出**弧线**
+#:   ⇒ 视觉上机械臂先「往后仰」再绕到目标 ⇒ **后仰式运动**
+#:
+#: 【真实工业机器人的标准做法】
+#:   · PTP（点到点）：关节空间插值，TCP 走弧线，**最快** ⇒ 用于大范围转位
+#:   · LIN（直线）：笛卡尔空间插值，TCP 走**直线**，姿态不变
+#:                   ⇒ 用于接近/离开/插入（垂直下降）
+#:   ⇒ 正确做法是**分段混合**，不是全程一个模式。
+
+#: ── 关节空间(PTP)参数 ──
+TRAJ_PTP_MAX_DEG_PER_FRAME = 5.0     # 每帧最大关节变化（度）
+TRAJ_PTP_MIN_FRAMES = 6
+TRAJ_PTP_MAX_FRAMES = 40
+TRAJ_PTP_FRAME_INTERVAL = 0.055       # 每帧间隔（秒）
+
+#: ── 笛卡尔空间(LIN)参数 ──
+TRAJ_LIN_MAX_MM_PER_FRAME = 18.0     # 每帧最大 TCP 直线位移（毫米）
+TRAJ_LIN_MIN_FRAMES = 6
+TRAJ_LIN_MAX_FRAMES = 40
+TRAJ_LIN_FRAME_INTERVAL = 0.055       # 每帧间隔（秒）
+TRAJ_LIN_KEEP_ORIENTATION = True      # LIN 段保持起点姿态（真实机器人行为）
+
+#: ── 何时用 LIN / 何时用 PTP ──
+#: 直线距离小于这个值（毫米）⇒ 用 LIN（笛卡尔直线）
+#: 超过 ⇒ 用 PTP（关节空间，更快，且转位本来就不需要直线）
+TRAJ_LIN_MAX_DIST_MM = 400.0
+
+
+def _traj_smoothstep(t):
+    """S 曲线 s(t)=3t²-2t³：s(0)=0,s(1)=1,s'(0)=s'(1)=0 ⇒ 起步/停止平滑。"""
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _traj_frames_ptp(cur, tgt):
+    """关节空间插值（PTP）：按行程分配时间 + S 曲线。"""
+    nj = min(len(cur), len(tgt))
+    if nj == 0:
+        return []
+    deltas = []
+    for k in range(nj):
+        try:
+            deltas.append(float(tgt[k]) - float(cur[k]))
+        except Exception:
+            deltas.append(0.0)
+    d_max = 0.0
+    for d in deltas:
+        if abs(d) > d_max:
+            d_max = abs(d)
+    if d_max < TRAJ_MIN_MOVE_DEG:
+        return [[float(tgt[k]) for k in range(nj)]]
+
+    n = int(d_max / TRAJ_PTP_MAX_DEG_PER_FRAME) + 1
+    if n < TRAJ_PTP_MIN_FRAMES:
+        n = TRAJ_PTP_MIN_FRAMES
+    if n > TRAJ_PTP_MAX_FRAMES:
+        n = TRAJ_PTP_MAX_FRAMES
+
+    t_arrive = []
+    for d in deltas:
+        ad = abs(d)
+        t_arrive.append((ad / d_max) if d_max > 0 else 1.0)
+        if ad < 1e-9:
+            t_arrive[-1] = 1.0
+
+    frames = []
+    for i in range(1, n + 1):
+        t = float(i) / n
+        frame = []
+        for k in range(nj):
+            ta = t_arrive[k]
+            u = 1.0 if ta <= 1e-9 else min(t / ta, 1.0)
+            u = _traj_smoothstep(u)
+            frame.append(float(cur[k]) + deltas[k] * u)
+        frames.append(frame)
+    return frames
+
+
+def _traj_frames_lin(cur_tcp, tgt_tcp, ik_fn, cur_joints):
+    """
+    笛卡尔直线插值（LIN）—— 每帧在 TCP 空间直线插值后**反解 IK**。
+
+    【姿态】只插值平移(12/13/14)，旋转矩阵保持起点值 ⇒ 纯平移，姿态不变
+           （这正是真实工业机器人 LIN 的行为）
+    【鲁棒】任何一帧 IK 失败 ⇒ 整体退回关节空间 PTP（保证能到位，不卡死）
+    【返回】(frames, mode)  mode ∈ 'LIN' / 'PTP' / 'FAIL'
+    """
+    try:
+        c = [float(x) for x in cur_tcp]
+        t = [float(x) for x in tgt_tcp]
+    except Exception:
+        return [], 'FAIL'
+    try:
+        dx, dy, dz = t[12] - c[12], t[13] - c[13], t[14] - c[14]
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+    except Exception:
+        return [], 'FAIL'
+    if dist < 0.5:
+        return [], 'FAIL'
+
+    n = int(dist / TRAJ_LIN_MAX_MM_PER_FRAME) + 1
+    if n < TRAJ_LIN_MIN_FRAMES:
+        n = TRAJ_LIN_MIN_FRAMES
+    if n > TRAJ_LIN_MAX_FRAMES:
+        n = TRAJ_LIN_MAX_FRAMES
+
+    frames = []
+    for i in range(1, n + 1):
+        frac = _traj_smoothstep(float(i) / n)
+        mid = list(c)
+        for k in range(16):
+            if TRAJ_LIN_KEEP_ORIENTATION and k < 12:
+                mid[k] = c[k]
+            else:
+                mid[k] = c[k] + (t[k] - c[k]) * frac
+        try:
+            j = ik_fn(mid)
+        except Exception:
+            break
+        if not j:
+            break
+        frames.append([float(x) for x in j])
+
+    if not frames:
+        if cur_joints is not None:
+            return _traj_frames_ptp(cur_joints, cur_joints), 'PTP'
+        return [], 'FAIL'
+    try:
+        j_end = ik_fn(t)
+        if j_end:
+            frames[-1] = [float(x) for x in j_end]
+    except Exception:
+        pass
+    return frames, 'LIN'
+
+
+# ══════════════════════════════════════════════════════════════
+#  轨迹规划 v1（内联版 traj_plan.py —— 2026-10-27 21:20 优化）
 # ══════════════════════════════════════════════════════════════
 #: ★ 每帧最大关节变化（度）= 速度上限。
 #:   实测对比：18 度/帧 → 109° 只要 6 帧（0.33 秒）⇒ 一闪而过；
@@ -691,25 +837,70 @@ def _call_with_timeout(mgr, fn, label, timeout_s=20.0, use_thread=False):
 J0_SNAPSHOT = [None]
 
 
+def _exec_frames(mgr, RobotUtil, frames, label, interval, final_j=None):
+    """
+    执行一串关节角帧（逐帧 ReachJoints + sleep）。
+
+    参数
+    ----
+    frames      : 帧列表（每帧是一组关节角）
+    final_j     : 最后一帧要精确落到的关节角（可选，用于消除 IK 误差）
+    interval    : 每帧间隔（秒）
+
+    返回 True 表示全程执行完。
+    """
+    if not frames:
+        return False
+    n = len(frames)
+    for idx in range(n):
+        frame = frames[idx]
+        if idx == n - 1 and final_j is not None:
+            frame = final_j
+        try:
+            RobotUtil.ReachJoints(mgr, mkarr(frame), None)
+        except Exception as e:
+            log('    %s 第 %d/%d 帧 err: %s'
+                % (label, idx + 1, n, str(e).split('\n')[0][:70]))
+            flush_log()
+            # 出错也保证到位
+            try:
+                if final_j is not None:
+                    RobotUtil.ReachJoints(mgr, mkarr(final_j), None)
+                else:
+                    RobotUtil.ReachJoints(mgr, mkarr(frame), None)
+            except Exception:
+                pass
+            return False
+        # ★ 本地回归测试里**跳过 sleep**：
+        #   脚本在 runner 的**子线程**里跑，而主线程在连续读 Modbus，
+        #   主线程几乎不释放 GIL ⇒ 子线程的 time.sleep 等不到 GIL ⇒ 卡死。
+        #   真机里脚本跑在 GUI 线程，没有这个问题 ⇒ 插值正常。
+        if not SKIP_INTERP_SLEEP:
+            time.sleep(interval)
+    flush_log()
+    return True
+
+
 def reach_joints_interp(mgr, RobotUtil, j_target, label):
     """
-    ★ **自建插值**到位：把 `ReachJoints` 拆成 N 帧，逐帧 sleep。
+    ★ 关节空间插值（PTP）到位 —— 把 `ReachJoints` 拆成 N 帧逐帧执行。
 
-    【为什么需要】
+    【为什么需要自建插值】
     `ReachJoints` 瞬时到位（0.2s 返回），六步搬运全程 ≈ 1 秒
-    ⇒ 肉眼几乎看不见 ⇒ 现场像「没反应」（2026-10-27 17:40 实测：
-    用户连点四次【启动】，其实**每次都成功**了，只是太快看不见）。
+    ⇒ 肉眼几乎看不见 ⇒ 现场像「没反应」（17:40 实测：用户连点四次，
+    其实每次都成功了，只是太快看不见）。
 
     【为什么不用官方的 Move*】
     探针14 实测 Move* 系列**全部阻塞** ⇒ 官方动画在脚本里用不了。
-    ⇒ 自己插帧是唯一可行的平滑方案。
 
-    【安全】
-    · 每帧都用 `ReachJoints`（实测不阻塞、不会挂死）
-    · 关节变化 < 1 度 ⇒ 不插值（原地不动，没必要）
-    · 插值途中任何异常 ⇒ 直接跳到终点（保证最终一定到位）
+    【v2 改进（21:40）】
+    · 按行程分配时间（各关节**同时到位**，不再同步等比例）
+    · S 曲线加减速（起步/停止平滑）
+    · 帧数按行程自适应
 
-    返回 True 表示到位。
+    ★ 注意：**纯关节空间插值 ⇒ TCP 走弧线 ⇒ 视觉上「后仰」**。
+      ⇒ 接近/离开这类短距离段应该用**笛卡尔直线(LIN)**，
+        见 `move_tcp_target` 里的混合轨迹逻辑。
     """
     try:
         cur = [float(x) for x in mgr.GetJointsValue()]
@@ -730,46 +921,86 @@ def reach_joints_interp(mgr, RobotUtil, j_target, label):
         except Exception:
             return False
 
-    # ★★【2026-10-27 21:20 轨迹优化】用新规划器生成帧序列
-    #   · 按行程分配时间（各关节同时到位，不再是同步等比例）
-    #   · S 曲线加减速（起步/停止平滑，不是匀速突停）
-    #   · 帧数按行程自适应（109° 走 22 帧，11° 走 6 帧）
-    frames = _traj_frames(cur, j_target)
+    frames = _traj_frames_ptp(cur, j_target)
     n = len(frames)
-    try:
-        dmax = 0.0
-        for k in range(min(len(cur), len(j_target))):
-            dmax = max(dmax, abs(float(j_target[k]) - cur[k]))
-        log('    轨迹: 行程 %.1f° → %d 帧 × %.0f ms ≈ %.2f s'
-            % (dmax, n, TRAJ_FRAME_INTERVAL * 1000, n * TRAJ_FRAME_INTERVAL))
-        flush_log()
-    except Exception:
-        pass
-
-    for i in range(1, n + 1):
-        frame = frames[i - 1]
-        try:
-            RobotUtil.ReachJoints(mgr, mkarr(frame), None)
-        except Exception as e:
-            log('    插值第 %d/%d 帧 err: %s'
-                % (i, n, str(e).split('\n')[0][:70]))
-            flush_log()
-            # 出错也保证到位
-            try:
-                RobotUtil.ReachJoints(mgr, mkarr(j_target), None)
-            except Exception:
-                pass
-            return False
-        # ★ 本地回归测试里**跳过 sleep**：
-        #   脚本在 runner 的**子线程**里跑，而主线程在连续读 Modbus
-        #   （`for _ in range(80): read_holding_registers`），
-        #   主线程几乎不释放 GIL ⇒ 子线程的 `time.sleep` 等不到 GIL ⇒ 卡死。
-        #   真机里脚本跑在 GUI 线程，没有这个问题 ⇒ 插值正常。
-        #   ⇒ 用环境变量让测试环境跳过 sleep（只影响等待，不影响逻辑）。
-        if not SKIP_INTERP_SLEEP:
-            time.sleep(TRAJ_FRAME_INTERVAL)
+    log('    轨迹 PTP: 行程 %.1f° → %d 帧 × %.0f ms ≈ %.2f s'
+        % (max_delta, n, TRAJ_PTP_FRAME_INTERVAL * 1000,
+           n * TRAJ_PTP_FRAME_INTERVAL))
     flush_log()
-    return True
+    return _exec_frames(mgr, RobotUtil, frames, label,
+                         TRAJ_PTP_FRAME_INTERVAL, final_j=list(j_target))
+
+
+def move_tcp_lin(mgr, RobotUtil, target, label):
+    """
+    ★ **笛卡尔直线(LIN)**运动 —— TCP 沿直线走到目标，姿态不变。
+
+    【为什么需要】
+    用户 21:34 实测反馈：v15 出现「后仰式运动」。
+    根因：纯关节空间插值 ⇒ TCP 走弧线（两个转动轴同时大幅旋转）。
+    ⇒ 接近/离开工件这种段，必须用**笛卡尔直线**才自然
+    （真实工业机器人 LIN 指令的行为）。
+
+    【实现】
+    每帧：TCP 平移线性插值（旋转矩阵保持起点值）→ `GetJointsValueFromTcpTarget`
+    反解 IK → ReachJoints。
+
+    【鲁棒】
+    · IK 任一帧失败 ⇒ 退回关节空间 PTP（保证能到位，不卡死）
+    · 末帧强制用目标 TCP 的 IK 结果（消除数值误差）
+
+    返回 True 表示到位。
+    """
+    try:
+        cur_j = [float(x) for x in mgr.GetJointsValue()]
+    except Exception:
+        cur_j = None
+    if cur_j is None:
+        return False
+
+    def ik(tcp16):
+        # ★ 必须传真正的 Array[float]，传 list 会报
+        #   TypeError: expected Array[float], got list（探针16 E 段踩过）
+        return RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(tcp16), None)
+
+    try:
+        cur_tcp = list(RobotUtil.GetTcpTargetFromJointsValue(
+            mgr, mkarr(cur_j), None))
+    except Exception as e:
+        log('    LIN 起点 TCP 读取失败: %s' % str(e).split('\n')[0][:80])
+        flush_log()
+        return False
+
+    frames, mode = _traj_frames_lin(cur_tcp, target, ik, cur_j)
+    if mode == 'FAIL' or not frames:
+        return False
+
+    # 末帧精确落到目标
+    final_j = None
+    try:
+        final_j = [float(x) for x in ik(target)]
+    except Exception:
+        final_j = None
+
+    try:
+        dx = float(target[12]) - float(cur_tcp[12])
+        dy = float(target[13]) - float(cur_tcp[13])
+        dz = float(target[14]) - float(cur_tcp[14])
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+    except Exception:
+        dist = 0.0
+
+    if mode == 'LIN':
+        log('    轨迹 LIN: 直线 %.1f mm → %d 帧 × %.0f ms ≈ %.2f s（姿态不变）'
+            % (dist, len(frames), TRAJ_LIN_FRAME_INTERVAL * 1000,
+               len(frames) * TRAJ_LIN_FRAME_INTERVAL))
+    else:
+        log('    轨迹 PTP（LIN 降级）: %d 帧' % len(frames))
+    flush_log()
+
+    iv = (TRAJ_LIN_FRAME_INTERVAL if mode == 'LIN'
+          else TRAJ_PTP_FRAME_INTERVAL)
+    return _exec_frames(mgr, RobotUtil, frames, label, iv, final_j=final_j)
 
 
 def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
@@ -834,9 +1065,33 @@ def move_tcp_target(mgr, RobotUtil, cal, xyz_mm, label):
     #     Reach* 是直接设定，瞬时完成。）
     cands = []
 
-    # 1) ★ 自建插值（★ 现场演示用：运动有过程，看得见）
+    # 1) ★★ 混合轨迹（2026-10-27 21:40，治「后仰」）
+    #    · 短距离（< TRAJ_LIN_MAX_DIST_MM）⇒ **笛卡尔直线 LIN**
+    #      ⇒ TCP 走直线，姿态不变 ⇒ 视觉自然、无后仰
+    #      （真实工业机器人 LIN 指令的行为）
+    #    · 长距离 ⇒ 关节空间 PTP（更快，且转位本来就不需要走直线）
+    try:
+        cur_j = [float(x) for x in mgr.GetJointsValue()]
+        cur_tcp = list(RobotUtil.GetTcpTargetFromJointsValue(
+            mgr, mkarr(cur_j), None))
+        dx = float(target[12]) - float(cur_tcp[12])
+        dy = float(target[13]) - float(cur_tcp[13])
+        dz = float(target[14]) - float(cur_tcp[14])
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+    except Exception:
+        dist = 1e9
+    if dist <= TRAJ_LIN_MAX_DIST_MM:
+        log('  直线距离 %.1f mm ≤ %.0f mm ⇒ 用 LIN（笛卡尔直线）'
+            % (dist, TRAJ_LIN_MAX_DIST_MM))
+        cands.append(('ReachJoints(LIN 直线)',
+                      lambda: move_tcp_lin(mgr, RobotUtil, target, label)))
+    else:
+        log('  直线距离 %.1f mm > %.0f mm ⇒ 用 PTP（关节空间转位）'
+            % (dist, TRAJ_LIN_MAX_DIST_MM))
+
+    # 1b) 关节空间插值（PTP）—— 始终作为备选
     if j_target is not None:
-        cands.append(('ReachJoints(插值)',
+        cands.append(('ReachJoints(PTP 关节)',
                       lambda: reach_joints_interp(mgr, RobotUtil,
                                                   j_target, label)))
 
