@@ -200,6 +200,37 @@ def check_file(path: Path) -> list:
                                 "放顶层 ⇒ 模块加载就 ImportError ⇒ "
                                 "「点启动完全没反应」", node.lineno))
 
+    # ---- 命令协议自检（2026-10-27 20:55 加）----
+    # ⚠️ 只对**搬运脚本**生效（探针脚本没有命令协议）
+    # ★ 背景：v13 的「重复执行」分支里误留了 `return`，
+    #   ⇒ 第二次点【启动】只打日志就退出 ⇒ 机器人不动。
+    #   ⇒ 这里**机械校验**该分支不含 return，防止再犯。
+    _src = src
+    _is_pick = ('CMD_PICK_PLACE' in _src) and ('HR_CMD_CODE' in _src)
+    _m = re.search(r"elif done_code == code:(.*?)\n    fb_written",
+                   _src, re.S) if _is_pick else None
+    if _m:
+        # ⚠️ 只看**代码行**，注释里提到 return 不算
+        _blk = '\n'.join(ln for ln in _m.group(1).split('\n')
+                          if not ln.strip().startswith('#'))
+        if "return" in _blk:
+            problems.append(
+                ("ERR", "「重复执行」分支里有 `return` ⇒ 第二次点【启动】"
+                        "只打日志不执行 ⇒ 机器人不动（2026-10-27 踩过）", None))
+    elif _is_pick:
+        problems.append(
+            ("ERR", "找不到「重复执行」分支（elif done_code == code）"
+                    "—— 命令协议可能被改坏了", None))
+    # 命令码必须**不清零**（清了就没命令了 ⇒ 只有第一次能执行）
+    if _is_pick and "write_hr(HR_CMD_CODE, 0)" in _src:
+        problems.append(
+            ("ERR", "命令码 HR200 被清零了 ⇒ 执行完就没命令 ⇒ "
+                    "第二次点【启动】空转（v12 的坑，v13 已改用完成码）", None))
+    # 必须有完成码写入
+    if _is_pick and "write_hr(HR_CMD_DONE" not in _src:
+        problems.append(
+            ("ERR", "缺少完成码写入（HR206）⇒ 平台无法知道命令是否已执行", None))
+
     # ---- Py2-only 写法 ----
     for i, line in enumerate(lines, start=1):
         stripped = line.strip()

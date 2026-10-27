@@ -119,7 +119,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v12-20261027-2045'
+SCRIPT_VERSION = 'v14-20261027-2100'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -133,14 +133,21 @@ MODBUS_UNIT = 1
 #:          ⇒ 脚本执行完复位 Coil5 ⇒ **第二次点【启动】必然空转**
 #:          ⇒ 用户问「为什么不是每次点启动都能成功」（2026-10-27 20:27）
 #:
-#:   新协议：**HR200（命令码）本身 = 「有待执行命令」标志**
-#:          · HR200 != 0 ⇒ 有命令要执行（不管 Coil5）
-#:          · 孪生执行完 ⇒ **清掉 HR200**（命令码归零）+ 复位 Coil5
-#:          · 平台想再演示 ⇒ **重新写一次 HR200** 即可
+#:   v12 协议：HR200 不清零 ⇒ 执行完就没命令了 ⇒ 第二次点【启动】仍空转
+#:          （用户实测反馈：「还是只动了一次」，2026-10-27 20:40）
 #:
-#:   ⇒ 每次点【启动】都会执行「最近一次下发的命令」，行为可预期。
-HR_CMD_CODE = 200        # 命令码：!= 0 表示有待执行命令
-HR_CMD_FEEDBACK = 204    # 反馈码：执行完回写命令码（成功）或 0（失败）
+#:   ★★ v13 协议（最终）：**用「完成码」区分新旧命令**
+#:          · HR200（命令码）= 平台写的命令，**永不 clear**
+#:          · HR206（完成码）= 上次**已成功执行**的命令码
+#:          · 判定：`HR200 != HR206` ⇒ 这是**新命令** ⇒ 执行
+#:          · 执行完写 HR206 = HR200（标记已处理）
+#:
+#:   ⇒ **平台写一次命令码，之后每次点【启动】都能重复执行**（演示随便来），
+#:      平台想换命令时改写 HR200 即可。
+#:   ⇒ 反馈码 HR204 单独用，表示本次执行结果。
+HR_CMD_CODE = 200        # 命令码：平台写，**不清**（=「最近一次下发的命令」）
+HR_CMD_FEEDBACK = 204    # 反馈码：本次执行的命令码（成功）或 0（失败）
+HR_CMD_DONE = 206        # 完成码：**上次已成功执行的命令码**
 COIL_CMD_EXECUTING = 5   # 触发位：仅作**状态指示**（平台可读），不再用于判定
 CMD_PICK_PLACE = 4001
 CMD_GO_HOME = 4002
@@ -1255,8 +1262,9 @@ def main():
     log('读取命令通道（单次执行模式）...')
     flush_log()
     try:
-        regs = mb.read_hr(HR_CMD_CODE, 6)
+        regs = mb.read_hr(HR_CMD_CODE, 8)
         code = regs[0]
+        done_code = regs[6] if len(regs) > 6 else 0   # HR206 完成码
         trigger = mb.read_coil(COIL_CMD_EXECUTING)
     except Exception as e:
         log('!! 读命令通道失败: %s' % e)
@@ -1264,32 +1272,42 @@ def main():
         result[0] = 'FAIL read cmd: %s' % e
         return
 
-    log('  命令码 HR%d = %d，触发位 Coil%d = %s'
-        % (HR_CMD_CODE, code, COIL_CMD_EXECUTING, trigger))
+    log('  命令码 HR%d = %d，完成码 HR%d = %d，触发位 Coil%d = %s'
+        % (HR_CMD_CODE, code, HR_CMD_DONE, done_code,
+           COIL_CMD_EXECUTING, trigger))
 
-    # ★★【2026-10-27 20:30 改版】**只看命令码，不看触发位**
-    #   旧：if not trigger or code == 0 ⇒ 空转
-    #      脚本执行完复位 Coil5 ⇒ 第二次点【启动】必然空转（用户反馈的痛点）
-    #   新：命令码非 0 就是「有命令」⇒ 每次点【启动】都能执行
-    #      执行完清掉命令码（见下方），下次平台重新下发即可
+    # ★★【2026-10-27 20:42 v13 协议】**用「完成码」区分新旧命令**
+    #   v12（20:30）：命令码非 0 就执行 + 执行完清零
+    #     ⇒ 执行完就没命令了 ⇒ 第二次点【启动】仍空转
+    #       （用户实测反馈「还是只动了一次」，20:40）
+    #   v13（现在）：**命令码永不 clear**
+    #     · HR200 = 平台写的命令（保留）
+    #     · HR206 = 上次**已成功执行**的命令码
+    #     · 判定：HR200 != HR206 ⇒ 新命令 ⇒ 执行
+    #   ⇒ **平台写一次命令码，之后每次点【启动】都重复执行**
+    #     ⇒ 演示随便来；平台换命令时改写 HR200 即可。
     if code == 0:
         log('')
         log('当前没有待执行命令（命令码=0）')
         log('若要演示搬运：')
         log('  ① 平台侧下发命令（写 HR%d=%d）' % (HR_CMD_CODE, CMD_PICK_PLACE))
         log('  ② 点【启动】')
-        log('')
-        log('场景自检：')
-        log('  工件 %s（IsGrasp=%s）父节点=%s'
-            % (wp.PartName, wp.GetProperty('IsGrasp') if True else '?',
-               orig_parent.PartName if orig_parent is not None else 'None'))
-        log('  末端挂载点 = %s'
-            % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
-        log('  当前关节角 = %s' % fmt(cur))
-        log('  TCP 标定 = %s' % cal.note)
         flush_log()
-        result[0] = 'idle code=%d trigger=%s cal=%s' % (code, trigger, cal.ok)
-        return
+        result[0] = 'idle code=0 cal=%s' % cal.ok
+        return          # ★ 没有命令 ⇒ 退出（不执行搬运）
+    elif done_code == code:
+        # ★ 命令码与完成码相同 ⇒ 这个命令**已经执行过了**
+        #   但用户仍可能想再演示一次 ⇒ **照样执行**（幂等重跑）。
+        #   ⚠️【2026-10-27 20:50 修正】这里**只打标记，不 return**！
+        #      之前误把「场景自检 + return」整段留在 elif 里
+        #      ⇒ 第二次点【启动】只打日志就退出 ⇒ **机器人不动**
+        #      （用户实测反馈「还是只动了一次」的真正原因）
+        log('')
+        log('>>> 命令码 %d 之前已执行过（完成码=HR%d=%d）'
+            '，本次**重复执行**（演示重跑）' % (code, HR_CMD_DONE, done_code))
+        log('    平台要换命令时，改写 HR%d 即可' % HR_CMD_CODE)
+        flush_log()
+        # ★ **不 return** ⇒ 继续往下执行搬运
 
     fb_written = False
     log('')
@@ -1367,15 +1385,16 @@ def main():
             log('  反馈码 <- %d（兜底写入）' % (code if ok else 0))
         except Exception as e:
             log('  反馈码写入失败: %s' % e)
-    # ★★【2026-10-27 20:30 改版】**清掉命令码**（命令已消费）
-    #   新协议下「有没有命令」看 HR200 ⇒ 执行完必须清零，
-    #   否则下次点【启动】会**重复执行**上一次命令。
-    #   （平台想再演示 ⇒ 重新写一次 HR200 即可）
+    # ★★【2026-10-27 20:42 v13 协议】**写完成码，不清命令码**
+    #   · HR200（命令码）**保留** ⇒ 平台只写一次，
+    #     之后每次点【启动】都能重复执行（演示随便来）
+    #   · HR206（完成码）= 本次已执行的命令码
+    #     ⇒ 平台可读它知道「这个命令已经做过」
     try:
-        mb.write_hr(HR_CMD_CODE, 0)
-        log('  命令码已清零（HR%d=0）' % HR_CMD_CODE)
+        mb.write_hr(HR_CMD_DONE, code if ok else 0)
+        log('  完成码 <- HR%d = %d' % (HR_CMD_DONE, code if ok else 0))
     except Exception as e:
-        log('  清命令码失败: %s' % str(e)[:80])
+        log('  写完成码失败: %s' % str(e)[:80])
     # 触发位仅作状态指示，复位无害（平台可据此知道「已处理完」）
     try:
         mb.write_coil(COIL_CMD_EXECUTING, False)

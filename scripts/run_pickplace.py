@@ -40,6 +40,7 @@ HR_CMD_CODE = 200
 HR_CMD_PAYLOAD = 202
 HR_CMD_FEEDBACK = 204
 HR_CMD_DONE = 206
+HR_CMD_DONE = 206
 HR_CMD_COUNT = 210
 COIL_CMD_EXECUTING = 5
 
@@ -93,7 +94,7 @@ def main() -> int:
     trig = cli.read_coils(COIL_CMD_EXECUTING, count=1, device_id=SLAVE_ID).bits[0]
     print("    已就位: HR200=%d  Coil5=%s" % (code, trig))
     print()
-    print("  ★ 现在到 Sim IPT 点【启动】跑 aiplc_pickplace_v11lite.py")
+    print("  ★ 现在到 Sim IPT 点【启动】跑 aiplc_pickplace_v13lite.py")
     print("    （编辑器已打开该文件时直接点即可；")
     print("      若日志里的版本号不是 v9，说明编辑器里是旧内容，")
     print("      关掉窗口重新【文件】->【打开】即可）")
@@ -112,6 +113,8 @@ def main() -> int:
     j0 = read_joints(cli)
     log_pos = 0
     fb = 0
+    last_fb = 0      # 上一次的反馈码（用于检测「又执行了一次」）
+    n_exec = 0       # 本次监控期间执行了几次
     t0 = time.time()
     while time.time() - t0 < 60:
         time.sleep(0.4)
@@ -133,18 +136,24 @@ def main() -> int:
             pass
 
         fb = cli.read_holding_registers(HR_CMD_FEEDBACK, count=1, device_id=SLAVE_ID).registers[0]
+        done = cli.read_holding_registers(HR_CMD_DONE, count=1, device_id=SLAVE_ID).registers[0]
         trig = cli.read_coils(COIL_CMD_EXECUTING, count=1, device_id=SLAVE_ID).bits[0]
-        if fb:
+        if fb and fb != last_fb:
+            last_fb = fb
+            n_exec += 1
             j1 = read_joints(cli)
             d = 0.0
             if j0 and j1:
                 d = max(abs(j1[k] - j0[k]) for k in range(6))
             print()
-            print("  ★★ 收到反馈码 %d" % fb)
-            print("  关节角最大变化 = %.3f 度" % d)
-            print("  触发位已复位 = %s（脚本跑完会自动复位）" % (not trig))
-            cli.close()
-            return 0 if d > 0.05 else 2
+            print("  ★★ 第 %d 次执行：收到反馈码 %d（完成码 HR206=%d）"
+                  % (n_exec, fb, done))
+            print("     关节角最大变化 = %.3f 度" % d)
+            print("     触发位已复位 = %s" % (not trig))
+            print("     ★ 命令码 HR200 保留 ⇒ **再点【启动】还能再执行一次**")
+            j0 = j1
+            fb = 0
+            continue
 
     print()
     print("  (60 秒到，没收到反馈码)")
