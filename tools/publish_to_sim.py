@@ -44,13 +44,13 @@ TARGET = Path(r"D:\机器人大赛\Sim IPT\Sim IPT\PyCommand")
 
 #: 要发布哪些文件：(源文件名, 发布文件名, 期望版本号)
 PUBLISH = [
-    ("aiplc_pickplace.py", "aiplc_pickplace_v18.py", "v18-20261027-2230"),
-    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v18.py",
-     "v18-20261027-2230"),
+    ("aiplc_pickplace.py", "aiplc_pickplace_v19.py", "v19-20261027-2310"),
+    ("aiplc_pickplace_single.py", "aiplc_pickplace_single_v19.py",
+     "v19-20261027-2310"),
     # ★ v11lite：单文件自包含 + 内联 Modbus，**只有 56KB**
     #   （推荐用这个，Sim IPT 编辑器加载最稳）
-    ("aiplc_pickplace_v18lite.py", "aiplc_pickplace_v18lite.py",
-     "v18-20261027-2230"),
+    ("aiplc_pickplace_v19lite.py", "aiplc_pickplace_v19lite.py",
+     "v19-20261027-2310"),
 ]
 
 #: 关键特征（必须在文件里出现）
@@ -63,6 +63,8 @@ REQUIRED = [
     "JOINT_VEL_LIMITS_DEG",
     # ★ v18 高度修正（治后仰的决定性修复）
     "TCP_HOME_Z = 1460.0",
+    # ★ v19 运行时定位
+    "def locate_scene_targets",
     "ReachJoints(PTP 关节)",
     "SCRIPT_VERSION",
     "def main(",
@@ -91,6 +93,8 @@ REQUIRED = [
     "JOINT_VEL_LIMITS_DEG",
     # ★ v18 高度修正（治后仰的决定性修复）
     "TCP_HOME_Z = 1460.0",
+    # ★ v19 运行时定位
+    "def locate_scene_targets",
 ]
 
 

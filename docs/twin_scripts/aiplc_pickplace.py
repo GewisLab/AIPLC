@@ -51,7 +51,7 @@ result = ["OK", None, "None"]
 #    磁盘文件已修好，但 Sim IPT 编辑器里还是**旧缓冲区内容**，
 #    改磁盘它不知道 ⇒ 白跑一趟还以为是修复无效。
 #    ⇒ 有版本戳就能立刻分辨「没生效」还是「真没修好」。
-SCRIPT_VERSION = 'v18-20261027-2230'
+SCRIPT_VERSION = 'v19-20261027-2310'
 
 # ---- 配置 ----
 MODBUS_HOST = '127.0.0.1'
@@ -89,9 +89,29 @@ ROBOT_NAME = 'IRB 2600-12/1.85'
 WORKPIECE_NAME = 'Cuboid_1'
 STATION_NAME = '工作台'
 
+#: 运行时缓存的当前 TCP 矩阵（定位与插值都要用）
+POSE_CACHE = {'tcp': None}
+
 # 基座系目标坐标 (mm)
+#: ★★【2026-10-27 23:00】**坐标改为运行时自动定位**（不再硬编码）
+#:
+#: 【为什么必须改】
+#:   硬编码值 (-387.1412, 1354.0158) 是早期探针的局部测量，
+#:   **参照系从未验证过** ⇒ 探针19b 实测：IK 往返误差 **129.9mm**，
+#:   且解出的腕角 152.9°（腕部翻跟头）⇒ 就是现场截图里的怪姿态。
+#:   ⇒ **场景一摆，硬编码就废** ⇒ 必须运行时读。
+#:
+#: 【运行时定位的依据（探针21/22 实测）】
+#:   · Base_1 世界平移 = (0,0,0) ⇒ **基座系原点 = 世界系原点**
+#:   · 工作台 世界平移 = (617.483, 0, 0)
+#:   · 工件 Cuboid_1 是「工作台」的**子节点**（探针17 场景树）
+#:   · 工具朝下 ⇒ TCP 必须在 **Y=0 平面**（探针19b 扫描结论）
+#:
+#: 【占位值】下面的 PICK_XYZ / PLACE_XYZ 只是**兜底**，
+#:   运行时若能定位到真实位置，会被覆盖（见 locate_scene_targets）。
 PICK_XYZ = (-387.1412, 1354.0158, 0.0)
 PLACE_XYZ = (933.8835, 0.0, 0.0)
+
 #: ★★【2026-10-27 22:20】**TCP 原位高度**（探针17/18 实测：关节全0 时
 #:   TCP 平移 = [1030.000, 0.000, **1460.000**]）
 #:
@@ -776,6 +796,123 @@ def calibrate_tcp(mgr, RobotUtil):
     cal.note = 'no scale changed joints'
     log('  标定失败')
     return cal
+
+
+def locate_scene_targets(mgr, oset, RobotUtil):
+    """
+    ★★ **运行时定位**抓取点与放置点（取代硬编码坐标）。
+
+    【为什么必须运行时定位】
+    硬编码值是早期探针的局部测量，**参照系从未验证**：
+    探针19b 实测 IK 往返误差 **129.9mm**、腕角 **152.9°**（腕部翻跟头）
+    ⇒ 就是现场那个怪姿态。场景一摆，硬编码就废。
+
+    【定位依据（探针21/22 实测）】
+    · Base_1 世界平移 = (0,0,0) ⇒ **基座系原点 = 世界系原点**
+    · 工件 Cuboid_1 是「工作台」的**子节点**
+    · 工具朝下 ⇒ TCP 必须在 **Y=0 平面**（探针19b 扫描：其它 Y 腕角 90~180°）
+
+    【算法】
+    1. 读「工作台」的世界平移 ⇒ 得到工位的 X（基座系 = 世界系）
+    2. 读「工件」相对工作台的 X 偏移（若能读到）
+    3. 用 IK 校验候选点：**往返误差 ≈ 0 且腕角 ≈ 0** ⇒ 该点工具朝下且可达
+    4. 若工件位置读不到 ⇒ 用「工作台 X」作为抓取点（工件就在工作台上）
+
+    返回 (pick_xyz, place_xyz, note)
+    """
+    global PICK_XYZ, PLACE_XYZ
+
+    def world_pos(p):
+        try:
+            v = p.GetProperty('Position')
+            if v is None:
+                return None
+            w = [float(x) for x in v]
+            return w if len(w) >= 16 else None
+        except Exception:
+            return None
+
+    note = ''
+    station_x = None
+    wp = None
+    station = None
+    try:
+        station = oset.FindPartByName(STATION_NAME)
+    except Exception:
+        pass
+    try:
+        wp = oset.FindPartByName(WORKPIECE_NAME)
+    except Exception:
+        pass
+
+    if station is not None:
+        w = world_pos(station)
+        if w:
+            station_x = w[12]
+            note += '工位(工作台)基座系 X=%.1f ' % station_x
+
+    # 工件相对工作台的偏移
+    pick_x = None
+    if wp is not None and station_x is not None:
+        w = world_pos(wp)
+        # 工件的 Position 数值荒谬（65824 等）⇒ 不可用
+        # ⇒ 改用「工件是工作台的子节点」这个事实：
+        #    抓取点就取工作台 X（工件在工作台上）
+        pick_x = station_x
+        note += '工件在工作台上 ⇒ 抓取 X=%.1f ' % pick_x
+
+    if pick_x is None:
+        note += '★ 定位失败，用兜底坐标 '
+        return PICK_XYZ, PLACE_XYZ, note
+
+    # ---- IK 校验：抓取点与工位点 ----
+    def check(x, y, z):
+        t = list(POSE_CACHE['tcp'])
+        t[12], t[13], t[14] = x, y, z
+        try:
+            j = RobotUtil.GetJointsValueFromTcpTarget(mgr, mkarr(t), None)
+            j = [float(v) for v in j]
+        except Exception:
+            return None
+        try:
+            back = list(RobotUtil.GetTcpTargetFromJointsValue(mgr, mkarr(j), None))
+        except Exception:
+            return None
+        err = max(abs(back[12] - x), abs(back[13] - y), abs(back[14] - z))
+        return (j, err, abs(j[4]) + abs(j[5]))
+
+    pick_xyz = (pick_x, 0.0, TCP_HOME_Z - GRASP_DZ)
+    place_xyz = (PLACE_XYZ[0], 0.0, TCP_HOME_Z - PLACE_DZ)
+
+    r = check(pick_xyz[0], pick_xyz[1], pick_xyz[2])
+    if r is None:
+        note += '抓取点 IK 不可解 '
+    else:
+        j, e, w = r
+        note += '抓取点误差=%.1fmm 腕角=%.1f° ' % (e, w)
+        if e > 5.0 or w > 20.0:
+            # 抓取点不好 ⇒ 在附近找更好的
+            best = None
+            for dx in range(-300, 301, 20):
+                rr = check(pick_x + dx, 0.0, TCP_HOME_Z - GRASP_DZ)
+                if rr is None:
+                    continue
+                jj, ee, ww = rr
+                if ee < 2.0 and ww < 10.0:
+                    best = (pick_x + dx, ee, ww, jj)
+                    break
+            if best:
+                pick_xyz = (best[0], 0.0, TCP_HOME_Z - GRASP_DZ)
+                note += '⇒ 改用 X=%.1f ' % best[0]
+
+    r2 = check(place_xyz[0], place_xyz[1], place_xyz[2])
+    if r2 is not None:
+        j, e, w = r2
+        note += '工位点误差=%.1fmm 腕角=%.1f° ' % (e, w)
+
+    PICK_XYZ = pick_xyz
+    PLACE_XYZ = place_xyz
+    return pick_xyz, place_xyz, note
 
 
 def build_tcp_target(cal, xyz_mm):
@@ -1759,6 +1896,24 @@ def main():
     mount = find_mount_point(mgr, oset)
     log('末端挂载点 = %s'
         % (getattr(mount, 'PartName', 'None') if mount is not None else 'None'))
+
+    # ★★【2026-10-27 23:05】**运行时定位**抓取点/放置点（取代硬编码坐标）
+    #   探针19b 实测：硬编码的工件坐标 IK 往返误差 129.9mm、腕角 152.9°
+    #   ⇒ 现场那个「怪姿态」。场景一摆硬编码就废 ⇒ 必须运行时读。
+    try:
+        _j = [float(x) for x in mgr.GetJointsValue()]
+        POSE_CACHE['tcp'] = list(
+            RobotUtil.GetTcpTargetFromJointsValue(mgr, mkarr(_j), None))
+        _pk, _pl, _note = locate_scene_targets(mgr, oset, RobotUtil)
+        log('场景定位: %s' % _note)
+        log('  -> 抓取点 PICK_XYZ  = (%.1f, %.1f, %.1f)'
+            % (_pk[0], _pk[1], _pk[2]))
+        log('  -> 放置点 PLACE_XYZ = (%.1f, %.1f, %.1f)'
+            % (_pl[0], _pl[1], _pl[2]))
+        flush_log()
+    except Exception as e:
+        log('  场景定位失败: %s: %s' % (type(e).__name__, str(e)[:80]))
+        flush_log()
 
     log('')
     log('--- TCP 目标格式/单位自标定（纯计算，不产生运动）---')

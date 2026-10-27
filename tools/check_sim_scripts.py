@@ -233,10 +233,12 @@ def check_file(path: Path) -> list:
                 ("ERR", "抓取/放置高度用了 `%s` ⇒ Z 会算成 30mm（贴地）"
                         "⇒ 机械臂趴下 1400mm ⇒ 视觉上「后仰」。"
                         "应写 `TCP_HOME_Z - GRASP_DZ`" % bad, None))
-    # ★ 只对**搬运脚本**要求 TCP_HOME_Z（探针脚本不需要）
-    if ('TCP_HOME_Z' not in _code_only
-            and ('CMD_PICK_PLACE' in _code_only
-                 or 'PICK_XYZ' in _code_only)):
+    # ★ 只对**搬运脚本**要求 TCP_HOME_Z
+    #   判据用「定义了 PICK_XYZ **且** 有 move_tcp_target」——
+    #   探针脚本里出现 PICK_XYZ 只是文档文字，不该被要求。
+    _is_pick_script = ('PICK_XYZ' in _code_only
+                       and 'def move_tcp_target' in _code_only)
+    if ('TCP_HOME_Z' not in _code_only) and _is_pick_script:
         problems.append(
             ("ERR", "缺少 TCP_HOME_Z（TCP 原位高度 1460mm）", None))
 
