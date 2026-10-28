@@ -44,6 +44,8 @@ review 指出三处问题，这里都改了：
     .venv\\Scripts\\python.exe backend\\tests\\test_concurrency.py
 """
 
+import inspect
+import re
 import sys
 import os
 import io
@@ -298,6 +300,34 @@ def make_client(detector):
     # ——因为本文件用 __new__ 绕过了 __init__，字段必须手工补齐。
     c._latencies_read = deque(maxlen=200)
     c._latencies_write = deque(maxlen=200)
+    # 【2026-10-28 修复 review：延迟统计的专用锁】
+    # 生产代码在 __init__ 里建 `self._lat_lock`，
+    # 本文件用 __new__ 绕过了 __init__ ⇒ 必须手工补齐，
+    # 否则 _record_latency / get_latency_stats 会抛
+    #     AttributeError: 'ModbusDeviceClient' object has no attribute '_lat_lock'
+    # ——崩在用例之外，很难定位。
+    #
+    # 【为什么不用 self._lock】
+    # self._lock 保护 socket I/O（持锁可能耗满 3 秒 TIMEOUT）；
+    # 统计锁只做 append 与快照，微秒级。
+    c._lat_lock = threading.Lock()
+
+    # 【2026-10-28 防回归：自动补齐生产 __init__ 里的所有锁字段】
+    # 上面手工补 `_lat_lock` 是「打补丁」——
+    # 下次生产代码再加一个锁属性，这里又会漏补，又是「整个文件崩掉」。
+    #
+    # 改成**从生产代码的 __init__ 源码里自动提取**所有
+    # `self.xxx = threading.Lock()` / `threading.RLock()` 形式的字段，
+    # 逐个补齐（已存在的跳过）。
+    #
+    # 这样「加一个新锁」不再需要动测试 ——
+    # 生产代码改了 __init__，桩自动跟上。
+    _init_src = inspect.getsource(mc.ModbusDeviceClient.__init__)
+    for _m in re.finditer(
+            r"self\.(\w+)\s*=\s*threading\.(\w+)\(\)", _init_src):
+        _fname, _ctor = _m.group(1), _m.group(2)
+        if not hasattr(c, _fname):
+            setattr(c, _fname, getattr(threading, _ctor)())
     c._profile_store = None
     # 地址表用最简单的：直接给几项
     c._addr_map = {"coils": {"robot_running": 1, "gripper_close": 2},
@@ -463,8 +493,7 @@ def main() -> int:
     # 也就是**测试自己**造了 RLock，
     # 所以哪怕生产代码的 __init__ 回退成普通 Lock，这条照样通过。
     # 必须直接查**生产类**的 __init__ 用的是什么锁。
-    import inspect as _inspect
-    init_src = _inspect.getsource(mc.ModbusDeviceClient.__init__)
+    init_src = inspect.getsource(mc.ModbusDeviceClient.__init__)
     check("生产代码的 __init__ 用的是 RLock（可重入）",
           "RLock()" in init_src,
           "生产 __init__ 里没找到 RLock")
@@ -578,7 +607,6 @@ def main() -> int:
     print("\n--- 场景 5：客户端引用必须在锁内解析（H5 核心）---")
     print("  旧实现传 bound method（self._client.xxx，锁外绑定），")
     print("  切档案时可能用到已关闭的旧客户端。")
-    import inspect
     import re
     src = inspect.getsource(mc.ModbusDeviceClient._timed)
     check("_timed 接收的是方法名而非 bound method",
