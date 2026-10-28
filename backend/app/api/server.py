@@ -1059,9 +1059,36 @@ def storage_stats(fresh: bool = False):
     用法：
         /api/storage/stats              → 缓存值（快，页面用这个）
         /api/storage/stats?fresh=true   → 精确值（慢，答辩取证用这个）
+
+    【2026-10-28 限流 —— review】
+    `?fresh=true` 是**匿名 GET**（鉴权规则按「是否会改变硬件/配置状态」
+    划分，GET 全部开放），而每次 fresh 都做**全表扫描**
+    （实测 168ms @60 万行）⇒ 局域网里任何人都能反复调用，
+    持续在磁盘上制造扫描压力。
+
+    现在加了限流（`FRESH_MIN_INTERVAL`，默认 5 秒）：
+      · 最小间隔内的重复调用 → 返回缓存，不再扫描
+      · 正在扫描中时再来 → 返回缓存（单飞，不排队）
+    答辩现场连问几次「现在多少条」都能拿到精确值，
+    而高频调用被压到每 5 秒最多一次全表扫描。
+
+    返回里的 `stats_scan_ok` 标明统计扫描是否成功 ——
+    数据库故障时它为 False，且 `total_records` 为 null
+    （**不是 0**）：区分「库里真的没数据」与「查不出来」。
     """
     from backend.app.services.storage import storage
-    return storage.get_stats(fresh=fresh)
+    if fresh:
+        # 【2026-10-28 限流 —— review】
+        # 走**限流版**：最小间隔内的重复调用不再触发全表扫描。
+        # 限流放在出口层而不是服务层 —— 因为要防的是
+        # 「局域网匿名调用方反复触发全表扫描」（传输层问题），
+        # 而 `get_stats(fresh=True)` 的语义必须保持「强制重算」。
+        stats, was_fresh = storage.try_fresh_stats()
+        # 明确告诉调用方这次是不是真的重算了 ——
+        # 避免前端/评委把「被限流的缓存值」误读成「精确值」。
+        stats["stats_fresh_applied"] = was_fresh
+        return stats
+    return storage.get_stats(fresh=False)
 
 
 @app.get("/api/trend", summary="历史数据趋势分析")

@@ -110,6 +110,11 @@ def _normalize_limit(limit: Any) -> int:
 # 需要精确值时调 refresh_stats() 强制重算。
 STATS_CACHE_INTERVAL = 30.0
 
+# 【2026-10-28 新增】`?fresh=true` 两次强制重算的最小间隔（秒）。
+# 取 5 秒：答辩现场连问几次「现在多少条」都能得到精确值，
+# 而局域网里的高频调用会被压到每 5 秒最多一次全表扫描。
+FRESH_MIN_INTERVAL = 5.0
+
 # CSV 导出的最大行数，防止一次导出几百万行把内存打爆
 CSV_MAX_ROWS = 100000
 
@@ -207,6 +212,21 @@ class StorageService:
         self._stats_cache: dict = {}
         self._stats_cache_ts = 0.0
         self._stats_cache_lock = threading.Lock()
+
+        # 【2026-10-28 新增】fresh 强制重算的节流状态
+        #
+        # 【为什么需要】`?fresh=true` 是个**匿名 GET**（鉴权规则是
+        # 「按是否会改变硬件/配置状态划分」，GET 全部开放），
+        # 而每次 fresh 都会做**全表扫描**（实测 168ms @60 万行）。
+        # 局域网里任何人都能反复调用 ⇒ 持续在磁盘上制造扫描压力。
+        #
+        # 修法不是禁掉（答辩现场确实需要现查精确值），
+        # 而是**限流**：
+        #   · 最小间隔 FRESH_MIN_INTERVAL 秒内重复调用 → 走缓存
+        #   · 正在扫描中时再来 → 直接返回当前缓存（单飞，不排队）
+        self._fresh_lock = threading.Lock()
+        self._fresh_last_at = 0.0
+        self._fresh_scanning = False
 
         self._ensure_db()
         self._initialized = True
@@ -634,10 +654,29 @@ class StorageService:
         所以正常运行时缓存不会是「永远不更新」的。
         """
         if fresh:
+            # 【2026-10-28 设计修正】
+            # 限流**不在服务层**做 ——
+            # `fresh=True` 的语义就是「强制重算，绕过缓存」，
+            # 把它改成「有时不重算」会破坏这个语义，
+            # 让测试（与答辩现场）拿到的值不可预期。
+            #
+            # 限流放在 **HTTP 出口层**（server.py 的 storage_stats 端点），
+            # 因为要防的是「局域网匿名调用方反复触发全表扫描」，
+            # 那是**传输层**的问题，不是存储服务的语义问题。
             cached = self._refresh_stats_cache()
         else:
             cached = self._get_cached_stats()
-            if not cached:
+            # 【2026-10-28 修复 review：冷缓存兜底永不触发】
+            # 原来判断的是 `if not cached`（字典是否为空）——
+            # 但 _get_cached_stats() 返回的字典**永远非空**
+            #（至少含 "stats_cached_age_s" 键），
+            # 所以这个分支**永远进不去** ⇒ 冷缓存时 get_stats()
+            # 返回的是「只有 stats_cached_age_s 一个键」的残缺字典，
+            # total_records / retention_days / retention_ok 等全是 None。
+            #
+            # 正确的判据是「**缓存有没有被填过**」——
+            # _stats_cache_ts 为 0 就是没填过（初值就是 0.0）。
+            if not self._stats_cache_ts:
                 # 缓存还没被写库线程填过（启动初期），同步算一次
                 cached = self._refresh_stats_cache()
         return {**cached, **self._get_live_stats()}
@@ -689,13 +728,30 @@ class StorageService:
         这里**必须**做全表扫描，是这个方法存在的唯一理由。
         """
         conn = self._connect()
+        scan_ok = True
+        scan_error = ""
         try:
             total = conn.execute(
                 "SELECT COUNT(*) FROM samples").fetchone()[0]
             rng = conn.execute(
                 "SELECT MIN(ts), MAX(ts) FROM samples").fetchone()
-        except sqlite3.Error:
-            total, rng = 0, (None, None)
+        except sqlite3.Error as e:
+            # 【2026-10-28 修复 review：故障被当成「库里 0 条数据」】
+            # 原来这里是 `total, rng = 0, (None, None)` ——
+            # 数据库故障与「库里确实没有数据」被混为一谈，
+            # 而这个结果**还会被缓存 30 秒对外播报**。
+            #
+            # 危害：评委看到 total_records=0、retention_ok=True，
+            # 会以为「一条都没存到」或「存储时长达标」，
+            # 实际是「**查不出来**」—— 两件完全不同的事，
+            # 后者更糟：它让故障看起来像正常数据。
+            #
+            # 修法：故障时**不缓存**，并显式标出「查失败」，
+            # 让调用方能区分「0 条」与「查不出来」。
+            scan_ok = False
+            scan_error = f"{type(e).__name__}: {e}"
+            total, rng = None, (None, None)
+            logger.warning("统计扫描失败（不写入缓存）: %s", scan_error)
         finally:
             conn.close()
 
@@ -745,11 +801,75 @@ class StorageService:
             "alarm_distribution": alarm_dist,
             # 缓存新鲜度，供答辩时判断这个数字是什么时候算的
             "stats_cached_at": time.time(),
+            # 【2026-10-28 新增】扫描是否成功 ——
+            # 让调用方能区分「库里真的是 0 条」与「查不出来」。
+            # 见下面 scan_ok 为 False 时的处理。
+            "stats_scan_ok": scan_ok,
         }
+        if not scan_ok:
+            # 【2026-10-28 修复 review：故障结果不能被缓存 30 秒对外播报】
+            # 扫描失败时**不写缓存** ——
+            # 否则这 30 秒里所有请求都会拿到「total_records=0 /
+            # retention_ok=True」这种**看起来正常**的假数据，
+            # 把一次数据库故障伪装成「库里没数据」。
+            #
+            # 同时也不更新 _stats_cache_ts ——
+            # 保持「缓存未填充」状态，下一次调用会重新尝试扫描，
+            # 故障恢复后自动回到正常。
+            cached["stats_scan_error"] = scan_error
+            logger.warning("统计扫描失败，本次不更新缓存（下次调用会重试）")
+            return dict(cached)
+
         with self._stats_cache_lock:
             self._stats_cache = cached
             self._stats_cache_ts = time.time()
         return dict(cached)
+
+    def try_fresh_stats(self) -> tuple:
+        """尝试做一次强制重算，**带限流**。供 HTTP 出口层使用。
+
+        【为什么要限流】
+        `?fresh=true` 是**匿名 GET**（鉴权规则按「是否会改变硬件/配置状态」
+        划分，GET 全部开放），而每次 fresh 都做**全表扫描**
+        （实测 168ms @60 万行）⇒ 局域网里任何人都能反复调用，
+        持续在磁盘上制造扫描压力。
+
+        【为什么不放在 get_stats(fresh=True) 里】
+        `fresh=True` 的**语义**是「强制重算，绕过缓存」——
+        把它改成「有时不重算」会破坏这个语义，
+        让测试与答辩现场拿到的值不可预期。
+        限流要防的是**传输层**的滥用，不是存储服务的语义 ⇒ 放出口层。
+
+        【限流规则】
+          ① 距上次扫描不足 FRESH_MIN_INTERVAL 秒 → 走缓存
+          ② 已有扫描在跑（单飞）→ 走缓存，不排队
+
+        【为什么不排队】
+        全表扫描要 168ms；排 10 个队就是 1.7 秒 ——
+        调用方拿到的仍是**过期**数据（那是 5 秒前的），
+        却付出了 1.7 秒的等待。不如直接给缓存。
+
+        返回：(stats_dict, was_fresh)
+          was_fresh=True  → 这次真的重算了
+          was_fresh=False → 被限流，返回的是缓存值
+        """
+        now = time.time()
+        with self._fresh_lock:
+            # 规则 ②：单飞 —— 已有扫描在跑就返回缓存
+            if self._fresh_scanning:
+                return self._get_cached_stats(), False
+            # 规则 ①：最小间隔
+            if (self._fresh_last_at
+                    and now - self._fresh_last_at < FRESH_MIN_INTERVAL):
+                return self._get_cached_stats(), False
+            self._fresh_scanning = True
+            self._fresh_last_at = now
+
+        try:
+            return self._refresh_stats_cache(), True
+        finally:
+            with self._fresh_lock:
+                self._fresh_scanning = False
 
     def refresh_stats(self) -> dict:
         """
