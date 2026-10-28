@@ -308,6 +308,270 @@ else:
 
 
 # ============================================================
+# 四、并发快照一致性（2026-10-28 review）
+#
+# 【背景】_record_latency 的 append 发生在 _timed 的 finally 里
+# ——此时 with self._lock 块**已经退出** ⇒ append 实际是**无锁**的；
+# 而 get_latency_stats 在请求线程里遍历这两个 deque 取快照。
+# 两边无同步 ⇒ 快照可能落在一次 append 的中间。
+#
+# 【修法】新增专用的 _lat_lock，append 与快照都用它。
+# （不用 self._lock：它保护 socket I/O，持锁可能耗满 3 秒 TIMEOUT，
+#   用它保护统计会让「读统计」阻塞「设备操作」。）
+# ============================================================
+print("\n--- 四、并发快照一致性 ---")
+
+_lat_cli = ModbusDeviceClient(profile=None)
+
+# --- 4.1 锁存在且是独立的（不是 self._lock）---
+check("延迟统计有专用锁 _lat_lock",
+      hasattr(_lat_cli, "_lat_lock"),
+      "独立于设备操作锁")
+check("_lat_lock 与 self._lock 是两把不同的锁",
+      getattr(_lat_cli, "_lat_lock", None) is not _lat_cli._lock,
+      "统计锁不会阻塞设备 I/O")
+
+# --- 4.2 并发写入 + 并发读快照，统计口径必须自洽 ---
+_stop_lat = threading.Event()
+
+
+def _hammer_lat():
+    """采集线程：不断 _record_latency（走真实路径）。"""
+    while not _stop_lat.is_set():
+        _lat_cli._record_latency(1.0, "read")
+        _lat_cli._record_latency(2.0, "write")
+
+
+_lat_threads = [threading.Thread(target=_hammer_lat, daemon=True)
+                for _ in range(3)]
+for _t in _lat_threads:
+    _t.start()
+
+_bad_count = 0        # read_count + write_count != count
+_bad_group = 0        # 组间矛盾（max < min / 全部max < 读max）
+_iterations = 30000
+for _ in range(_iterations):
+    _st = _lat_cli.get_latency_stats()
+    if _st["read_count"] + _st["write_count"] != _st["count"]:
+        _bad_count += 1
+    if _st["read_max_ms"] < _st["read_min_ms"]:
+        _bad_group += 1
+    if _st["max_ms"] < _st["read_max_ms"]:
+        _bad_group += 1
+
+_stop_lat.set()
+for _t in _lat_threads:
+    _t.join(timeout=5)
+
+check("并发读写时 count 口径自洽（read+write == count）",
+      _bad_count == 0,
+      f"{_iterations} 次调用中不一致 {_bad_count} 次")
+check("并发读写时组间关系不矛盾（max >= min 等）",
+      _bad_group == 0,
+      f"{_iterations} 次调用中矛盾 {_bad_group} 次")
+
+# --- 4.3 两个 deque 的快照必须来自**同一时刻** ---
+#
+# 【为什么这条能真正区分「有无锁」】
+# get_latency_stats 要**分别** list() 两个 deque。
+# 若这两次 list 之间夹进一次 append，两个数就来自不同时刻
+# （例如 read_count + write_count 与 count 对不上）。
+#
+# 【构造方法 —— 把窗口撑到必然命中】
+# 把读桶换成一个「迭代开始前先挂起」的探针：
+#   · 快照线程进入 list(读桶) → 挂起
+#   · 另一个线程在这期间完成一次 _record_latency（走真实路径，会拿锁）
+#   · 放行快照
+#
+# 【有锁时】另一个线程的 _record_latency 要拿 _lat_lock，
+# 而快照正持着锁 ⇒ 它**必须等** ⇒ 快照停在 append 之前 ⇒ 两个桶同刻。
+# 【无锁时】append 立刻完成 ⇒ 读桶拿到新值、写桶还是旧值 ⇒ 不同刻。
+class _GatedDeque:
+    """迭代开始前挂起，等外部放行才继续 —— 用来撑开快照窗口。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def append(self, v):
+        return self._inner.append(v)
+
+    def __iter__(self):
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        return iter(self._inner)
+
+    def __len__(self):
+        return len(self._inner)
+
+
+def _snapshot_append_race(lock_factory=None) -> dict:
+    """跑一次「快照期间能否完成 append」的实验。
+
+    【关键】必须调用**生产的** get_latency_stats()，
+    不能在测试里复制它的快照逻辑 ——
+    复制的话，测试自己持锁就等于替生产代码持了锁，
+    于是「生产代码有没有加锁」根本观察不到差异
+    （我第一版就踩了这个坑：去掉生产代码的锁，断言照样 PASS）。
+
+    lock_factory：用来替换新建客户端的 _lat_lock
+    （传 None = 用生产代码自己的锁；传 _NoOpLock = 模拟「没加锁」）。
+    """
+    cli = ModbusDeviceClient(profile=None)
+    if lock_factory is not None:
+        cli._lat_lock = lock_factory()
+    cli._latencies_read.append(1.0)
+    cli._latencies_write.append(2.0)
+
+    gated = _GatedDeque(cli._latencies_read)
+    cli._latencies_read = gated
+    state = {"read_len": None, "write_len": None}
+
+    def worker():
+        gated.entered.wait(timeout=5.0)
+        # 走**真实路径** —— _record_latency 会拿 _lat_lock
+        cli._record_latency(99.0, "read")
+        gated.release.set()
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+
+    st = cli.get_latency_stats()      # ← 生产的快照路径
+    state["read_len"] = st["read_count"]
+    state["write_len"] = st["write_count"]
+    th.join(timeout=5)
+    return state
+
+
+_r_locked = _snapshot_append_race()
+
+# 无锁对照：**临时把生产代码的快照锁换成空锁**再跑一次 ——
+# 这样对照组走的是**真实的生产路径**（而不是测试里手写的快照逻辑）。
+#
+# 【为什么要这样绕】
+# 我第一版在测试里手写快照逻辑（if locked: with cli._lat_lock: ...），
+# 结果「去掉生产代码的锁」这个注入**抓不住** ——
+# 因为测试自己持着锁，等于替生产代码持了锁，
+# 于是「生产代码加没加锁」根本观察不到差异。
+#
+# 换成「临时把生产代码的锁换成空锁」后，
+# 对照组与生产代码走**完全相同**的代码路径，差异只来自锁本身。
+class _NoOpLock:
+    """什么都不做的锁 —— 模拟「生产代码没加锁」。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_r_unlocked = _snapshot_append_race(lock_factory=_NoOpLock)
+
+check("有锁时：快照期间 append 被挡住（两个桶严格同刻）",
+      _r_locked["read_len"] == _r_locked["write_len"],
+      f"read={_r_locked['read_len']} write={_r_locked['write_len']}")
+check("对照：无锁时两个桶会不同刻（证明判据能区分有无锁）",
+      _r_unlocked["read_len"] != _r_unlocked["write_len"],
+      f"read={_r_unlocked['read_len']} write={_r_unlocked['write_len']}"
+      f"（这正是加锁要消除的情况）")
+
+# --- 4.4 互斥只需一方持锁即可成立 ---
+#
+# 【上一条反向验证的发现】
+# 去掉**快照端**的锁后，断言没被抓住 ——
+# 因为 append 端还有锁，append 依然会等，两桶仍然同刻。
+# **这是逻辑正确的**（互斥只需一方），但说明测试只覆盖了一个方向。
+#
+# 【四种组合的正确期望】
+#   快照有锁 + append 有锁 ⇒ 两桶同刻（生产代码的现状）
+#   快照有锁 + append 无锁 ⇒ 两桶**不同刻**（append 不受任何锁约束）
+#   快照无锁 + append 有锁 ⇒ 两桶同刻（append 自己排队）
+#   快照无锁 + append 无锁 ⇒ 两桶不同刻
+#
+# 下面这条验证「快照有锁 + append 无锁」——
+# 它说明：**光给快照加锁是不够的**，append 端也必须加锁。
+# 这正是生产代码两端都加了锁的原因。
+def _race_snapshot_locked_append_unlocked() -> dict:
+    """快照端持锁、append 端不持锁时的快照结果。"""
+    cli = ModbusDeviceClient(profile=None)
+    cli._latencies_read.append(1.0)
+    cli._latencies_write.append(2.0)
+    gated = _GatedDeque(cli._latencies_read)
+    cli._latencies_read = gated
+
+    def worker():
+        gated.entered.wait(timeout=5.0)
+        # 绕过 append 端的锁（模拟「append 端没加锁」的缺陷）
+        cli._latencies_read._inner.append(99.0)
+        gated.release.set()
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    with cli._lat_lock:            # 快照端持锁
+        rs = list(gated)
+        ws = list(cli._latencies_write)
+    th.join(timeout=5)
+    return {"read_len": len(rs), "write_len": len(ws)}
+
+
+_r_append_unlocked = _race_snapshot_locked_append_unlocked()
+check("只给快照端加锁挡不住无锁 append（故两端都必须加锁）",
+      _r_append_unlocked["read_len"] != _r_append_unlocked["write_len"],
+      f"read={_r_append_unlocked['read_len']} "
+      f"write={_r_append_unlocked['write_len']}"
+      f"（无锁 append 穿过了快照的锁）")
+
+# --- 4.5 快照端也必须有锁（覆盖另一个方向）---
+#
+# 【为什么上一条反向验证没抓住「去掉快照端锁」】
+# 因为 append 端还有锁 ⇒ append 自己会排队 ⇒ 两桶仍然同刻。
+# **这是逻辑正确的**（互斥只需一方），但它说明：
+# 「只去掉快照端的锁」在 append 端有锁时**观察不到差异**。
+#
+# 那怎么验证「快照端必须有锁」？
+# 构造：**append 端有锁、快照端无锁** ——
+# 此时 append 会等锁（它自己排上队），但快照在等锁期间
+# 已经读完了两个桶 ⇒ 两个桶来自不同时刻？
+#
+# 严格地说：append 端有锁时，append 完成后才会释放锁，
+# 而快照端无锁 ⇒ 快照的两次 list 之间的 append **可以插进来**
+# （append 端自己的锁与快照无关）。
+# 所以「快照无锁 + append 有锁」也应当不同刻。
+def _race_snapshot_unlocked_append_locked() -> dict:
+    """快照端不持锁、append 端持锁时的快照结果。"""
+    cli = ModbusDeviceClient(profile=None)
+    cli._latencies_read.append(1.0)
+    cli._latencies_write.append(2.0)
+    gated = _GatedDeque(cli._latencies_read)
+    cli._latencies_read = gated
+
+    def worker():
+        gated.entered.wait(timeout=5.0)
+        # append 端**有锁**（走真实路径），但快照端没锁 ⇒ 插得进来
+        with cli._lat_lock:
+            cli._latencies_read._inner.append(99.0)
+        gated.release.set()
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    # 快照端**不持锁**
+    rs = list(gated)
+    ws = list(cli._latencies_write)
+    th.join(timeout=5)
+    return {"read_len": len(rs), "write_len": len(ws)}
+
+
+_r_snapshot_unlocked = _race_snapshot_unlocked_append_locked()
+check("只给 append 端加锁也挡不住快照期间的写入（故两端都必须加锁）",
+      _r_snapshot_unlocked["read_len"] != _r_snapshot_unlocked["write_len"],
+      f"read={_r_snapshot_unlocked['read_len']} "
+      f"write={_r_snapshot_unlocked['write_len']}"
+      f"（无锁快照在 append 期间读到了两个桶）")
+
+
+# ============================================================
 # 汇总
 # ============================================================
 print()
