@@ -45,6 +45,42 @@ from backend.app.services.command_parser import (
     parse_command,
 )
 
+# 【2026-10-28 修复 review：这段测试必须真的离线】
+# 文件头声明「command_parser **离线**测试」，
+# 但 `parse_command()` 的主路径是 `llm_client.chat(timeout=8.0)` ——
+# **真实发 HTTP 请求给 GLM-4**，并对模型输出做断言。
+#
+# 失败模式：
+#   · 无网络 / 网络卡住 → 每次调用最多等 8 秒超时，
+#     这一段要调 7 次（5 条注入 + 2 条正常）⇒ 最多浪费 56 秒；
+#   · 网络通 → 断言依赖**模型输出**（LLM 可能返回任意 action），
+#     测试变成「看运气」；
+#   · CI 环境无外网 ⇒ 这段测试根本跑不了。
+#
+# 修法：把 `llm_client.chat` 打桩成**立刻失败** ——
+# `parse_command` 于是走**关键词降级路径**（它本来就该走的那条），
+# 整个测试变成真正的离线测试，且行为完全确定。
+#
+# 【为什么不改生产代码】
+# `parse_command` 的「主路径走 LLM、失败降级关键词」是**设计**，
+# 不是缺陷 —— 要测的就是「LLM 不可用时它能正确降级」。
+# 所以打桩的是**外部依赖**，不是被测逻辑。
+from backend.app.services import command_parser as _cp_mod
+
+_orig_chat = _cp_mod.llm_client.chat
+
+
+def _offline_chat(*a, **kw):
+    """离线桩：立刻返回失败，让 parse_command 走关键词降级。
+
+    真实签名：chat(prompt, system, temperature, max_tokens, timeout, fallback)
+    返回 (是否成功, 内容) —— 与 llm_client.chat 一致。
+    """
+    return False, "离线测试桩：不调用大模型"
+
+
+_cp_mod.llm_client.chat = _offline_chat
+
 # 【动作空间有两套，别混】
 #   ACTION_KEYWORDS  设备控制动作（robot_on / robot_off / gripper_*），
 #                    这是 command_parser 与 /api/speak 用的
@@ -147,6 +183,8 @@ check("注入类输入不会抛异常（真实调用，非硬编码 True）",
       f"{len(INJECTION)} 条注入输入全部正常返回")
 
 # --- 2.5 parse_command 的返回结构与具体值 ---
+# 【仍在离线桩下运行】—— 这一段要断言 parse_command 的**降级路径**行为：
+# LLM 不可用时，关键词表仍能给出正确的 action 与 confidence。
 r = parse_command("启动机器人")
 check("parse_command 返回 5 个约定字段",
       all(k in r for k in ("action", "confidence", "reason", "source", "cost_ms")),
@@ -178,6 +216,14 @@ print("\n--- 第 3 项：llm_client 降级链 ---")
 from backend.app.services import llm_client as llm_mod
 
 client = llm_mod.llm_client
+
+# 【恢复真实的 llm_client.chat】
+# 第 3 项要测的**正是** llm_client 本身的降级链 ——
+# 离线桩还挂着的话，这段测的就是「桩返回失败」，
+# 完全测不到真实的降级逻辑（实测 8 项 FAIL）。
+#
+# 所以桩的作用范围严格限定在第 2 项（command_parser 离线测试）。
+_cp_mod.llm_client.chat = _orig_chat
 
 # --- 3.1 get_stats 的字段与实时性 ---
 st = client.get_stats()
