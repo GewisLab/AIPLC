@@ -130,6 +130,20 @@ r3 = kb.ask("伺服报警怎么办", use_llm=True)
 check("异步模式仍立即返回答案",
       r3["cost_ms"] <= 100 and bool(r3["answer"]),
       f"{r3['cost_ms']} ms")
+
+# 【2026-10-28 修复 review：后台任务持有信号量会污染后续用例】
+# 上面这轮 ask(use_llm=True) 启动了**真实 GLM-4 后台任务**，
+# 它会一直持有 `_ai_semaphore` 直到请求结束（实测 6.26 秒）。
+# ⇒ 后续要测「信号量空闲」时拿到的是「其实被占着」的状态，
+# 断言变成时序相关的假绿/假红。
+#
+# 修法：这里把信号量换成一个**全新的空信号量** ——
+# 后台 worker 持有的是旧对象（它已经拿到许可了，不受影响），
+# 而后续用例面对的是一个干净的、确定空闲的信号量。
+# 不依赖任何外部请求的完成时机 ⇒ 测试可重复。
+import threading as _threading
+
+kb._ai_semaphore = _threading.Semaphore(1)   # 全新、确定空闲
 # 【2026-10-27 修正这条断言】
 # 原来写的是 `r3["ai_pending"] is True`。
 # 那条断言依赖「上面连问 5 次的 AI 任务恰好都已结束」这个**时序巧合** ——
@@ -148,12 +162,30 @@ check("异步模式仍立即返回答案",
 # 分两种情况各验一次：
 #   ① 信号量空闲 → 任务能启动 → pending 与 job_id 都为真
 #   ② 信号量占满 → 任务起不来 → pending 与 job_id 都为假（不谎报）
+# 【2026-10-28 修复 review：acquire() 不能无超时阻塞】
+# 原来这里写的是 `kb._ai_semaphore.acquire()`（**无 timeout**）——
+# 而那个信号量可能正被一个**跑真实 GLM-4 HTTP 请求**的 worker 持有
+# （前面那几轮 ask(use_llm=True) 启动了后台任务）。
+#
+# 失败模式：只要那个外部请求变慢或网络卡住，
+# 主线程就**永久阻塞**在 acquire() 上 ——
+# 本文件是 check() 脚本（末尾 sys.exit(1)，没有 pytest 的 per-test 超时），
+# ⇒ 整个套件挂着、CI 永远拿不到退出码。
+# 比原来那条「时序巧合断言失败」更糟。
+#
+# 修法（按评审建议）：临时把信号量换成 **Semaphore(0)** ——
+# 它天生就是「占满」的，不依赖任何真实网络请求的状态，
+# 且 acquire(blocking=False) 立刻失败、绝不阻塞。
+# 用完在 finally 里换回原信号量。
+import threading as _threading
+
 kb._ai_store.clear()
-kb._ai_semaphore.acquire()          # ② 占满
+_orig_sem = kb._ai_semaphore
+kb._ai_semaphore = _threading.Semaphore(0)   # 0 许可 = 永久占满
 try:
     r_busy = kb.ask("伺服报警怎么办", use_llm=True)
 finally:
-    kb._ai_semaphore.release()
+    kb._ai_semaphore = _orig_sem              # 换回原信号量
 
 kb._ai_store.clear()
 r_free = kb.ask("伺服报警怎么办", use_llm=True)
