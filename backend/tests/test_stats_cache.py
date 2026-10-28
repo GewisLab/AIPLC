@@ -24,6 +24,7 @@
 """
 
 import os
+import sqlite3
 import sys
 import time
 
@@ -33,6 +34,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from backend.app.services.storage import (
+    FRESH_MIN_INTERVAL,
     STATS_CACHE_INTERVAL,
     storage,
 )
@@ -300,6 +302,138 @@ check("STATS_CACHE_INTERVAL 在 10~120 秒之间",
 check("刷新间隔明显大于写库周期（避免每轮都做全表扫描）",
       STATS_CACHE_INTERVAL >= 10,
       f"= {STATS_CACHE_INTERVAL}s")
+
+# ============================================================
+# 八、review 修复项：冷缓存兜底 / 扫描失败 / fresh 限流
+# ============================================================
+print("\n--- 八、review 修复项（2026-10-28）---")
+
+# --------------------------------------------------------
+# 8.1 冷缓存兜底：缓存没填过时 get_stats() 必须给出完整字段
+#
+# 【失败模式】原来判据是 `if not cached`（字典是否为空），
+# 但 _get_cached_stats() 返回的字典**永远非空**
+# （至少含 stats_cached_age_s 键）⇒ 那个分支**永远进不去**
+# ⇒ 冷缓存时 get_stats() 返回的是残缺字典，
+#    total_records / retention_days / retention_ok 全是 None。
+#
+# 【为什么这条重要】这是**启动初期**的真实状态 ——
+# 写库线程还没跑到第一次刷新时，页面与 /api/status 拿到的
+# 就是一堆 None，而不是真实值。
+with storage._stats_cache_lock:
+    storage._stats_cache = {}
+    storage._stats_cache_ts = 0.0
+
+_cold = storage.get_stats()
+_required = ("total_records", "oldest_ts", "newest_ts", "retention_days",
+             "actual_span_days", "retention_ok", "alarm_distribution",
+             "stats_cached_age_s")
+_missing = [k for k in _required if k not in _cold]
+check("冷缓存时 get_stats() 返回完整字段（不是残缺字典）",
+      not _missing,
+      f"缺字段：{_missing}" if _missing else
+      f"{len(_required)} 个关键字段齐全")
+check("冷缓存时 total_records 是真实值（不是 None）",
+      isinstance(_cold.get("total_records"), int),
+      f"total_records={_cold.get('total_records')!r}")
+check("冷缓存时 retention_ok 有明确结论（不是 None）",
+      isinstance(_cold.get("retention_ok"), bool),
+      f"retention_ok={_cold.get('retention_ok')!r}")
+
+# --------------------------------------------------------
+# 8.2 扫描失败：不能被当成「库里 0 条数据」，也不能被缓存
+#
+# 【危害】原来 except 分支是 `total, rng = 0, (None, None)` ——
+# 数据库故障与「库里确实没数据」混为一谈，
+# 而这个结果**还会被缓存 30 秒对外播报**。
+# 评委看到 total_records=0、retention_ok=True，
+# 会以为「一条都没存到」或「存储时长达标」——
+# 实际是「查不出来」，后者更糟：它让故障看起来像正常数据。
+_orig_connect = storage._connect
+
+
+class _BadConn:
+    """所有查询都抛异常的连接。"""
+
+    def execute(self, *a, **k):
+        raise sqlite3.OperationalError("模拟的数据库故障")
+
+    def close(self):
+        pass
+
+
+storage._connect = lambda: _BadConn()
+try:
+    _ts_before = storage._stats_cache_ts
+    _fail = storage.get_stats(fresh=True)
+    check("扫描失败时 total_records 是 None（不是 0）",
+          _fail.get("total_records") is None,
+          f"total_records={_fail.get('total_records')!r}")
+    check("扫描失败时 stats_scan_ok=False（能区分「查不出来」）",
+          _fail.get("stats_scan_ok") is False,
+          f"stats_scan_ok={_fail.get('stats_scan_ok')!r}")
+    check("扫描失败时给出错误详情（便于排查）",
+          bool(_fail.get("stats_scan_error")),
+          f"stats_scan_error={str(_fail.get('stats_scan_error'))[:60]!r}")
+    check("扫描失败时不更新缓存（不会把故障播报 30 秒）",
+          storage._stats_cache_ts == _ts_before,
+          f"时间戳 {storage._stats_cache_ts} vs 原 {_ts_before}")
+finally:
+    storage._connect = _orig_connect
+
+# 故障恢复后应自动回到正常（缓存未填 → 下次会重试扫描）
+_recovered = storage.get_stats()
+check("故障恢复后统计自动恢复正常",
+      isinstance(_recovered.get("total_records"), int)
+      and _recovered.get("stats_scan_ok") is not False,
+      f"total_records={_recovered.get('total_records')!r} "
+      f"scan_ok={_recovered.get('stats_scan_ok')!r}")
+
+# --------------------------------------------------------
+# 8.3 fresh 限流：匿名出口不能被反复触发全表扫描
+#
+# 【为什么限流在出口层而不是服务层】
+# `get_stats(fresh=True)` 的语义是「强制重算」——
+# 把它改成「有时不重算」会破坏语义，测试与答辩现场拿到的值不可预期。
+# 限流要防的是「局域网匿名调用方反复触发全表扫描」（传输层问题）。
+_scan_count = {"n": 0}
+_orig_refresh = storage._refresh_stats_cache
+
+
+def _counting_refresh():
+    _scan_count["n"] += 1
+    return _orig_refresh()
+
+
+storage._refresh_stats_cache = _counting_refresh
+try:
+    # 每次限流调用之间只隔 0.05 秒 —— 远小于 FRESH_MIN_INTERVAL
+    for _ in range(8):
+        storage.try_fresh_stats()
+        time.sleep(0.05)
+    check("连续调用 fresh 被限流（只扫 1 次，不是 8 次）",
+          _scan_count["n"] == 1,
+          f"实际扫描 {_scan_count['n']} 次（应为 1）")
+
+    # 间隔超过最小间隔后应允许重新扫描
+    storage._fresh_last_at = time.time() - FRESH_MIN_INTERVAL - 0.1
+    _stats, was_fresh = storage.try_fresh_stats()
+    check("超过最小间隔后允许重新扫描",
+          _scan_count["n"] == 2 and was_fresh is True,
+          f"扫描 {_scan_count['n']} 次，was_fresh={was_fresh}")
+
+    # 被限流时应明确告知调用方「这次不是精确值」
+    storage._fresh_last_at = time.time()
+    _stats2, was_fresh2 = storage.try_fresh_stats()
+    check("被限流时 was_fresh=False（调用方能识别这不是精确值）",
+          was_fresh2 is False,
+          f"was_fresh={was_fresh2}")
+finally:
+    storage._refresh_stats_cache = _orig_refresh
+
+check("FRESH_MIN_INTERVAL 配置合理（1~30 秒）",
+      1 <= FRESH_MIN_INTERVAL <= 30,
+      f"= {FRESH_MIN_INTERVAL}s")
 
 # ============================================================
 print()
