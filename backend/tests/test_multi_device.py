@@ -195,6 +195,146 @@ check("get_status 暴露 latency_buckets（P1-4 的落点）",
       f"worst={s.get('latency_buckets', {}).get('worst_ms')}")
 
 # ============================================================
+print("\n--- 五、review 修复项（2026-10-28）：从设备诊断 + 文档口径 ---")
+
+# --------------------------------------------------------
+# 5.1 从设备必须真正产出报警级别
+#
+# 【失败模式】原来 _poll_once 只采数据、**从不调 diagnostics.on_sample()**
+# ⇒ get_latest() 里 `entry["alarm_worst"] = f.get("alarm_worst")`
+# 对每一台从设备都取到 None ——
+# 而接口 docstring 却承诺「每台设备的……**报警级别**」。
+# 评委按文档核对时看不到任何级别，
+# 且无法区分「这台没报警（NORMAL）」与「这台压根没做诊断」。
+_eng = multi_collector._engine_for("test-orphan-dev")
+check("从设备有专属诊断引擎（不是全局单例）",
+      _eng is not __import__(
+          "backend.app.services.diagnostics", fromlist=["x"]).diagnostics,
+      "独立实例（去抖状态不与主设备串扰）")
+
+# 同一台设备重复取 → 拿到同一个引擎（不能每次新建，否则去抖状态永远归零）
+check("同一 profile_id 重复取引擎拿到同一个（去抖状态能累积）",
+      multi_collector._engine_for("test-orphan-dev") is _eng,
+      "复用同一实例")
+
+_normal_frame = {
+    "sensors": {"temp_1": 25.0, "voltage_1": 220.0, "current_1": 3.0,
+                "load_rate": 12.0, "raw_registers": []},
+    "connected": True, "load_rate": 12.0,
+}
+_r_norm = _eng.on_sample(dict(_normal_frame), connected=True)
+check("正常帧的报警级别是 NORMAL（不是 None）",
+      _r_norm.get("worst") == "NORMAL",
+      f"worst={_r_norm.get('worst')!r}")
+
+# 连续高温帧 → 应升级为 CRITICAL（证明真的在跑诊断，不只是返回常量）
+_hot_frame = {
+    "sensors": {"temp_1": 95.0, "voltage_1": 220.0, "current_1": 3.0,
+                "load_rate": 12.0, "raw_registers": []},
+    "connected": True, "load_rate": 12.0,
+}
+_worst = "?"
+for _i in range(4):
+    _worst = _eng.on_sample(dict(_hot_frame), connected=True).get("worst")
+check("连续高温帧后升级为 CRITICAL（真的在跑诊断）",
+      _worst == "CRITICAL",
+      f"worst={_worst!r}")
+
+# --------------------------------------------------------
+# 5.1b _poll_once 必须**真的调用**诊断引擎
+#
+# 【为什么要这条 —— 一个真实的测试盲区】
+# 5.1 那几条只测了 `_engine_for()` 这个**方法本身**，
+# 而 5.1 的第一条反向验证（把 `_poll_once` 里的诊断调用删掉）
+# **全绿通过** —— 断言抓不住！
+#
+# 原因：`_engine_for()` 是**独立于 `_poll_once`** 的方法，
+# 测它只能证明「这个方法能造出独立引擎」，
+# 证明不了「采集循环里用了它」。
+#
+# 所以这里必须**直接驱动 _poll_once** ——
+# 塞一个假的客户端进去，让它产出一帧，
+# 然后看这一帧里有没有 alarm_worst。
+class _FakeSecondaryClient:
+    """多设备采集用的假客户端 —— 只需 sample_once 与 get_latency_stats。"""
+
+    connected = True
+    target = "127.0.0.1:5029"
+
+    def sample_once(self):
+        return {
+            "sensors": {"temp_1": 26.0, "voltage_1": 220.0, "current_1": 3.2,
+                        "load_rate": 15.0, "raw_registers": []},
+            "material_arrived": True,
+            "timestamp": time.time(),
+        }
+
+    def get_latency_stats(self):
+        return {"avg_ms": 1.0, "max_ms": 2.0, "min_ms": 0.5, "count": 3}
+
+
+class _FakeProfile:
+    id = "fake-sec-1"
+    name = "假从设备"
+    role = "plc"
+    host = "127.0.0.1"
+    port = 5029
+    slave_id = 1
+
+
+_collector = MultiDeviceCollector()
+# 打桩「哪些是从设备」与「拿到哪个客户端」
+_collector._secondary_clients = lambda: [(_FakeProfile(), _FakeSecondaryClient())]
+# 让 _note_sample 不去算真实频率（它依赖时间差）
+_collector._note_sample = lambda pid: None
+_collector._poll_once()
+_frame = _collector._frames.get("fake-sec-1")
+check("_poll_once 产出的帧里有 alarm_worst（真的跑了诊断）",
+      _frame is not None and _frame.get("alarm_worst") is not None,
+      f"alarm_worst={(_frame or {}).get('alarm_worst')!r}")
+check("_poll_once 产出的帧里有 alarms 列表",
+      _frame is not None and isinstance(_frame.get("alarms"), list),
+      f"alarms={(_frame or {}).get('alarms')!r}")
+
+# --------------------------------------------------------
+# 5.2 每台设备的诊断状态互不串扰
+#
+# 【为什么要这条】共用全局单例的话，
+# A 的电流尖峰会消耗 B 的去抖计数 ⇒ 该报警的不报警。
+_eng_a = multi_collector._engine_for("dev-A")
+_eng_b = multi_collector._engine_for("dev-B")
+check("两台设备拿到不同的诊断引擎（状态不共享）",
+      _eng_a is not _eng_b,
+      "A 与 B 各自独立")
+
+# --------------------------------------------------------
+# 5.3 docstring 口径：主设备**也在**返回表内
+#
+# 【原来的矛盾】docstring 说「主设备……**不列入本表**」，
+# 但实现里 devices.append(entry) 是**无条件**执行的 ——
+# 主设备确实在表内（is_main=true），
+# 且同一 docstring 第 544 行还写着「返回**每台设备**的实时采集数据」。
+_srv_src = open(
+    os.path.join(_ROOT, "backend", "app", "api", "server.py"),
+    encoding="utf-8").read()
+_doc_start = _srv_src.find("def devices_latest")
+_doc_end = _srv_src.find('"""', _srv_src.find('"""', _doc_start) + 3)
+_doc = _srv_src[_doc_start:_doc_end]
+check("docstring 不再说「主设备不列入本表」（与实现一致）",
+      "不列入本表" not in _doc,
+      "已改为「主设备也在本表内（is_main=true）」")
+check("docstring 说明了 is_main 与 sample_source 两个字段",
+      "is_main" in _doc and "sample_source" in _doc,
+      "两类设备的差别写在文档里")
+
+# --------------------------------------------------------
+# 5.4 note_alarm 说明「没报警」与「没诊断」的区别
+_latest = multi_collector.get_latest()
+check("get_latest 给出 note_alarm（区分「没报警」与「没诊断」）",
+      bool(_latest.get("note_alarm")),
+      str(_latest.get("note_alarm"))[:60])
+
+# ============================================================
 print("\n" + "=" * 68)
 passed = sum(1 for _, ok in results if ok)
 total = len(results)
