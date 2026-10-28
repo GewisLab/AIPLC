@@ -21,9 +21,9 @@ Agent 能力展示 —— 每一处都要在两套前端里各改一次，迟早
 【代价与补偿：删除回退后必须有自动构建】
 web/dist 是构建产物且在 .gitignore 里 ⇒ 新克隆的仓库没有它。
 原先单文件版就是那个「没有 dist 也能看页面」的兜底，删掉后兜底没了。
-⇒ 补偿：scripts\2_start_backend.bat 在启动后端**之前**检查
+=> 补偿：AIPLC.bat 在启动后端**之前**检查
    dist 是否缺失/过期，缺则自动 npm install + npm run build。
-   双击 AIPLC.bat 的路径也覆盖（它调用 2_start_backend.bat）。
+   双击 AIPLC.bat 的路径也覆盖（同一套构建兜底逻辑）。
    ⇒ 「克隆 → 双击 → 能看页面」这个体验保住了。
 
 【鉴权 token 注入】

@@ -7,7 +7,7 @@
   表3指标  多设备动作时序误差 <=50ms
 
 运行：.venv/Scripts/python.exe backend/tests/test_connection.py
-前置：多从站模拟器已启动（1_start_slave.bat）
+前置：多从站模拟器已启动（双击 AIPLC.bat）
 """
 
 import os

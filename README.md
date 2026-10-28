@@ -80,21 +80,22 @@ scripts\install_env.bat
 ::    不填不影响后端启动与其他全部功能）
 copy .env.example .env
 
-:: 3. 启动从站模拟器（保持黑窗口打开）
-scripts\1_start_slave.bat
+:: 3. ★ 启动（唯一入口）—— 自检 → 502 从站 → 1502 从站 → 后端 + 开页面
+AIPLC.bat
 
-:: 4. 启动后端并自动打开监控页面 http://127.0.0.1:8000
-scripts\2_start_backend.bat
-
-:: 5. 停止全部服务
+:: 4. 停止全部服务
 scripts\stop_all.bat
 ```
 
-命令行方式：
-
-```bash
-python -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000
-```
+> ★ **只有一个启动入口**：`AIPLC.bat`（项目根目录）。
+> 它会先跑三项自检（脚本静态检查 / 探针自测 / 场景校验），
+> 全过才继续启动，避免"点了没反应"这类问题带到答辩现场。
+>
+> 命令行方式：
+>
+> ```bash
+> python -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000
+> ```
 
 > 脚本均通过 `%~dp0..` 动态定位项目根目录，不依赖固定盘符，仓库可放在任意位置。
 
@@ -112,7 +113,7 @@ python -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000
 ## 通信约定
 
 - 协议 Modbus TCP，从站 ID=1
-- 默认端口 `502`（后端网页采集）；孪生联调用 `1502`（`scripts\3_start_twin_slave.bat`）
+- 默认端口 `502`（后端网页采集）；孪生联调用 `1502`（`AIPLC.bat` 会同时起两个）
 - 全项目地址表唯一权威定义：`backend/app/device/config.py`
 
 ## 运行测试

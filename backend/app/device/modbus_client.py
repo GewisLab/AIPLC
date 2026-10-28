@@ -409,7 +409,7 @@ class ModbusDeviceClient:
         else:
             logger.error(
                 "连接失败 %s（设备：%s）—— 请确认："
-                "1) 从站是否已启动（双击 1_start_slave.bat）；"
+                "1) 从站是否已启动（双击 AIPLC.bat）；"
                 "2) IP:端口#站号是否与现场一致；3) 防火墙是否拦截",
                 self._connected_target, self.name)
         return ok

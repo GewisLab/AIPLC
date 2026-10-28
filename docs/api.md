@@ -17,7 +17,7 @@
 | 项 | 值 | 代码依据 |
 | --- | --- | --- |
 | Web 框架 | FastAPI（`app` 对象） | `backend/app/api/server.py:94` |
-| 监听端口 | 8000（由 uvicorn 启动参数指定，非代码固定） | `scripts/2_start_backend.bat` |
+| 监听端口 | 8000（由 uvicorn 启动参数指定，非代码固定） | `AIPLC.bat` |
 | 前端页面 | `GET /` 返回内嵌 HTML | `server.py:1068` |
 | OpenAPI 文档 | `GET /docs`（FastAPI 自带）、`GET /openapi.json` | FastAPI 内置 |
 | 设备协议 | Modbus TCP，平台为主站（master） | `device/config.py:12` |

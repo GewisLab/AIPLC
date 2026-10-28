@@ -1,105 +1,167 @@
 @echo off
-setlocal
+rem   EnableDelayedExpansion is required: the port-check lines are inside
+rem   if-blocks, where %VAR% is expanded BEFORE the block runs (so it would
+rem   always be empty). !VAR! is expanded at execution time.
+rem   2026-10-28: without it the screen showed a literal !PORT_BUSY!.
+setlocal EnableDelayedExpansion
 rem ============================================================
-rem   AIPLC æ¡Œé¢ç«¯å¯åŠ¨å™¨ â€”â€” å”¯ä¸€çš„åŒå‡»å…¥å£
+rem   AIPLC ×ÀÃæ¶ËÆô¶¯Æ÷ ¡ª¡ª Î¨Ò»µÄË«»÷Èë¿Ú
 rem
-rem   ç”¨æ³•ï¼šåŒå‡»æœ¬æ–‡ä»¶å³å¯ï¼Œæ— éœ€å…ˆè·‘å…¶å®ƒè„šæœ¬ã€‚
+rem   ÓÃ·¨£ºË«»÷±¾ÎÄ¼þ¼´¿É£¬ÎÞÐèÏÈÅÜÆäËü½Å±¾¡£
 rem
-rem   å¯åŠ¨é¡ºåºï¼ˆä¸Žå­ªç”Ÿè½¯ä»¶å¯¹æŽ¥çš„æ—¢æœ‰çº¦å®šä¸€è‡´ï¼‰ï¼š
-rem     1. åœ¨ 502 ç«¯å£å¯åŠ¨ Modbus ä»Žç«™ï¼ˆåŽç«¯é»˜è®¤è¿žæŽ¥çš„ç›®æ ‡ï¼‰
-rem     2. åœ¨ 1502 ç«¯å£å¯åŠ¨ Modbus ä»Žç«™ï¼ˆSim IPT è¿žè¿™ä¸ªç«¯å£ï¼‰
-rem     3. å¯åŠ¨åŽç«¯æœåŠ¡ï¼ˆ127.0.0.1:8000ï¼‰å¹¶è‡ªåŠ¨æ‰“å¼€ç›‘æŽ§é¡µé¢
+rem   Æô¶¯Ë³Ðò£¨ÓëÂÏÉúÈí¼þ¶Ô½ÓµÄ¼ÈÓÐÔ¼¶¨Ò»ÖÂ£©£º
+rem     1. ×Ô¼ì£¨½Å±¾¾²Ì¬¼ì²é + Ì½Õë×Ô²â + ³¡¾°Ð£Ñé£©
+rem     2. ÔÚ 502 ¶Ë¿ÚÆô¶¯ Modbus ´ÓÕ¾£¨ºó¶ËÄ¬ÈÏÁ¬½ÓµÄÄ¿±ê£©
+rem     3. ÔÚ 1502 ¶Ë¿ÚÆô¶¯ Modbus ´ÓÕ¾£¨Sim IPT Á¬Õâ¸ö¶Ë¿Ú£©
+rem        ¡ï ÒÑÔ¤ÖÃÃüÁîÂë HR200=4001 -> Sim IPT Àïµã¡¾Æô¶¯¡¿¾ÍÄÜ¶¯
+rem     4. Æô¶¯ºó¶Ë·þÎñ£¨127.0.0.1:8000£©²¢×Ô¶¯´ò¿ª¼à¿ØÒ³Ãæ
 rem
-rem   ä¸ºä»€ä¹ˆèµ·ä¸¤ä¸ªä»Žç«™ï¼š
-rem     502  = åŽç«¯é»˜è®¤æ¿€æ´»çš„è®¾å¤‡æ¡£æ¡ˆï¼ˆPLC æŽ§åˆ¶å•å…ƒ / å·¥ä¸šæœºå™¨äºº /
-rem             ä¼ æ„Ÿå™¨å•å…ƒï¼Œä¸‰å°åŒç«¯å£ä¸åŒä»Žç«™å·ï¼‰
-rem     1502 = Sim IPT å­ªç”Ÿè”è°ƒ
-rem     ä¸¤ä¸ªç«¯å£äº’ä¸å¹²æ‰°ã€å¯åŒæ—¶åœ¨çº¿ï¼Œé¡µé¢ä¸Šå¯ä¸€é”®åˆ‡æ¢ã€‚
-rem     å°‘èµ· 502 é‚£ä¸ªï¼ŒåŽç«¯å¯åŠ¨æ—¶ä¼šè¿žä¸ä¸Šé»˜è®¤è®¾å¤‡ã€‚
+rem   ¡ï ÕâÊÇÈ«ÏîÄ¿**Î¨Ò»µÄÆô¶¯Èë¿Ú**£¨2026-10-28 ¾«¼ò£©£º
+rem     Ô­À´»¹ÓÐ 1_start_slave / 2_start_backend / 3_start_twin_slave /
+rem     3b_start_twin_slave_nocmd / demo_twin_pickplace / demo_closed_loop
+rem     µÈ¶à¸öÈë¿Ú£¬¹¦ÄÜÖØµþ¡¢ÓÃÍ¾²»Ã÷ -> È«²¿²¢Èë±¾ÎÄ¼þ£¬±ÜÃâ²Ù×÷Ô±µã´í¡£
+rem
+rem   ÎªÊ²Ã´ÆðÁ½¸ö´ÓÕ¾£º
+rem     502  = ºó¶ËÄ¬ÈÏ¼¤»îµÄÉè±¸µµ°¸£¨PLC ¿ØÖÆµ¥Ôª / ¹¤Òµ»úÆ÷ÈË /
+rem             ´«¸ÐÆ÷µ¥Ôª£¬ÈýÌ¨Í¬¶Ë¿Ú²»Í¬´ÓÕ¾ºÅ£©
+rem     1502 = Sim IPT ÂÏÉúÁªµ÷
+rem     Á½¸ö¶Ë¿Ú»¥²»¸ÉÈÅ¡¢¿ÉÍ¬Ê±ÔÚÏß£¬Ò³ÃæÉÏ¿ÉÒ»¼üÇÐ»»¡£
+rem     ÉÙÆð 502 ÄÇ¸ö£¬ºó¶ËÆô¶¯Ê±»áÁ¬²»ÉÏÄ¬ÈÏÉè±¸¡£
 rem ============================================================
 cd /d "%~dp0"
 set "ROOT=%CD%"
 
 if not exist "%ROOT%\.venv\Scripts\python.exe" (
-  echo [ERROR] æœªæ‰¾åˆ°è™šæ‹ŸçŽ¯å¢ƒã€‚
-  echo         è¯·å…ˆåŒå‡» scripts\install_env.bat å®‰è£…ä¾èµ–ï¼Œå†è¿è¡Œæœ¬æ–‡ä»¶ã€‚
+  echo [ERROR] Î´ÕÒµ½ÐéÄâ»·¾³¡£
+  echo         ÇëÏÈË«»÷ scripts\install_env.bat °²×°ÒÀÀµ£¬ÔÙÔËÐÐ±¾ÎÄ¼þ¡£
   echo.
   pause
   exit /b 1
 )
 
 echo ============================================================
-echo   AIPLC æ¡Œé¢ç«¯å¯åŠ¨ä¸­
-echo   é¡¹ç›®ç›®å½•: %ROOT%
+echo   AIPLC ×ÀÃæ¶ËÆô¶¯ÖÐ
+echo   ÏîÄ¿Ä¿Â¼: %ROOT%
 echo ============================================================
 echo.
 
 rem ------------------------------------------------------------
-rem   ç«¯å£å ç”¨é¢„æ£€ï¼ˆ2026-10-23 æ–°å¢žï¼‰
+rem   ¶Ë¿ÚÕ¼ÓÃÔ¤¼ì£¨2026-10-23 ÐÂÔö£©
 rem
-rem   ä¸ºä»€ä¹ˆåŠ è¿™ä¸ªï¼šåŽŸå…ˆè¿™ä¸ªè„šæœ¬æ— æ¡ä»¶ start ä»Žç«™ + è·‘ uvicornï¼Œ
-rem   é‡å¤åŒå‡»å°±ä¼šï¼š
-rem     Â· 502/1502 è¶Šå †è¶Šå¤šï¼ˆå®žæµ‹å„å‡ºçŽ° 2 ä¸ªè¿›ç¨‹æŠ¢åŒä¸€ä¸ªç«¯å£ï¼‰
-rem     Â· uvicorn ç»‘å®š 8000 å¤±è´¥ [Errno 10048] ç«‹å³é€€å‡º
-rem     Â· çª—å£ä¸€é—ªå°±æ²¡ï¼Œå±å¹•ä¸Šä»€ä¹ˆéƒ½ä¸ç•™
-rem   é›¶åŸºç¡€æ“ä½œå‘˜å®Œå…¨çœ‹ä¸å‡ºæ˜¯å“ªä¸€æ­¥åäº†ã€‚
+rem   ÎªÊ²Ã´¼ÓÕâ¸ö£ºÔ­ÏÈÕâ¸ö½Å±¾ÎÞÌõ¼þ start ´ÓÕ¾ + ÅÜ uvicorn£¬
+rem   ÖØ¸´Ë«»÷¾Í»á£º
+rem     ¡¤ 502/1502 Ô½¶ÑÔ½¶à£¨Êµ²â¸÷³öÏÖ 2 ¸ö½ø³ÌÇÀÍ¬Ò»¸ö¶Ë¿Ú£©
+rem     ¡¤ uvicorn °ó¶¨ 8000 Ê§°Ü [Errno 10048] Á¢¼´ÍË³ö
+rem     ¡¤ ´°¿ÚÒ»ÉÁ¾ÍÃ»£¬ÆÁÄ»ÉÏÊ²Ã´¶¼²»Áô
+rem   Áã»ù´¡²Ù×÷Ô±ÍêÈ«¿´²»³öÊÇÄÄÒ»²½»µÁË¡£
 rem
-rem   åˆ¤å®šæ–¹å¼ç”¨ netstat + findstrï¼ˆä¸å¼•å¤–éƒ¨è„šæœ¬ï¼š
-rem   batch æ²¡æœ‰å†…å»ºçš„ç«¯å£æ£€æŸ¥ï¼Œè€Œé‚£æ¡è·¯å¼•å·/æ‹¬å·åµŒå¥—æžæ˜“å‡ºé”™ï¼‰ã€‚
+rem   ÅÐ¶¨·½Ê½ÓÃ netstat + findstr£¨²»ÒýÍâ²¿½Å±¾£º
+rem   batch Ã»ÓÐÄÚ½¨µÄ¶Ë¿Ú¼ì²é£¬¶øÄÇÌõÂ·ÒýºÅ/À¨ºÅÇ¶Ì×¼«Ò×³ö´í£©¡£
 rem ------------------------------------------------------------
 
-rem è‹¥ 8000 å·²åœ¨ç›‘å¬ â‡’ åŽç«¯å¤§æ¦‚å·²ç»åœ¨è·‘ï¼Œç›´æŽ¥æç¤ºåŽé€€å‡ºï¼Œä¸é‡å¤å¯åŠ¨
-rem âš ï¸ æ¨¡å¼å¿…é¡»å†™æˆ "127.0.0.1:8000 " ï¼ˆå†’å·åŽç´§è·Ÿç©ºæ ¼ï¼‰â€”â€”
-rem    å†™æˆ ":8000" ä¼šè¯¯åŒ¹é… 80001/80028 è¿™ç±»åŒå‰ç¼€ç«¯å£ã€‚
+rem Èô 8000 ÒÑÔÚ¼àÌý -> ºó¶Ë´ó¸ÅÒÑ¾­ÔÚÅÜ£¬Ö±½ÓÌáÊ¾ºóÍË³ö£¬²»ÖØ¸´Æô¶¯
+rem !? Ä£Ê½±ØÐëÐ´³É "127.0.0.1:8000 " £¨Ã°ºÅºó½ô¸ú¿Õ¸ñ£©¡ª¡ª
+rem    Ð´³É ":8000" »áÎóÆ¥Åä 80001/80028 ÕâÀàÍ¬Ç°×º¶Ë¿Ú¡£
 set "PORT_BUSY="
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:"127.0.0.1:8000 .*LISTENING"') do set "PORT_BUSY=%%P"
 if defined PORT_BUSY (
   echo.
-  echo [INFO] åŽç«¯ä¼¼ä¹Žå·²ç»åœ¨è¿è¡Œ ^(PID !PORT_BUSY!^)ï¼Œç›´æŽ¥æ‰“å¼€é¡µé¢å³å¯ï¼š
+  echo [INFO] ºó¶ËËÆºõÒÑ¾­ÔÚÔËÐÐ ^(PID !PORT_BUSY!^)£¬Ö±½Ó´ò¿ªÒ³Ãæ¼´¿É£º
   echo         http://127.0.0.1:8000
   echo.
-  echo         æœ¬æ¬¡ä¸å†é‡å¤å¯åŠ¨ä»Žç«™ä¸ŽåŽç«¯ã€‚
-  echo         è‹¥è¦é‡å¯ï¼Œè¯·å…ˆå…³æŽ‰é‚£ä¸ªçª—å£ï¼Œæˆ–æ‰§è¡Œï¼š
+  echo         ±¾´Î²»ÔÙÖØ¸´Æô¶¯´ÓÕ¾Óëºó¶Ë¡£
+  echo         ÈôÒªÖØÆô£¬ÇëÏÈ¹ØµôÄÇ¸ö´°¿Ú£¬»òÖ´ÐÐ£º
   echo             taskkill /PID !PORT_BUSY! /F
   echo.
   pause
   exit /b 0
 )
 
-rem ---- å¯åŠ¨ 502 ä»Žç«™ï¼ˆåŽç«¯é»˜è®¤è¿žæŽ¥ç›®æ ‡ï¼‰----
-rem å·²åœ¨è·‘å°±ä¸é‡å¤èµ· â€”â€” å¦åˆ™ä¼šå¤šä¸ªè¿›ç¨‹æŠ¢åŒä¸€ä¸ªç«¯å£
+rem ------------------------------------------------------------
+rem   STEP 1 of 4: SELF-CHECK (2026-10-28)
+rem
+rem   WHY THIS IS HERE
+rem   Merged in from the old scripts\demo_twin_pickplace.bat so that a
+rem   single entry point (AIPLC.bat) covers the whole demo flow.
+rem   These three checks catch the classic "clicked Start, nothing
+rem   happened" failures BEFORE the demo instead of during it:
+rem     1) static check of the Sim IPT scripts (syntax / dead loop /
+rem        top-level import clr / missing main)
+rem     2) local self-test of the probe scripts
+rem     3) scene file validation (layout + signal bindings)
+rem
+rem   A failed check prints what is wrong and stops here.
+rem ------------------------------------------------------------
+echo [1/4] Self-check...
+echo.
+echo   --- Sim IPT script static check ---
+"%ROOT%\.venv\Scripts\python.exe" "%ROOT%\tools\check_sim_scripts.py"
+if errorlevel 1 (
+  echo.
+  echo [FAIL] Script static check failed. Fix the problems above first,
+  echo        otherwise clicking Start in Sim IPT will do nothing.
+  pause
+  exit /b 1
+)
+echo.
+echo   --- Probe script local self-test ---
+"%ROOT%\.venv\Scripts\python.exe" "%ROOT%\backend\tests\test_probe_scripts.py"
+if errorlevel 1 (
+  echo.
+  echo [FAIL] Probe self-test failed.
+  pause
+  exit /b 1
+)
+echo.
+echo   --- Scene file validation ---
+"%ROOT%\.venv\Scripts\python.exe" "%ROOT%\tools\verify_scene.py"
+if errorlevel 1 (
+  echo.
+  echo [FAIL] Scene validation failed.
+  pause
+  exit /b 1
+)
+echo.
+
+rem ---- Æô¶¯ 502 ´ÓÕ¾£¨ºó¶ËÄ¬ÈÏÁ¬½ÓÄ¿±ê£©----
+rem ÒÑÔÚÅÜ¾Í²»ÖØ¸´Æð ¡ª¡ª ·ñÔò»á¶à¸ö½ø³ÌÇÀÍ¬Ò»¸ö¶Ë¿Ú
 set "SLAVE502="
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:"127.0.0.1:502 .*LISTENING"') do set "SLAVE502=%%P"
 if defined SLAVE502 (
-  echo [1/3] 502 ä»Žç«™å·²åœ¨è¿è¡Œ ^(PID !SLAVE502!^)ï¼Œè·³è¿‡ã€‚
+  echo [2/4] 502 ´ÓÕ¾ÒÑÔÚÔËÐÐ ^(PID !SLAVE502!^)£¬Ìø¹ý¡£
 ) else (
-  echo [1/3] å¯åŠ¨ Modbus ä»Žç«™ï¼ˆç«¯å£ 502ï¼ŒåŽç«¯é»˜è®¤è®¾å¤‡ï¼‰...
+  echo [2/4] Æô¶¯ Modbus ´ÓÕ¾£¨¶Ë¿Ú 502£¬ºó¶ËÄ¬ÈÏÉè±¸£©...
   start "AIPLC-Slave-502" /min "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\fallback\modbus_slave_simulator.py" 502
 )
 
-rem ---- å¯åŠ¨ 1502 ä»Žç«™ï¼ˆSim IPT å­ªç”Ÿè”è°ƒï¼‰----
+rem ---- Æô¶¯ 1502 ´ÓÕ¾£¨Sim IPT ÂÏÉúÁªµ÷£©----
 set "SLAVE1502="
 for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:"127.0.0.1:1502 .*LISTENING"') do set "SLAVE1502=%%P"
 if defined SLAVE1502 (
-  echo [2/3] 1502 ä»Žç«™å·²åœ¨è¿è¡Œ ^(PID !SLAVE1502!^)ï¼Œè·³è¿‡ã€‚
+  echo [3/4] 1502 ´ÓÕ¾ÒÑÔÚÔËÐÐ ^(PID !SLAVE1502!^)£¬Ìø¹ý¡£
+  echo        ²¹·¢ÃüÁîÂë HR200=4001£¨ÀÏ½ø³ÌÃ»´ø --preload-cmd Ê±±ØÐë²¹£©...
+  "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\scripts\run_pickplace.py" --arm-only
+  echo        ²¹·¢ÃüÁîÂë HR200=4001£¨ÀÏ½ø³ÌÃ»´ø --preload-cmd Ê±±ØÐë²¹£©...
+  "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\scripts\run_pickplace.py" --arm-only
 ) else (
-  echo [2/3] å¯åŠ¨ Modbus ä»Žç«™ï¼ˆç«¯å£ 1502ï¼Œä¾› Sim IPT è¿žæŽ¥ï¼‰...
-  start "AIPLC-Slave-1502" /min "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\fallback\modbus_slave_simulator.py" 1502
+  echo [3/4] Æô¶¯ Modbus ´ÓÕ¾£¨¶Ë¿Ú 1502£¬¹© Sim IPT Á¬½Ó£©...
+  echo        ÒÑÔ¤ÖÃÃüÁîÂë HR200=4001 £¬È»ºó  Sim IPT Àïµã¡¾Æô¶¯¡¿¼´¿ÉÖ±½Ó¿´µ½»úÐµ±Û°áÔË¡£
+  start "AIPLC-Slave-1502" /min "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\fallback\modbus_slave_simulator.py" 1502 --no-command-worker --preload-cmd 4001
 )
 
-rem ---- ç»™ä»Žç«™ä¸€ç‚¹ç›‘å¬æ—¶é—´ï¼Œé¿å…åŽç«¯å…ˆè¿žå¯¼è‡´é¦–æ¬¡é‡‡é›†å¤±è´¥ ----
+rem ---- ¸ø´ÓÕ¾Ò»µã¼àÌýÊ±¼ä£¬±ÜÃâºó¶ËÏÈÁ¬µ¼ÖÂÊ×´Î²É¼¯Ê§°Ü ----
 timeout /t 3 /nobreak >nul
 
-rem ---- å¯åŠ¨åŽç«¯å¹¶æ‰“å¼€é¡µé¢ ----
-echo [3/3] å¯åŠ¨åŽç«¯æœåŠ¡ï¼ˆ127.0.0.1:8000ï¼‰...
+rem ---- Æô¶¯ºó¶Ë²¢´ò¿ªÒ³Ãæ ----
+echo [4/4] Æô¶¯ºó¶Ë·þÎñ£¨127.0.0.1:8000£©...
 echo.
 
 rem ------------------------------------------------------------
-rem   å‰ç«¯æž„å»ºå…œåº•ï¼ˆ2026-10-23 æ–°å¢žï¼‰
+rem   Ç°¶Ë¹¹½¨¶µµ×£¨2026-10-23 ÐÂÔö£©
 rem
-rem   web\dist æ˜¯æž„å»ºäº§ç‰©ä¸”åœ¨ .gitignore é‡Œï¼Œå•æ–‡ä»¶ç‰ˆå·²åˆ é™¤ï¼Œ
-rem   æ‰€ä»¥æ²¡æœ‰å®ƒé¡µé¢å°±æ˜¯ç©ºç™½ã€‚æœ¬è„šæœ¬ä¸ç»è¿‡ scripts\2_start_backend.batï¼Œ
-rem   é‚£è¾¹çš„è‡ªåŠ¨æž„å»ºå…œä¸åˆ°è¿™é‡Œ â€”â€” éœ€è¦è‡ªå·±è°ƒä¸€æ¬¡ã€‚
+rem   web\dist ÊÇ¹¹½¨²úÎïÇÒÔÚ .gitignore Àï£¬µ¥ÎÄ¼þ°æÒÑÉ¾³ý£¬
+rem   ËùÒÔÃ»ÓÐËüÒ³Ãæ¾ÍÊÇ¿Õ°×¡£±¾½Å±¾²»¾­¹ý AIPLC.bat£¬
+rem   ÄÇ±ßµÄ×Ô¶¯¹¹½¨¶µ²»µ½ÕâÀï ¡ª¡ª ÐèÒª×Ô¼ºµ÷Ò»´Î¡£
 rem ------------------------------------------------------------
 call "%ROOT%\scripts\_check_dist_stale.bat" "%ROOT%" > "%TEMP%\_aiplc_need_build.txt" 2>nul
 set "NEEDBUILD="
@@ -109,15 +171,15 @@ del /q "%TEMP%\_aiplc_need_build.txt" >nul 2>&1
 if not exist "%ROOT%\web\dist\index.html" set "NEEDBUILD=1"
 
 if "%NEEDBUILD%"=="1" (
-  echo [BUILD] å‰ç«¯æœªæž„å»ºæˆ–å·²è¿‡æœŸï¼Œæ­£åœ¨æž„å»ºï¼ˆé¦–æ¬¡çº¦éœ€1 åˆ†é’Ÿï¼‰...
+  echo [BUILD] Ç°¶ËÎ´¹¹½¨»òÒÑ¹ýÆÚ£¬ÕýÔÚ¹¹½¨£¨Ê×´ÎÔ¼Ðè1 ·ÖÖÓ£©...
   pushd "%ROOT%\web"
   call npm install
   call npm run build
   popd
   if not exist "%ROOT%\web\dist\index.html" (
     echo.
-    echo [ERROR] å‰ç«¯æž„å»ºå¤±è´¥ï¼Œé¡µé¢ä¼šæ˜¯ç©ºç™½ã€‚
-    echo         è¯·æ‰‹åŠ¨æ‰§è¡Œå¹¶æŸ¥çœ‹æŠ¥é”™ï¼š
+    echo [ERROR] Ç°¶Ë¹¹½¨Ê§°Ü£¬Ò³Ãæ»áÊÇ¿Õ°×¡£
+    echo         ÇëÊÖ¶¯Ö´ÐÐ²¢²é¿´±¨´í£º
     echo             cd web
     echo             npm install
     echo             npm run build
@@ -125,12 +187,23 @@ if "%NEEDBUILD%"=="1" (
     pause
     exit /b 1
   )
-  echo [OK] æž„å»ºå®Œæˆã€‚
+  echo [OK] ¹¹½¨Íê³É¡£
   echo.
 )
 
-echo   ç›‘æŽ§é¡µé¢å°†åœ¨æµè§ˆå™¨è‡ªåŠ¨æ‰“å¼€ã€‚
-echo   **å…³é—­æœ¬çª—å£å³åœæ­¢åŽç«¯**ï¼›ä¸¤ä¸ªä»Žç«™çª—å£å¯å•ç‹¬å…³é—­ã€‚
+echo   ¼à¿ØÒ³Ãæ½«ÔÚä¯ÀÀÆ÷×Ô¶¯´ò¿ª¡£
+echo   **¹Ø±Õ±¾´°¿Ú¼´Í£Ö¹ºó¶Ë**£»Á½¸ö´ÓÕ¾´°¿Ú¿Éµ¥¶À¹Ø±Õ¡£
+echo.
+echo   ------------------------------------------------------------
+echo   Sim IPT ¶ËÖ»Ðè 3 ²½£º
+echo     1. ´ò¿ª²úÏß³¡¾°
+echo     2. Ë«»÷ ScriptAction ½Úµã£¬Ñ¡¡¾ÎÄ¼þ¡¿²Ëµ¥£¬ÔÙÑ¡¡¾´ò¿ª¡¿
+echo        ´ò¿ª aiplc_pickplace_v19lite.py
+echo     3. µã¡¾Æô¶¯¡¿¡ª¡ª »úÐµ±Û»á·Ö 6 ²½×ß¹ýÈ¥×¥·ÅÎïÁÏ
+echo   ------------------------------------------------------------
+echo.
+echo   ÑéÖ¤±Õ»·£¨¿ÉÑ¡£¬Áí¿ªÃüÁîÐÐ£©£º
+echo     .venv\Scripts\python.exe scripts\verify_twin_closed_loop.py
 echo.
 
 start "" http://127.0.0.1:8000
@@ -138,5 +211,5 @@ start "" http://127.0.0.1:8000
 "%ROOT%\.venv\Scripts\python.exe" -m uvicorn backend.app.api.server:app --host 127.0.0.1 --port 8000 --log-level warning
 
 echo.
-echo [STOPPED] åŽç«¯å·²åœæ­¢ã€‚
+echo [STOPPED] ºó¶ËÒÑÍ£Ö¹¡£
 pause

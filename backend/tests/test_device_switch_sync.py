@@ -16,7 +16,7 @@
 4 个档案全连不上 ⇒ connect 返回 ok=False ⇒ 断言全红。
 **失败原因与被测代码无关，是环境前提不满足。**
 ⇒ 所以这里必须**先检查前提**：502 上有从站吗？
-   没有就明确打印「需要先双击 scripts\1_start_slave.bat」并跳过，
+   没有就明确打印「需要先双击 AIPLC.bat」并跳过，
    而不是让 6 个断言红着让人误以为代码坏了。
 
 【为什么不用 starlette TestClient】
@@ -96,7 +96,7 @@ def main() -> int:
     # ---- 前提检查：502 上必须有从站，否则断言会假红 ----
     if not slave_online(502):
         print("\n  ⚠️ 跳过：502 端口没有从站在跑。")
-        print("     请先双击 scripts\\1_start_slave.bat（Modbus 从站模拟器），再跑本测试。")
+        print("     请先双击 AIPLC.bat（会起 Modbus 从站模拟器），再跑本测试。")
         print("     —— 否则 connect 会返回 ok=False，")
         print("        6 个断言会因「环境前提不满足」而红，与代码质量无关。")
         return 0

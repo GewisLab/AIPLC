@@ -207,7 +207,7 @@ def live_check(duration: float = 30.0) -> int:
                 jd = device_client.read_joints()
             except ModbusError as e:
                 line(f"  读取失败：{e}")
-                line("  提示：先双击 1_start_slave.bat 启动从站模拟器；")
+                line("  提示：先双击 AIPLC.bat 启动从站模拟器；")
                 line("        若要读真实孪生数据，请在页面上切到 Sim IPT 档案。")
                 return 1
 

@@ -537,13 +537,12 @@ TCP 要对准夹爪中心，Base 要对准机器人底座安装面 —— 这两
 ```bash
 # 1. 先起自研从站
 cd D:/new-ai-robot-competition
-scripts\1_start_slave.bat          # 端口 502
+AIPLC.bat                    # 一次起 502 + 1502 两个从站
 
 # 2. 起孪生联调从站（端口 1502）
-scripts\3_start_twin_slave.bat
 
 # 3. 起后端
-scripts\2_start_backend.bat
+AIPLC.bat
 ```
 
 然后在 Sim IPT 里：

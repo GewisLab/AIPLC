@@ -115,7 +115,7 @@ def main() -> int:
         line(f"{FAIL} 连不上 {HOST}:{PORT}")
         line()
         line("请检查：")
-        line("  1) 3_start_twin_slave.bat 的黑窗口还开着")
+        line("  1) AIPLC.bat 起的从站窗口还开着")
         line("  2) Sim IPT 里点了「开始」")
         return 1
     line(f"{OK} 已连接 {HOST}:{PORT}")

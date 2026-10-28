@@ -250,12 +250,12 @@ D:\ai-robot-competition\
 ├── LICENSE                  # MIT 许可证
 ├── pyproject.toml           # 项目元数据 + 工具配置
 ├── requirements.txt         # Python 依赖
-├── scripts/                 # 一键脚本（安装/启动/自测/补推）
+├── AIPLC.bat                # ★★ 唯一启动入口（自检 → 502/1502 从站 → 后端 + 开页面）
+├── scripts/                 # 辅助脚本（安装/停止/检查/测试/补推）
 │   ├── install_env.bat      # 一键环境安装（Step1）
 │   ├── install_modbus.bat   # Modbus Poll/Slave 安装
-│   ├── 1_start_slave.bat    # 启动从站模拟器（端口 502）
-│   ├── 2_start_backend.bat  # 启动后端并自动开页面
-│   ├── 3_start_twin_slave.bat # 孪生联调从站（端口 1502）
+│   ├── reset_scene.bat      # ★ 场景复位（工件挂回工作台 + 机器人回原点）
+│   ├── arm_pickplace_cmd.bat # 补发搬运命令码（HR200=4001）
 │   ├── test_ai.bat / test_modbus.bat  # 一键自测
 │   ├── stop_all.bat         # 停掉全部服务
 │   └── push_daily.bat       # 补推脚本
@@ -305,13 +305,12 @@ D:\ai-robot-competition\
 
 | 端口 | 用途 | 启动脚本 |
 | --- | --- | --- |
-| **502** | 后端网页默认从站（三从站）| `scripts\1_start_slave.bat`（**不带端口参数**）|
-| **1502** | **Sim IPT 孪生联调** | `scripts\3_start_twin_slave.bat` |
+| **502** | 后端网页默认从站（三从站）| `AIPLC.bat`（自动起，不带端口参数）|
+| **1502** | **Sim IPT 孪生联调** | `AIPLC.bat`（自动起，带 `--no-command-worker --preload-cmd 4001`）|
 
-两个可同时运行，互不冲突。
+两个可同时运行，互不冲突 —— `AIPLC.bat` 一次把两个都起好。
 
-⚠️ `scripts\1_start_slave.bat` 跑的是默认 502，**Sim IPT 连的是 1502**——
-用它连 1502 必然 timeout（Step43 踩过）。
+⚠️ **Sim IPT 连的是 1502**，不是 502（Step43 踩过）。
 
 ### 拿到端口后我要做的事
 

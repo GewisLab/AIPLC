@@ -7,7 +7,7 @@
   3. **WebSocket**：实时数据推送（前端每帧刷新用）
 
 启动方式：
-    双击 scripts\\2_start_backend.bat
+    双击 AIPLC.bat
     或命令行（在项目根目录）：
         .venv\\Scripts\\python.exe -m uvicorn backend.app.api.server:app --port 8000
 然后浏览器打开 http://127.0.0.1:8000

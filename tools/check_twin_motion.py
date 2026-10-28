@@ -12,7 +12,7 @@
     速度 / 加速度 数值是否合理
 
 【怎么用】
-1. 双击 3_start_twin_slave.bat（起 1502 从站）
+1. 双击 AIPLC.bat（同时起 502 与 1502 两个从站）
 2. Sim IPT 里点「开始」
 3. 双击本脚本
 4. **然后去 Sim IPT 里拖动机械臂的 A1 滑块**，看速度数字变化
@@ -60,7 +60,7 @@ def main() -> int:
         line(f"{BAD} 连不上 {HOST}:{PORT}")
         line()
         line("请检查：")
-        line("  1)3_start_twin_slave.bat 的黑窗口是否还开着")
+        line("  1)AIPLC.bat 起的从站窗口是否还开着")
         line("  2) Sim IPT 里是否点了「开始」")
         return 1
 

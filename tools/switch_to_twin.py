@@ -143,7 +143,7 @@ def main() -> int:
             print(f"{BAD} 连不上 127.0.0.1:{TWIN_PORT}")
             print()
             print("     请确认：")
-            print("       1) 3_start_twin_slave.bat 的黑窗口还开着")
+            print("       1) AIPLC.bat 起的从站窗口还开着")
             print("       2) Sim IPT 里点了「开始」")
             return 1
 
@@ -174,7 +174,7 @@ def main() -> int:
     print()
     print("⚠️ 必须重启后端才生效：")
     print("   1) 关掉 scripts\\2_start_backend.bat 的黑窗口")
-    print("   2) 重新双击 scripts\\2_start_backend.bat")
+    print("   2) 重新双击 AIPLC.bat")
     print("   3) 刷新浏览器页面")
     print()
     print("原因：后端启动时把档案读进内存了，")

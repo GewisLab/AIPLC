@@ -58,6 +58,15 @@ def main(argv: list) -> int:
     check_only = "--check" in argv
 
     files = sorted(SCRIPTS.glob("*.bat"))
+    # ★ 根目录下的 AIPLC.bat 也要管（2026-10-28）：
+    #   它是全项目唯一的启动入口，却是 **UTF-8 + LF** ⇒
+    #   cmd 按 GBK 读 ⇒ 中文乱码 ⇒ 一堆"不是内部或外部命令"，
+    #   **真正要执行的命令全被跳过**（2026-10-28 实测复现）。
+    #   以前工具只扫 scripts/ ⇒ 漏掉了它。
+    for extra in sorted(ROOT.glob("*.bat")):
+        if extra not in files:
+            files.append(extra)
+
     print("=" * 70)
     print("bat 编码检查（目标：GBK / 系统 ANSI 代码页 = gb2312）")
     print("=" * 70)
