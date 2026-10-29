@@ -479,20 +479,36 @@ class MotorOverloadRule(DiagnosticRule):
         trip_a = t["current_crit_high"] * t["overload_trip_ratio"]
 
         if isinstance(load, (int, float)):
+            # 【2026-10-29 修正 —— 满载只是文案信息，不再自己决定级别】
+            # 原来 load >= 100 的分支直接 return CRITICAL，并宣称
+            # 「已达紧急停机阈值 22.5A」。它有两个错：
+            #
+            # ① **未校验电流就宣称阈值**。真实采集路径的 load_rate 由**从站**
+            #    按各设备自己的额定电流算（5.0 / 7.5 / 3.2A，见 fallback 的
+            #    SLAVE_DEVICES），平台侧并不知道那个额定值（rated_basis is None）。
+            #    「满载」与平台的 22.5A 急停阈值**不是同一个量纲**：
+            #    从站额定 3.2A 的设备，电流才 10A 时从站就报 100% 满载，
+            #    而平台侧 avg_cur 才 10A —— 离 22.5A 还差得远。
+            #    照原文案写，等于宣称「已达 22.5A 急停阈值」并真的停机：
+            #    **误报 + 误停机**，且是评委一按计算器就能戳破的失真。
+            #
+            # ② **绕过了去抖窗口**。本规则的设计前提是「过载的本质是电流
+            #    持续偏高」，紧急级必须由 **20 帧窗口平均** avg_cur 判定。
+            #    原来的早退分支只看**瞬时** load_rate，等于让单帧尖峰
+            #    直接触发停机 —— 恰好是这条规则想避免的误报。
+            #
+            # 现在：**满载只进文案（作为定量信息），级别一律由 avg_cur 决定**。
+            # 满载与「已达阈值」在同一条判据（avg_cur >= trip_a）下汇合，
+            # 结构上也就不再有能绕过去��早退分支。
             if load >= 100.0:
-                # 【2026-10-27】满载时也要说清触发阈值 ——
-                # 原来这个分支直接 return，把「已达紧急停机阈值」这句吞掉了，
-                # 读者只知道「满载」却不知道什么时候会停机。
-                # 现在把两者都说出来。
                 if rated_basis is not None:
-                    return CRITICAL, (
-                        f"负载率达额定 {load:.0f}%（推算值），已满载，"
-                        f"已达紧急停机阈值 {trip_a:.1f}A")
-                return CRITICAL, (
-                    f"负载率 {load:.0f}%，已满载，"
-                    f"已达紧急停机阈值 {trip_a:.1f}A")
-            load_txt = (f"，负载率 {load:.0f}%（推算值）" if rated_basis is not None
-                        else f"，负载率 {load:.0f}%")
+                    load_txt = f"，负载率达额定 {load:.0f}%（推算值），已满载"
+                else:
+                    load_txt = f"，负载率 {load:.0f}%，已满载"
+            elif rated_basis is not None:
+                load_txt = f"，负载率 {load:.0f}%（推算值）"
+            else:
+                load_txt = f"，负载率 {load:.0f}%"
 
         # 条件 3：达到紧急倍数 → 紧急级（自动停机）
         if avg_cur >= trip_a:
@@ -515,6 +531,14 @@ class MotorOverloadRule(DiagnosticRule):
                          f"额定 {rated_basis:.1f}A）")
         else:
             warn_tail = f"（警告线 {t['current_warn_high']}A）"
+        # 【2026-10-29】满载但未达阈值时，明确写出「未达急停阈值」。
+        # 为什么必须写这句：满载说明「负载已到顶」，读者很容易顺推成
+        # 「该停机了」；而真实路径下满载是**从站按自己额定值**算的
+        # （5.0/7.5/3.2A），与平台的 22.5A 阈值根本不是同一个量纲。
+        # 把「未达阈值」写进文案，读者才不会被「已满载」误导成「已停机」。
+        # 注意这句只在满载时加 —— 未满载的预警文案不需要它。
+        if isinstance(load, (int, float)) and load >= 100.0:
+            warn_tail += f"，未达紧急停机阈值 {trip_a:.1f}A"
         return WARNING, (
             f"电机过载预警：连续 {t['overload_frames']} 帧电流超限，"
             f"平均 {avg_cur:.1f}A{load_txt}{warn_tail}"

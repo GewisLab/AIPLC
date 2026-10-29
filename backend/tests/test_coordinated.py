@@ -406,7 +406,23 @@ def main() -> int:
     else:
         # 每台用**不同的 coil**——串包时某台会写到别人的 coil 上，
         # 于是这些线圈的最终状态必然与归属指令不符，一眼可辨。
-        # （三台共享同一片寄存器空间，不能用「A 读 B 的线圈」来判别归属。）
+        #
+        # 【2026-10-29 修正 —— 这条注释原本的前提是错的】
+        #   原文写「三台共享同一片寄存器空间，不能用『A 读 B 的线圈』来判别归属」，
+        #   但这句前提与**同一 hunk 里新加的「第3台保持未动」断言自相矛盾**：
+        #   若三台真共享一片寄存器空间，那么给第 1 台写 robot_running
+        #   必然同时改掉第 3 台的 robot_running ——
+        #   「第 3 台保持未动」这条断言就永远不可能成立。
+        #
+        #   事实是**各站号的寄存器区互相隔离**（已用真实 Modbus 报文实测：
+        #   写站号1.coil1=True 后，站号2/3 的 coil1 读回仍是 False；
+        #   反向亦然。依据是 pymodbus 的 ModbusServerContext(devices=...)
+        #   为每个 device_id 建立独立的 datastore，
+        #   fallback/modbus_slave_simulator.py 正是这样逐站号构建的）。
+        #
+        #   所以「第 3 台保持未动」这条断言**方向是对的**（它正是串包的直接证据），
+        #   但它依赖「各站号隔离」这个前提 ——
+        #   而前提写在注释里就等于没验证。下面的探测把它变成实测事实。
         _plan = [("robot_running", True),
                  ("gripper_close", False),
                  ("indicator_light", True)]
@@ -427,6 +443,42 @@ def main() -> int:
                 except Exception:
                     pass
         time.sleep(0.3)
+
+        # ---------- 隔离性探测（前提实测，不是假设）----------
+        # 【2026-10-29 新增 —— 把「各站号寄存器区互相独立」从注释变成事实】
+        # 下面的「第 3 台保持未动」断言**依赖**这个前提：
+        # 若各站号其实共享一片寄存器空间，给第 1 台写线圈就会连带改掉
+        # 第 3 台的同名线圈，那条断言就永远不可能成立 ——
+        # 也就是说，前提不成立时这条断言**测不出串包，只会恒失败**。
+        #
+        # 做法：给第 1 台写一根**别的台不会用**的线圈（fan），
+        # 再读第 2 台同一根线圈：
+        #   · 读回 False → 隔离成立，后续断言有效；
+        #   · 读回 True  → 不隔离，跳过依赖该前提的断言（并说明原因）。
+        # 用 fan 而不是 _plan 里的线圈：它不参与本次下发，
+        # 不会干扰后面的串包判定，探测完复位即可。
+        _iso_ok = True
+        _iso_detail = ""
+        if len(live) >= 2:
+            try:
+                (_ip0, _ic0), (_ip1, _ic1) = live[0], live[1]
+                _ic0.write_coil_named("fan", True)
+                time.sleep(0.2)
+                _peek = _ic1.read_coil_named("fan")
+                _ic0.write_coil_named("fan", False)      # 探测完立即复位
+                if bool(_peek):
+                    _iso_ok = False
+                    _iso_detail = (
+                        f"写 {_ip0.name} 的 fan 后，"
+                        f"{_ip1.name} 读到 {bool(_peek)} —— "
+                        f"各站号共享寄存器空间")
+            except Exception as e:
+                _iso_ok = False
+                _iso_detail = f"隔离性探测异常: {e}"
+        check("真实设备：各站号寄存器区互相隔离（串包断言的前提）",
+              _iso_ok, _iso_detail or "写 A 台不影响 B 台")
+        if not _iso_ok:
+            print(f"  ⚠️ 跳过依赖「站号隔离」的串包断言：{_iso_detail}")
 
         _res = _dm.coordinated_send(_acts)
         check("真实设备：协同下发返回成功", bool(_res.get("ok")),
@@ -482,7 +534,16 @@ def main() -> int:
         # 另外补一条**反向断言**：串包 bug 下第 3 台会被写成
         # 「最后一条 action 的值」，所以只要它的线圈不等于那个值就是好的。
         # 两条一起构成完整证据：既验证「没被写」，也验证「不会被写成别人的值」。
-        if len(live) >= 3:
+        #
+        # 【2026-10-29 修正 —— 这条断言依赖「各站号隔离」，前提不成立时必须跳过】
+        # 若各站号其实共享一片寄存器空间，给第 1 台写线圈会连带改掉
+        # 第 3 台的同名线圈 —— 那么「第 3 台保持未动」**永远不可能成立**，
+        # 这条断言就只会恒失败、测不出任何串包。
+        # 所以这里以隔离探测（_iso_ok）的结果为门槛：
+        # 隔离成立 → 正常执行；不成立 → 跳过并说明原因，不产出假的失败。
+        if len(live) >= 3 and not _iso_ok:
+            print("  ⚠️ 跳过串包直接证据：站号未隔离，该断言的前提不成立")
+        elif len(live) >= 3:
             (_p0, _c0), (_p1, _c1), (_p2, _c2) = live[0], live[1], live[2]
             try:
                 # 第 3 台在这两根线圈上先置成「与下发值相反」
