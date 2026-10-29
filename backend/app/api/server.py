@@ -410,11 +410,34 @@ async def connect_device(req: ConnectRequest):
         return {"ok": False, "error": f"参数不合法：{e}"}
     cli = ModbusDeviceClient(tmp)
     ok = cli.connect()
+
+    # 【2026-10-29 修复 —— 临时连接只连了「影子客户端」】
+    # 原先这里只 connect 了一个独立的 cli 就返回，**没有让业务客户端跟过去**：
+    #   device_client 仍在跟原设备（如 1502 孪生）通讯，
+    #   而返回值里 target 是临时设备 ⇒ 页面显示「已连接 192.168.x.x:502」，
+    #   但 /api/command 与 /api/data/latest 读写的其实还是旧设备。
+    # 现场接真实 PLC 走这个分支时，表现就是「显示连上了、下发却有去无回」，
+    # 而且因为原设备可能也连着，指令看起来「成功了」，极难察觉。
+    #
+    # 修法：临时连接也把业务客户端真正切过去（与档案路径行为一致），
+    # 只是不写进配置文件（保持「不落盘」语义）。
+    if ok:
+        cli.disconnect()            # 影子客户端只为验证可达性，后续由 device_client 通讯
+        device_client.switch_profile(tmp)
+        return {
+            "ok": True,
+            "name": tmp.name,
+            "target": device_client.target,
+            "current_target": device_client.target,
+            "note": "临时连接，未保存为档案（业务已切到该设备）",
+            "latency": device_client.get_latency_stats(),
+        }
+
     return {
-        "ok": ok,
+        "ok": False,
         "name": tmp.name,
         "target": cli.target,
-        "note": "临时连接，未保存为档案",
+        "error": f"无法连接 {cli.target}，请确认 IP/端口/站号与现场一致",
         "latency": cli.get_latency_stats(),
     }
 
@@ -491,6 +514,21 @@ async def control_peripheral(req: PeripheralRequest):
         ms = round((time.perf_counter() - t0) * 1000, 2)
     except ModbusError as e:
         return {"ok": False, "error": f"外设控制失败：{e}"}
+    except KeyError as e:
+        # 【为什么必须单独接住 KeyError（2026-10-29 实测踩到）】
+        # 当前设备档案里没有该外设的线圈映射时，_map() 抛的是
+        #   KeyError: 设备 数字孪生产线 没有配置 coils.fan
+        # 原先只 catch ModbusError，于是页面点「指示灯/风扇」直接 500，
+        # 前端只显示「控制异常：响应不是合法 JSON（HTTP 500）」，看不出原因。
+        #
+        # 客观情况：Sim IPT 的孪生场景里没有指示灯和风扇这两个部件，
+        # 从契约推导出的档案自然不含对应线圈。**不能凭空编造地址**
+        # （写一个场景里不存在的线圈只会静默失败，更难查），
+        # 所以如实告知「当前设备没有该外设」，并指出该怎么解决。
+        return {"ok": False,
+                "error": f"当前设备没有配置该外设（{e}）。"
+                         f"请到「设备联调」切换到带指示灯/风扇的设备档案，"
+                         f"或在档案地址表中补上对应线圈。"}
 
     return {
         "ok": True,
