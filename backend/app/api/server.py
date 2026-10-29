@@ -410,11 +410,34 @@ async def connect_device(req: ConnectRequest):
         return {"ok": False, "error": f"参数不合法：{e}"}
     cli = ModbusDeviceClient(tmp)
     ok = cli.connect()
+
+    # 【2026-10-29 修复 —— 临时连接只连了「影子客户端」】
+    # 原先这里只 connect 了一个独立的 cli 就返回，**没有让业务客户端跟过去**：
+    #   device_client 仍在跟原设备（如 1502 孪生）通讯，
+    #   而返回值里 target 是临时设备 ⇒ 页面显示「已连接 192.168.x.x:502」，
+    #   但 /api/command 与 /api/data/latest 读写的其实还是旧设备。
+    # 现场接真实 PLC 走这个分支时，表现就是「显示连上了、下发却有去无回」，
+    # 而且因为原设备可能也连着，指令看起来「成功了」，极难察觉。
+    #
+    # 修法：临时连接也把业务客户端真正切过去（与档案路径行为一致），
+    # 只是不写进配置文件（保持「不落盘」语义）。
+    if ok:
+        cli.disconnect()            # 影子客户端只为验证可达性，后续由 device_client 通讯
+        device_client.switch_profile(tmp)
+        return {
+            "ok": True,
+            "name": tmp.name,
+            "target": device_client.target,
+            "current_target": device_client.target,
+            "note": "临时连接，未保存为档案（业务已切到该设备）",
+            "latency": device_client.get_latency_stats(),
+        }
+
     return {
-        "ok": ok,
+        "ok": False,
         "name": tmp.name,
         "target": cli.target,
-        "note": "临时连接，未保存为档案",
+        "error": f"无法连接 {cli.target}，请确认 IP/端口/站号与现场一致",
         "latency": cli.get_latency_stats(),
     }
 
@@ -491,6 +514,21 @@ async def control_peripheral(req: PeripheralRequest):
         ms = round((time.perf_counter() - t0) * 1000, 2)
     except ModbusError as e:
         return {"ok": False, "error": f"外设控制失败：{e}"}
+    except KeyError as e:
+        # 【为什么必须单独接住 KeyError（2026-10-29 实测踩到）】
+        # 当前设备档案里没有该外设的线圈映射时，_map() 抛的是
+        #   KeyError: 设备 数字孪生产线 没有配置 coils.fan
+        # 原先只 catch ModbusError，于是页面点「指示灯/风扇」直接 500，
+        # 前端只显示「控制异常：响应不是合法 JSON（HTTP 500）」，看不出原因。
+        #
+        # 客观情况：Sim IPT 的孪生场景里没有指示灯和风扇这两个部件，
+        # 从契约推导出的档案自然不含对应线圈。**不能凭空编造地址**
+        # （写一个场景里不存在的线圈只会静默失败，更难查），
+        # 所以如实告知「当前设备没有该外设」，并指出该怎么解决。
+        return {"ok": False,
+                "error": f"当前设备没有配置该外设（{e}）。"
+                         f"请到「设备联调」切换到带指示灯/风扇的设备档案，"
+                         f"或在档案地址表中补上对应线圈。"}
 
     return {
         "ok": True,
@@ -838,6 +876,135 @@ async def agent_stats():
     """返回解析/生成/拦截/校验通过率统计。"""
     from backend.app.services.industrial_agent import agent
     return agent.get_stats()
+
+
+# ================= 多品牌程序生成 + 校验（validator 包）=================
+class RenderValidateRequest(BaseModel):
+    """多品牌程序生成并校验请求体。"""
+    plc_brand: str = "mitsubishi_fx5u"      # PLC 型号 id（见 renderers/registry）
+    robot_brand: str = "abb_irb2600"        # 机器人型号 id
+    text: str = "搬运500g物料从工位A到工位B，高度提升15mm"
+    payload_g: float = 500
+    lift_mm: float = 15
+    speed: float = 200
+
+
+@app.get("/api/models", summary="品牌矩阵 + 指令覆盖数")
+async def api_models():
+    """
+    返回所有支持的 PLC / 机器人型号，以及各校验器族的「指令覆盖数」。
+
+    前端下拉框直接消费本接口，与 validator 注册表自动同步——
+    新增一款型号只需在 renderers/registry.py 加一行，无需改前端。
+    """
+    from backend.app.renderers.registry import MODELS
+    from backend.app.validator.registry import coverage
+
+    cov = coverage()
+    plc, robot = [], []
+    for mid, m in MODELS.items():
+        entry = {
+            "id": mid,
+            "name": m["name"],
+            "family": m["family"],
+            "coverage": cov.get(m["family"], 0),
+        }
+        (plc if m["category"] == "plc" else robot).append(entry)
+    return {"plc": plc, "robot": robot, "coverage": cov}
+
+
+@app.post("/api/agent/render-validate", summary="生成程序并做证据化校验")
+async def agent_render_validate(req: RenderValidateRequest):
+    """
+    一条接口完成「渲染 + 校验」两件事，返回可直接渲染明细表的报告。
+
+    对 (plc_brand, robot_brand) 这一组合：分别渲染 PLC 程序与机器人程序，
+    各自交给对应品牌的校验器，返回结构化 Report（含 overall 与逐项 items）。
+    前端据此渲染校验明细表，不再只显示「通过」两个字。
+    """
+    from backend.app.renderers.registry import (
+        MODELS, render_model, build_ir_from_text)
+    from backend.app.validator.registry import validate_code
+
+    pm = MODELS.get(req.plc_brand)
+    rm = MODELS.get(req.robot_brand)
+    if not pm or not rm:
+        return {"ok": False, "error": f"未知型号：plc={req.plc_brand} robot={req.robot_brand}"}
+
+    # 【必须用带 action 的构造】原 _build_ir 不解析工艺动作，
+    # IRProgram.action 永远停在默认 pick_place，于是本面板无论输入什么
+    # 都只生成搬运程序 —— 正是「换命令主体不变」的另一个入口。
+    ir = build_ir_from_text(req.text, pm["name"], rm["name"],
+                            req.speed, req.payload_g, req.lift_mm)
+    action = ir.action
+
+    # 【2026-10-29 补：认不出就不要生成】
+    # 原先这里不判 action 就往下渲染 —— 输入「今天天气真好」也会渲染出
+    # 59 行 PLC 程序并报「校验通过 12/12」，等于把「关键词没匹配上」
+    # 包装成「程序已验证」的假证据。与主链路 AgentPanel 的口径保持一致：
+    # 认不出就如实说认不出，不产出任何程序。
+    if not action or action == "unknown":
+        return {
+            "ok": False,
+            "recognized": False,
+            "action": "unknown",
+            "action_name": "识别不到",
+            "error": "未能识别到工艺动作，未生成任何程序。"
+                     "支持：取件 / 放件 / 涂胶 / 点焊 / 移动 / 换刀。",
+            "text": req.text,
+        }
+
+    # ---- PLC 端 ----
+    pr = render_model(req.plc_brand, ir)
+    if pr["family"] == "krl":       # PLC 不会是 KRL，防御性判断
+        plc_rep = validate_code("krl", pr["code"], dat=pr["dat"])
+    elif pr["family"] == "efort":
+        plc_rep = validate_code("efort", pr["code"], lift_mm=int(round(req.lift_mm)))
+    else:
+        plc_rep = validate_code(pr["family"], pr["code"], action=action)
+
+    # ---- 机器人端 ----
+    rr = render_model(req.robot_brand, ir)
+    if rr["family"] == "krl":
+        rob_rep = validate_code("krl", rr["code"], dat=rr["dat"],
+                                action=action, lift_mm=int(round(req.lift_mm)))
+    elif rr["family"] == "efort":
+        rob_rep = validate_code("efort", rr["code"], lift_mm=int(round(req.lift_mm)),
+                                action=action)
+    else:
+        rob_rep = validate_code(rr["family"], rr["code"], action=action)
+
+    from backend.app.renderers.plc_recipe import build_recipe, ACTION_CN
+    recipe = build_recipe(action, params=dict(ir.params), lift_mm=req.lift_mm,
+                          tool_id=ir.tool_id, speed=req.speed,
+                          payload_g=req.payload_g, shape=ir.shape)
+
+    return {
+        "ok": True,
+        # 解析出的工艺：前端据此显示「本次生成的是哪种工艺」
+        "action": action,
+        "action_name": ACTION_CN.get(action, action),
+        "recipe": {
+            "code": recipe.code,
+            "name": recipe.name,
+            "words": [{"name": w.name, "label": w.label,
+                       "value": w.value, "unit": w.unit}
+                      for w in recipe.words],
+        },
+        "plc": {
+            "brand": req.plc_brand,
+            "name": pm["name"],
+            "code": pr["code"],
+            "report": plc_rep.to_dict(),
+        },
+        "robot": {
+            "brand": req.robot_brand,
+            "name": rm["name"],
+            "code": rr["code"],
+            "dat": rr.get("dat"),
+            "report": rob_rep.to_dict(),
+        },
+    }
 
 
 # ================= 知识库与问答接口 =================

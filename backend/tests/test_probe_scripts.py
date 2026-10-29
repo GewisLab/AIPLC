@@ -393,6 +393,22 @@ def main() -> int:
     print("\n" + "=" * 70)
     print("结果：%d/%d 通过" % (passed, total))
     print("=" * 70)
+
+    # ⚠️⚠️【2026-10-29 修假通过】
+    # 探针脚本在 2026-10-25 被移到 `explore/probes` 分支（主分支只留成品），
+    # 于是 `PROBES` 变成空列表 ⇒ 循环一次都没跑 ⇒ `total = 0` ⇒
+    # `passed < total` 为 False（0 < 0 不成立）⇒ **打印「✅ 可跑通」并返回 0**。
+    #
+    # 这是典型的假守护：**一个断言都没执行，却宣告成功**。
+    # 危害：以后有人真把探针加回来、但探针本身是坏的，会误以为「本地已验过」。
+    # ⇒ 有探针却没跑满要报错；**一个探针都没找到时，明确说「未检查」，且不宣称通过**。
+    if total == 0:
+        print("⚠️ 未找到任何探针脚本（probe_api.py / probe_coordinates.py）。")
+        print("   探针已移到 explore/probes 分支 —— 本测试这次**什么都没有验证**。")
+        print("   如需回归探针，请先 git checkout explore/probes -- docs/twin_scripts/probes/")
+        # 返回非 0：让 CI/pytest 知道「这条守护实际没生效」，而不是假装绿。
+        return 2
+
     if passed < total:
         print("⚠️ 有探针在本地就跑不通 —— 别送进 GUI，先修这里。")
         return 1

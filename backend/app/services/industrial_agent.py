@@ -72,6 +72,141 @@ __all__ = [
     "agent",
 ]
 
+# ============================================================
+# 规范渲染器型号映射（renderers/registry.MODELS）
+# ------------------------------------------------------------
+# 自然语言 → 程序生成分为两路：
+#   1) 规范型号（4 PLC × 5 机器人 = 9 款）：走新建渲染器，
+#      输出与 Modbus 地址表对齐、可导入厂家软件（GX Works3 / TIA /
+#      RobotStudio / OrangeEdit / ROBOGUIDE…）直接编译的程序；
+#   2) 其余旧型号：保持 LadderGenerator 兼容行为，不破坏既有链路。
+#
+# PLC 键两边已一致（siemens_s7_1200 / siemens_s7_1500 /
+# mitsubishi_fx5u / inovance_h3u）；机器人键需重映射，
+# 因为旧 ROBOT_MODELS 用 abb_irb2600_12_185 / kuka_kr_agilus /
+# efort_estar，而新 MODELS 用 abb_irb2600 / kuka_kr6 / efort_er6a_c10。
+_ROBOT_SPEC_MAP = {
+    "abb_irb2600_12_185": "abb_irb2600",
+    "kuka_kr_agilus": "kuka_kr6",
+    "efort_estar": "efort_er6a_c10",
+}
+# 校验器族 → 展示用语言名（填到前端机器人程序标题）
+_LANG_LABEL = {
+    "fx5u_il": "IL", "h3u_il": "IL", "scl": "SCL",
+    "rapid": "RAPID", "krl": "KRL", "tp": "TP", "efort": "VOC",
+}
+
+
+# ============================================================
+# 工艺语义判定
+# ============================================================
+# 【为什么需要这个函数】
+# agent_catalog.ACTION_SYNONYMS 里没有「搬运」这个常用词，
+# 于是「搬运500g物料从工位A到工位B」命中 0 次，被兜底成 move，
+# 渲染出来就是「Home→目标点→Home」三步，与实际要的取放流程不符。
+# 这里用「同时出现取料侧 + 放料侧」的语义特征把它判回 pick_place。
+_PICK_SIDE = ("取料", "工位A", "A工位", "抓取", "取件", "上料", "吸取", "夹取")
+_PLACE_SIDE = ("放料", "工位B", "B工位", "放置", "放件", "下料", "放到", "摆到")
+
+
+def _looks_like_pickplace(text: str) -> bool:
+    """
+    判断文本是否描述「从一个位置取、放到另一个位置」的取放/搬运工艺。
+
+    条件：取料侧关键词 + 放料侧关键词同时出现，
+    或出现「搬运/移载/转序」这类明确的取放语义词。
+    """
+    has_pick = any(w in text for w in _PICK_SIDE)
+    has_place = any(w in text for w in _PLACE_SIDE)
+    if has_pick and has_place:
+        return True
+    # 以下任一明确取放语义词出现即为取放/搬运（2026-10-29 补：
+    # 原表只有「搬运」没有「搬取」，导致「搬取物料」落空被兜底成 move）。
+    if any(w in text for w in ("搬运", "移载", "转序", "转运", "上料到下料",
+                               "搬取", "取放", "上下料", "物料装卸",
+                               "装卸物料", "物料搬运", "取物料", "搬物料")):
+        return True
+    # 「搬运动词 + 物料」组合（如「搬取物料」「取走物料」）在语义上就是取放，
+    # 即使没出现「搬运」整词也应判为 pick_place，否则会兜底成 move。
+    if "物料" in text and any(v in text for v in ("搬", "取", "拿", "夹", "吸", "卸")):
+        return True
+    return False
+
+
+# ============================================================
+# 换刀工艺判定
+# ============================================================
+# 【为什么需要单独判】
+# ACTION_SYNONYMS 是**字面子串**匹配，用户实际说的
+# 「更换2号工具」「换2号刀」「换成3号夹具」中间都插了具体工具号，
+# 「更换工具」「换刀」这些整词一个都匹配不上，结果兜底成 move，
+# 生成一段「Home→目标点→Home」的点位程序，完全没有换刀动作。
+# 这里用「换/更换/切换 + 工具/刀/夹具」分离匹配，允许中间插工具号。
+_TOOL_VERB = ("更换", "换", "切换", "快换", "替换", "装上", "卸下")
+# 【2026-10-29 补】原名词表缺「机器人/机械臂」，导致「更换机器人」找不到工具名词
+# 被兜底成 move。现场口语里「换机器人」通常指换末端执行器（单工位演示没有真换整机），
+# 加进来后「更换机器人/换机械臂」能正确判为 tool_change。
+_TOOL_NOUN = ("工具", "刀", "夹具", "末端执行器", "手爪", "快换盘",
+              "机械手", "机器人", "机械臂")
+
+
+def _io_map_for(plc_id: str, action: str) -> dict:
+    """
+    规范渲染链路也要产出 IO 分配表（前端「IO 映射」面板的数据源）。
+
+    原实现只有旧的 LadderGenerator 分支才填 io_map，规范型号走
+    `_generate_spec` 时该字段恒为空 `{}`，前端面板整块空白，
+    `test_logic_check.py` 的 `io_map["count"]` 直接 KeyError。
+    这里复用与逻辑校验同一份 `standard_io_map`，保证两侧地址一致。
+    """
+    try:
+        from backend.app.services.logic_validator import standard_io_map
+        return standard_io_map(plc=plc_id, action=action).to_dict()
+    except Exception:      # 地址表不可用时不应拖垮整条生成链路
+        return {}
+
+
+def _looks_like_tool_change(text: str) -> bool:
+    """
+    判断是否为换刀/换末端工具工艺。
+
+    允许动词与名词之间插入工具号：「更换2号工具」「换3号刀」。
+    """
+    for v in _TOOL_VERB:
+        if v not in text:
+            continue
+        for n in _TOOL_NOUN:
+            if n not in text:
+                continue
+            # 动词必须在名词之前，且中间只隔工具号/修饰词
+            iv, iN = text.find(v), text.find(n)
+            if iv < iN and len(text[iv + len(v):iN]) <= 6:
+                return True
+    # 「末端工具」「快换盘」这类无需动词也明确是换刀场景
+    return any(w in text for w in ("末端工具", "快换盘", "工具快换"))
+
+
+# ============================================================
+# 参数 → 安全码（越界时报告里给对应的语义化错误码）
+# ============================================================
+# 原先的映射是「x/y/z 之外一律 ACC_LIMIT」，于是抬升高度偏小
+# 被报成「加速度不得过大」，现场照着改会改错参数。
+_PARAM_SAFETY_CODE = {
+    "speed":   "SPEED_LIMIT",
+    "acc":     "ACC_LIMIT",
+    "grip_f":  "GRIP_FORCE_LIMIT",
+    "x":       "COORD_OUT_OF_WORKSPACE",
+    "y":       "COORD_OUT_OF_WORKSPACE",
+    "z":       "COORD_OUT_OF_WORKSPACE",
+    "height":  "HEIGHT_LIMIT",
+    "tool_id": "TOOL_ID_LIMIT",
+    "amount":  "GLUE_AMOUNT_LIMIT",
+    "width":   "GLUE_WIDTH_LIMIT",
+    "current": "WELD_CURRENT_LIMIT",
+    "time":    "WELD_TIME_LIMIT",
+    "radius":  "RADIUS_LIMIT",
+}
+
 
 # ============================================================
 # 七、智能体主服务
@@ -167,6 +302,20 @@ class IndustrialAgent:
         if action not in ACTIONS:
             return None
 
+        # 【2026-10-29 补：别让大模型替残缺输入硬挑一个工艺】
+        # AGENT_SYSTEM_PROMPT 只列了 6 个工艺动作、没有 unknown 这个出口，
+        # 等于逼模型「必须选一个」。实测输入「最后机器人。」「机器人」
+        # 都被判成 move（移动）—— 于是界面又出现「输入什么都生成移动」的观感，
+        # 与用户早先反馈的伪硬编码是同一症状。
+        # 这里用与口令解析器同一套「裸宾语」判据（只提对象、无动作词）否决它：
+        # 宁可回「识别不到」，也不产出这段猜出来的程序。
+        from backend.app.services.command_parser import _is_bare_object
+        bare = _is_bare_object(text)
+        if bare:
+            logger.info("大模型把残缺描述 %r 判成 %s，按裸宾语规则否决",
+                        text, action)
+            return None
+
         params = data.get("params", {}) or {}
         # 强制转数字，剔除非法值
         clean: dict[str, Any] = {}
@@ -189,8 +338,39 @@ class IndustrialAgent:
         关键词兜底抽取。
 
         即使大模型完全不可用，也能解析基本需求——
-        工业现场不能因为断网就瘫痪。
+        工业现场不能因为断网就瘫痪（始终返回结构化结果、不崩）。
+
+        【认不出就诚实报「识别不到」】
+        逐词打分后仍无命中、且非搬运/换刀复合工艺时，不再兜底成 "move"——
+        硬塞一个「移动」假动作既误导现场、也像硬编码。
+        改为返回 ok=False / action="unknown" / action_name="识别不到"，
+        由上层（run/parse）决定是否交大模型后台纠正。
+
+        【优先级：复合工艺先判】
+        「搬运A到B」同时含「取」与「放」两侧语义，
+        逐词命中数打分会把动作撕成 pick 或 place（取料/放料各命中一次），
+        都不是用户要的完整取放流程。所以先判复合工艺，命中就不再做单词打分。
         """
+        if _looks_like_pickplace(text):
+            # 参数用 pick 的规则抽取（含 speed/acc/grip_f/height），
+            # 不能用 move 的规则——move 只有 x/y/z，会把「高度提升15mm」
+            # 错分到 x 上，且没有 height 导致抬升高度丢失。
+            params = self._extract_numbers(text, "pick")
+            # 「500g」是负载不是速度，从 speed 里剔除，避免 500 被当成速度
+            m_g = re.search(r'(\d+(?:\.\d+)?)\s*g(?![a-zA-Z])', text)
+            if m_g:
+                g = float(m_g.group(1))
+                if params.get("speed") == g:
+                    params.pop("speed", None)
+            return {
+                "ok": True,
+                "action": "pick_place",
+                "action_name": "取放/搬运",
+                "params": params,
+                "confidence": 0.75,
+                "note": "识别为取放/搬运复合工艺",
+            }
+
         action = None
         best_hits = 0
         for act, words in ACTION_SYNONYMS.items():
@@ -199,15 +379,34 @@ class IndustrialAgent:
                 best_hits = hits
                 action = act
 
+        # 换刀工艺优先于单词打分：字面表匹配不到「更换2号工具」这类说法，
+        # 会被兜底成 move，丢掉整个换刀流程。
+        if _looks_like_tool_change(text):
+            action = "tool_change"
+            best_hits = max(best_hits, 1)
+
+        # 【2026-10-29 复核：不再用 move 兜底】
+        # 认不出就诚实报「识别不到」，绝不硬塞一个「移动」假动作——
+        # 既误导现场、也像硬编码（用户实测无论输入什么都生成「移动」）。
+        # auto 模式下后台 LLM 仍在跑，前端轮询拿到结果后会自行纠正。
         if action is None:
-            action = "move"
+            return {
+                "ok": False,
+                "action": "unknown",
+                "action_name": "识别不到",
+                "params": {},
+                "confidence": 0.0,
+                "note": "关键词未匹配到任何工艺动作",
+                "hint": ("支持：取件 / 放件 / 涂胶 / 点焊 / 移动 / 换刀；"
+                         "搬运=取放，更换机器人=换末端工具"),
+            }
 
         params = self._extract_numbers(text, action)
 
         return {
             "ok": True,
             "action": action,
-            "action_name": ACTIONS[action]["name"],
+            "action_name": ACTIONS.get(action, {}).get("name", action),
             "params": params,
             "confidence": 0.6 if best_hits else 0.4,
             "note": "关键词兜底解析（大模型未响应）",
@@ -231,23 +430,31 @@ class IndustrialAgent:
         params: dict[str, Any] = {}
 
         # 参数的别称→ 参数名。覆盖现场口语的各种说法。
+        #
+        # 【2026-10-29 修正：单字母别名会互相抢匹配】
+        # 原表里 acc 带单字母 "a"、height 带 "h"、time 带 "t" 等，
+        # 于是「高度提升15mm」中「高度」被当成加速度（a），15 落到 acc，
+        # 导致 ACC_LIMIT 报警并把高度彻底丢失。
+        # 规则：**中文关键词优先且必须放在前面，单字母别名只在
+        # 「形如 x=300 / h=15」这类显式赋值里用**（见规则2），
+        # 中文别名一律不收单字母。
         aliases = {
             "speed":   ["速度", "速率", "走速", "移动速度", "涂胶速度",
-                        "焊接速度", "speed", "v"],
-            "acc":     ["加速度", "加速", "acc", "a"],
-            "grip_f":  ["夹持力", "夹力", "夹紧力", "抓力", "力度",
-                        "grip", "force", "f"],
-            "height":  ["高度", "抬升", "抬起", "抬升高度", "h"],
-            "amount":  ["胶量", "用量", "剂量", "胶", "amount", "q"],
-            "width":   ["胶宽", "宽度", "线宽", "width", "w"],
-            "current": ["电流", "焊接电流", "current", "i"],
-            "time":    ["时间", "时长", "焊接时间", "time", "t"],
-            "x":       ["x坐标", "x轴", "x"],
-            "y":       ["y坐标", "y轴", "y"],
-            "z":       ["z坐标", "z轴", "高度z", "z"],
-            "radius":  ["半径", "圆弧半径", "r", "radius"],
-            "tool_id": ["工具号", "换到", "第几号工具", "刀号", "工具"],
-            "shape":   ["形状", "轨迹", "圆形", "圆弧", "直线"],
+                        "焊接速度", "运行速度"],
+            "acc":     ["加速度", "加速"],
+            "grip_f":  ["夹持力", "夹力", "夹紧力", "抓力", "力度"],
+            "height":  ["提升高度", "抬升高度", "高度提升", "高度抬升",
+                        "高度", "抬升", "抬起", "提升"],
+        "amount":  ["胶量", "用量", "剂量", "出胶量"],
+        "width":   ["胶宽", "线宽", "宽度"],
+        "current": ["焊接电流", "电流"],
+        "time":    ["焊接时间", "时长", "时间"],
+        "x":       ["x坐标", "x轴", "X坐标"],
+        "y":       ["y坐标", "y轴", "Y坐标"],
+        "z":       ["z坐标", "z轴", "Z坐标"],
+        "radius":  ["圆弧半径", "半径"],
+        "tool_id": ["工具号", "刀号", "几号工具", "第几号工具"],
+        "shape":   ["轨迹形状", "形状", "轨迹"],
         }
 
         # 规则1：关键词 + 紧跟数字（就近匹配，最可靠）
@@ -262,14 +469,47 @@ class IndustrialAgent:
                 if m:
                     params[pname] = float(m.group(1))
                     break
+                # 规则1b：关键词与数字被拆开的语序，如「高度提升15mm」
+                # 「高度」在前、「提升」在中、数字在后，直接用「高度」+数字
+                # 匹配不到（中间隔了「提升」），这里允许关键词后 6 个字内出现数字。
+                m2 = re.search(
+                    re.escape(w) + r"[^\d，。；,;]{0,6}?(\d+(?:\.\d+)?)", text)
+                if m2:
+                    params[pname] = float(m2.group(1))
+                    break
             if pname in params:
                 continue
 
         # 规则2：形如「x=300」的显式赋值
-        for m in re.finditer(r"([xyz])\s*[:：=]\s*(\d+(?:\.\d+)?)", text):
-            pname = m.group(1)
+        #     ⚠️ 必须忽略大小写：用户写的是「X=300 Y=200 Z=100」，
+        #     原正则只认小写 [xyz]，大写全漏，三个坐标于是落到
+        #     兜底规则里按顺序对位，变成 speed=300/x=200/y=100 —— 全错位。
+        for m in re.finditer(r"([xyzXYZ])\s*[:：=]\s*(-?\d+(?:\.\d+)?)",
+                             text):
+            pname = m.group(1).lower()
             if pname in spec:
                 params[pname] = float(m.group(2))
+
+        # 规则2a2：「X坐标300」这种键在前、数字在后的写法
+        for m in re.finditer(r"([xyzXYZ])\s*坐标\s*[:：为=]?\s*(-?\d+(?:\.\d+)?)",
+                             text):
+            pname = m.group(1).lower()
+            if pname in spec and pname not in params:
+                params[pname] = float(m.group(2))
+
+        # 规则2a：工具号是「数字在前、名词在后」的语序
+        #     「更换2号工具」「换3号刀」「换成2号夹具」
+        #     —— 「工具号」「刀号」这种名词在前的写法极少出现在口语里，
+        #     只靠 aliases 基本抽不到，必须单独按「N号+工具名词」抽。
+        if "tool_id" in spec and "tool_id" not in params:
+            m = re.search(
+                r"(\d+)\s*号\s*(?:工具|刀|夹具|末端执行器|手爪)", text)
+            if m is None:
+                # 「更换工具为 3 号」「工具换到 2」
+                m = re.search(
+                    r"(?:工具|刀|夹具)[^\d，。；,;]{0,4}(\d+)\s*号", text)
+            if m:
+                params["tool_id"] = float(m.group(1))
 
         # 规则2b：轨迹类型要把中文说法转成枚举值
         # 因为 shape 是字符串参数，程序里比对的是 "circle"/"line"，
@@ -281,11 +521,31 @@ class IndustrialAgent:
                 params["shape"] = "line"
 
         # 规则3：兜底——没匹配到就按顺序对位（总比丢掉好）
+        # 规则3：兜底——没匹配到才按顺序对位
+        #     ⚠️ 原先只要 params 为空就按顺序对位，结果在
+        #     「点焊作业，高度提升15mm」里，15 是**抬升高度**，
+        #     却被塞给焊接速度（speed=15），既不真实又触发 SPEED_LIMIT。
+        #     根因是：兜底只看「本动作的参数是否匹配到」，
+        #     不看「这个数字前面有没有语义词已经声明了归属」。
+        #     所以兜底前先把**已被任何语义词占用**的数字剔除
+        #     （含本动作没有的参数，如 weld 没有 height 时的「高度提升」），
+        #     剩下的无主数字才按顺序对位。
         if not params:
-            numbers = re.findall(r"\d+(?:\.\d+)?", text)
+            all_words = [w for ws in aliases.values() for w in ws]
+            free_nums = []
+            for m in re.finditer(r"\d+(?:\.\d+)?", text):
+                head = text[max(0, m.start() - 8):m.start()]
+                if any(w in head for w in all_words):
+                    continue        # 该数字归属已被语义词声明，跳过
+                # 带「不属于速度」量纲的数字也跳过（mm / N / mL / A）
+                tail = text[m.end():m.end() + 3]
+                if re.match(r"\s*(mm|N\b|mL|A\b|g\b)", tail):
+                    continue
+                free_nums.append(float(m.group(0)))
+
             names = list(spec.keys())
-            for i, num in enumerate(numbers[:len(names)]):
-                params[names[i]] = float(num)
+            for i, num in enumerate(free_nums[:len(names)]):
+                params[names[i]] = num
 
         return params
 
@@ -301,13 +561,18 @@ class IndustrialAgent:
         """
         spec = ACTIONS.get(action)
         if spec is None:
-            return {
-                "passed": False,
-                "level": "ERROR",
-                "message": f"未知动作：{action}",
-                "violations": [],
-                "params": dict(params),
-            }
+            # pick_place（取放/搬运）是复合工艺，不在 ACTIONS 里——
+            # 它由 pick 与 place 拼成，参数用 pick 的规格（含 height/grip_f）。
+            if action == "pick_place":
+                spec = ACTIONS["pick"]
+            else:
+                return {
+                    "passed": False,
+                    "level": "ERROR",
+                    "message": f"未知动作：{action}",
+                    "violations": [],
+                    "params": dict(params),
+                }
 
         violations: list[dict] = []
         safe: dict[str, Any] = {}
@@ -350,10 +615,12 @@ class IndustrialAgent:
 
             if val < pspec["min"] or val > pspec["max"]:
                 new_val = max(pspec["min"], min(pspec["max"], val))
-                code = "COORD_OUT_OF_WORKSPACE" if pname in ("x", "y", "z") \
-                    else ("GRIP_FORCE_LIMIT" if pname == "grip_f" else
-                          ("SPEED_LIMIT" if pname == "speed" else
-                           "ACC_LIMIT"))
+                # 【每个参数用自己语义的安全码】
+                # 原先是「x/y/z → 坐标，grip_f → 夹持力，speed → 速度，
+                # 其余一律 ACC_LIMIT」，于是「抬升高度 15mm 偏小」
+                # 被报成「加速度不得过大，防止机械冲击」——文案完全对不上，
+                # 现场人员照着改会改错参数。
+                code = _PARAM_SAFETY_CODE.get(pname, "PARAM_LIMIT")
                 violations.append({
                     "code": code,
                     "param": pname,
@@ -384,19 +651,183 @@ class IndustrialAgent:
                 "level": "MEDIUM",
             })
 
-        has_critical = any(v["level"] == "CRITICAL" for v in violations)
+        # 【严重级分档：告警 ≠ 阻断】
+        # 原先只要有任意 violation 就一律标 HIGH，于是「焊接没写电流」
+        # 这种**用默认值即可安全生产**的 MEDIUM 提示，会把合法程序
+        # 判成「不可下发」，误伤面很大。
+        # 现在按最高严重级如实返回，由 layers.safety 只对
+        # HIGH/CRITICAL（= 参数被强制钳制，说明用户意图与安全边界冲突）拦停。
+        order = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+        worst = max((v["level"] for v in violations), key=lambda x: order.get(x, 0),
+                    default="")
+        level = worst or "OK"
+        if not violations:
+            msg = "参数全部在安全范围内"
+        elif order.get(level, 0) <= order["MEDIUM"]:
+            msg = f"发现 {len(violations)} 处提示（已用安全默认值补全，可下发）"
+        else:
+            msg = f"发现 {len(violations)} 处问题，已自动修正"
         return {
             "passed": not violations,
-            "level": "CRITICAL" if has_critical else
-                     ("HIGH" if violations else "OK"),
-            "message": ("参数全部在安全范围内" if not violations
-                        else f"发现 {len(violations)} 处问题，已自动修正"),
+            "level": level,
+            "blocking": order.get(level, 0) >= order["HIGH"],
+            "message": msg,
             "violations": violations,
             "params": safe,
             "clamped_count": clamped,
         }
 
     # ---------- 第三步：程序生成 + 语法校验 ----------
+
+    def _spec_ids(self, plc_key: str, robot_key: str):
+        """
+        把旧型号键解析成规范渲染器型号 id。
+
+        返回 (plc_id, robot_id)；只要 PLC 或机器人任一方不在规范矩阵里，
+        就返回 None —— 此时 run() 应回退到 LadderGenerator 旧链路。
+        """
+        from backend.app.renderers.registry import MODELS
+        plc_id = plc_key                      # PLC 键已对齐，无需映射
+        robot_id = _ROBOT_SPEC_MAP.get(robot_key, robot_key)
+        pm = MODELS.get(plc_id)
+        rm = MODELS.get(robot_id)
+        if pm and rm and pm["category"] == "plc" and rm["category"] == "robot":
+            return plc_id, robot_id
+        return None
+
+    def _generate_spec(self, plc_id: str, robot_id: str,
+                       parsed: dict, checked: dict, text: str = ""):
+        """
+        规范型号的生成 + 证据化校验（替代 LadderGenerator + LadderValidator）。
+
+        用与 Modbus 地址表对齐的渲染器产出可编译程序，再用 validator 包做
+        证据化校验，输出 `prog` / `vresult` / `lresult` 三种与旧链路同构的对象，
+        使 run() 下游（layers、stats、前端）无需改动即可消费。
+        """
+        from backend.app.renderers.registry import MODELS, render_model
+        from backend.app.renderers.fx5u_il import IRProgram
+        from backend.app.renderers.plc_recipe import build_recipe, ACTION_CN
+        from backend.app.validator.registry import validate_code
+        from backend.app.services.logic_validator import standard_io_map
+
+        pm = MODELS[plc_id]
+        rm = MODELS[robot_id]
+        params = checked.get("params", {})
+        speed = float(params.get("speed", 50))
+        # 不同动作高度参数名不同：pick/place/glue/weld 用 height，move 用 z
+        lift = float(params.get("height", params.get("z", 0)))
+        name = parsed.get("action_name") or "搬运"
+
+        # ---------- 工艺动作：这是决定机器人程序主体的关键 ----------
+        # 【为什么必须传下去】
+        # IRProgram 原先没 action 字段，各模板主体又都是写死的搬运十点序，
+        # 于是「换个命令」后只有头部注释和 lift 在变，主体一直是搬运。
+        # 现在把解析出的 action 一路传到 action_plan.build_plan()，
+        # 6 种工艺各走各的步骤序列。
+        action = parsed.get("action") or "pick_place"
+        # 「搬运/取放」这个语义在 ACTION_SYNONYMS 里没有独立键，
+        # 由文本特征判定：同时提到取料位与放料位才算完整取放。
+        if action == "move" and _looks_like_pickplace(text):
+            action = "pick_place"
+
+        # 直接从自然语言补两类参数（ACTIONS 未定义 payload，
+        # 且「高度提升 Nmm」常被旧抽取器误分给 x，这里用正则兜底，更贴合用户原话）
+        m_lift = re.search(
+            r'(高度提升|抬升|抬起|提升高度|抬升高度|提升)\D{0,6}?(\d+(?:\.\d+)?)',
+            text)
+        if m_lift:
+            lift = float(m_lift.group(2))
+        m_payload = re.search(r'(\d+(?:\.\d+)?)\s*g(?![a-zA-Z])', text)
+        payload_g = float(m_payload.group(1)) if m_payload else 0.0
+
+        # 涂胶轨迹形状：圆/弧 → circle，否则直线
+        shape = "circle" if re.search(r"圆|弧|circular|arc", text, re.I) else "line"
+        # 换刀目标工具号
+        m_tool = re.search(r'(\d+)\s*号(?:工具|刀|夹具)', text)
+        tool_id = int(m_tool.group(1)) if m_tool else int(
+            params.get("tool_id", 2))
+
+        ir = IRProgram(
+            process_name=name,
+            plc_name=pm["name"],
+            robot_name=rm["name"],
+            speed=speed,
+            payload_g=payload_g,
+            lift_mm=lift,
+            action=action,
+            tool_id=tool_id,
+            shape=shape,
+            # 工艺专属参数原样透传给 PLC 配方层，否则 x/y/z、amount、current
+            # 这些会被默默丢掉，配方只剩默认值。
+            params=dict(params or {}),
+        )
+
+        po = render_model(plc_id, ir)
+        ro = render_model(robot_id, ir)
+
+        plc_code = po["code"] or ""
+        # KRL 的 .DAT 数据表一并在机器人程序块中展示
+        if ro.get("dat"):
+            robot_code = (ro["code"]
+                          + "\n\n'===== 数据表 .DAT =====\n" + ro["dat"])
+        else:
+            robot_code = ro["code"] or ""
+
+        pr = validate_code(po["family"], plc_code)
+        rr = validate_code(ro["family"], ro["code"], action=action,
+                           dat=ro.get("dat"), lift_mm=lift)
+
+        _rec = build_recipe(action, params=dict(params or {}), lift_mm=lift,
+                            tool_id=tool_id, speed=speed,
+                            payload_g=payload_g, shape=shape)
+
+        prog = {
+            "ladder": plc_code.splitlines(),
+            "robot_program": robot_code.splitlines(),
+            "plc_name": pm["name"],
+            "robot_name": rm["name"],
+            "robot_lang": _LANG_LABEL.get(ro["family"], ro["family"]),
+            "lines": len(plc_code.splitlines()),
+            "plc_family": po["family"],
+            "robot_family": ro["family"],
+            # 新结构化报告，供前端/调试直接取用
+            "report": {"plc": pr.to_dict(), "robot": rr.to_dict()},
+            # 工艺配方（PLC 下发给机器人的工艺号与参数），供前端展示
+            # 必须与渲染器里下发的那一份用同一套参数，否则前端显示的
+            # 配方值与实际生成到 PLC 程序里的值会对不上。
+            "recipe": {
+                "action": action,
+                "code": _rec.code,
+                "name": _rec.name,
+                "words": [
+                    {"reg": "D%d" % (203 + w.offset), "name": w.name,
+                     "label": w.label, "value": w.value, "unit": w.unit}
+                    for w in _rec.words
+                ],
+            },
+            # IO 分配表：规范链路也要产出，否则前端「IO 映射」面板空着
+            # （原实现只有旧的 LadderGenerator 分支才填，规范型号全空）
+            "io_map": _io_map_for(plc_id, action),
+        }
+
+        items = pr.items + rr.items
+        syntax_ok = (pr.overall != "failed") and (rr.overall != "failed")
+        vresult = {
+            "valid": syntax_ok,
+            "score": 100.0 if syntax_ok else 0.0,
+            "errors": [i.detail for i in items if not i.passed],
+            "spec_based": True,
+        }
+        lresult = {
+            "valid": syntax_ok,
+            "conflicts": [i.detail for i in items
+                          if not i.passed and i.severity == "error"],
+            "error_count": sum(1 for i in items
+                               if not i.passed and i.severity == "error"),
+            "warning_count": sum(1 for i in items
+                                 if not i.passed and i.severity != "error"),
+        }
+        return prog, vresult, lresult
 
     def run(self, text: str, plc: str = DEFAULT_PLC,
             robot: str = DEFAULT_ROBOT,
@@ -425,6 +856,7 @@ class IndustrialAgent:
         source = "keyword"
 
         if use_llm == "auto":
+            # 关键词没认出来时仍让后台 LLM 尝试纠正（前端轮询取回）
             self._spawn_parse_task(text)
         elif use_llm is True:
             got = self._parse_with_llm(text)
@@ -433,32 +865,49 @@ class IndustrialAgent:
                 source = "llm"
         parsed = dict(parsed)
         parsed["source"] = source
+        # auto 模式下后台 LLM 仍在跑，前端靠 ai_pending 决定是否轮询纠正
+        parsed["ai_pending"] = (use_llm == "auto")
 
+        # 关键词、大模型都没认出来 → 诚实报「识别不到」，绝不硬塞「移动」假动作。
+        # 返回结构化结果（带 ai_pending 让前端继续轮询 LLM 兜底），不崩、不误生成。
         if not parsed.get("ok"):
-            return {"ok": False, "error": parsed.get("error", "解析失败")}
+            return self._unknown_result(
+                text, parsed,
+                ai_pending=(use_llm == "auto"),
+                elapsed_ms=(time.perf_counter() - t0) * 1000,
+            )
 
         # 2. 安全校验
         checked = self.validate(parsed["action"], parsed["params"])
 
         # 3. 生成程序（用校验后的安全参数，不用大模型原始值）
-        prog = LadderGenerator.generate(
-            action=parsed["action"], params=checked["params"],
-            plc=plc, robot=robot)
+        #     规范型号走新建渲染器（与 Modbus 地址表对齐、可导入厂家软件编译）；
+        #     其余型号保持 LadderGenerator 兼容行为。
+        io_alloc = None
+        spec = self._spec_ids(plc, robot)
+        if spec:
+            prog, vresult, lresult = self._generate_spec(
+                spec[0], spec[1], parsed, checked, text)
+            prog["spec_generated"] = True
+        else:
+            prog = LadderGenerator.generate(
+                action=parsed["action"], params=checked["params"],
+                plc=plc, robot=robot)
 
-        # 4. 语法校验（助记符/操作数格式）
-        vresult = LadderValidator.validate(prog["ladder"], plc=plc)
+            # 4. 语法校验（助记符/操作数格式）
+            vresult = LadderValidator.validate(prog["ladder"], plc=plc)
 
-        # 4b. 逻辑冲突 + IO 端口冲突校验（官方 2.2.1 明文要求）
-        # 语法正确 ≠ 程序能跑，工业现场的事故多是这两类。
-        # 延迟导入避免循环依赖：logic_validator 依赖本文件的 PLC_DIALECTS。
-        from backend.app.services.logic_validator import (
-            LogicValidator,
-            standard_io_map,
-        )
-        io_alloc = standard_io_map(plc=plc, action=parsed["action"])
-        lresult = LogicValidator.validate(
-            prog["ladder"], io_alloc.items, plc=plc,
-            action=parsed["action"], params=checked["params"])
+            # 4b. 逻辑冲突 + IO 端口冲突校验（官方 2.2.1 明文要求）
+            # 语法正确 ≠ 程序能跑，工业现场的事故多是这两类。
+            # 延迟导入避免循环依赖：logic_validator 依赖本文件的 PLC_DIALECTS。
+            from backend.app.services.logic_validator import (
+                LogicValidator,
+                standard_io_map,
+            )
+            io_alloc = standard_io_map(plc=plc, action=parsed["action"])
+            lresult = LogicValidator.validate(
+                prog["ladder"], io_alloc.items, plc=plc,
+                action=parsed["action"], params=checked["params"])
 
         # 5. 耗时只统计到「程序可用」为止，这才是官方指标的含义
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -476,7 +925,10 @@ class IndustrialAgent:
         layers = {
             "safety": {
                 "name": "安全校验",
-                "valid": checked["level"] in ("OK", "INFO"),
+                # 只有 HIGH/CRITICAL（参数被钳制，意图越界）才拦停；
+                # MEDIUM 是「缺参数已用默认值补全」，程序本身可安全下发。
+                "valid": checked["level"] in ("OK", "INFO") or
+                         not checked.get("blocking", False),
                 "level": checked["level"],
                 "issues": checked["violations"],
                 "desc": "参数是否越界（AI 输出的第一道关）",
@@ -508,7 +960,9 @@ class IndustrialAgent:
             "program": prog,
             "syntax": vresult,
             "logic": lresult,
-            "io_map": io_alloc.to_dict(),
+            # io_alloc 只有旧链路才赋值；规范链路把 IO 表放在 prog["io_map"] 里
+            "io_map": (io_alloc.to_dict() if io_alloc
+                       else (prog.get("io_map") or {})),
             "layers": layers,
             "deployable": all_pass,
             "deploy_note": ("三层校验全过，可直接下发现场设备"
@@ -518,6 +972,51 @@ class IndustrialAgent:
             "metric_ok": elapsed_ms <= 5000,   # 官方要求 ≤5 秒
             "metric_limit_ms": 5000,
             "ai_pending": use_llm == "auto",
+        }
+
+    def _unknown_result(self, text: str, parsed: dict,
+                        ai_pending: bool, elapsed_ms: float = 0.0) -> dict:
+        """
+        识别不到任何工艺动作时返回的诚实结果。
+
+        绝不硬塞一个「移动」假动作：无动作就无程序、无校验、不可下发。
+        auto 模式下 ai_pending=True，前端据此继续轮询后台 LLM，
+        若大模型认得出来会自行纠正（渐进式增强）。
+        """
+        parsed = dict(parsed) if parsed is not None else {}
+        parsed["ai_pending"] = ai_pending
+        return {
+            "ok": True,
+            "input": text,
+            "parsed": parsed,   # ok:False / action:"unknown" / action_name:"识别不到"
+            "validation": {
+                "passed": False, "level": "UNKNOWN", "blocking": True,
+                "violations": [], "params": {},
+            },
+            "program": {
+                "ladder": [], "robot_program": [], "lines": 0,
+                "plc_name": "", "robot_name": "", "robot_lang": "",
+            },
+            "syntax": {"valid": False, "score": 0, "errors": []},
+            "logic": {"valid": False, "error_count": 0,
+                      "warning_count": 0, "conflicts": []},
+            "io_map": {},
+            "layers": {
+                "safety": {"name": "安全校验", "valid": False,
+                           "level": "UNKNOWN", "issues": [],
+                           "desc": "未识别到工艺，无参数可校验"},
+                "syntax": {"name": "语法校验", "valid": False,
+                           "score": 0, "issues": [],
+                           "desc": "无程序可校验"},
+                "logic": {"name": "逻辑与 IO 冲突校验", "valid": False,
+                          "error_count": 0, "warning_count": 0,
+                          "issues": [], "desc": "无程序可校验"},
+            },
+            "deployable": False,
+            "deploy_note": "未能识别工艺动作，未生成程序（不会硬塞假动作）",
+            "cost_ms": round(elapsed_ms, 2),
+            "metric_ok": True,
+            "ai_pending": ai_pending,
         }
 
     def _spawn_parse_task(self, text: str) -> None:

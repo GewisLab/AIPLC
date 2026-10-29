@@ -1,0 +1,132 @@
+// ============================================================
+// MAIN - {{ process_name }} 工艺  (SCL / 西门子 TIA Portal 可编译)
+// 工艺: {{ action_cn }}（{{ action }}）  工艺号 {{ recipe.code }}
+// PLC: {{ plc_name }}   CPU: {{ cpu_label }}
+// Robot: {{ robot_name }}
+// 参数: speed={{ speed }}mm/s  payload={{ payload_int }}g  lift={{ lift_mm }}mm
+// 生成时间: {{ timestamp }}   版本: {{ version }}
+// IO映射（与 FX5U 六要素一一对应）:
+//   启动按钮  %I0.0  / 停止按钮(常闭) %I0.1  / 安全门(常闭) %I0.2
+//   工件到位  %I0.3  / 机器人完成反馈   %I0.4
+//   启动请求  %Q0.0  / 超时报警         %Q0.1
+//   系统就绪  %M0.0  / 工序完成标志     %M0.1
+//   速度字    %MW200 (= DB_Params.Speed , FX5U D200 等价)
+//   负载字    %MW202 (= DB_Params.Payload, FX5U D201 等价)
+//   工艺号    {{ recipe_code_addr }}（本工艺 = {{ recipe.code }}，{{ action_cn }}）
+//   工艺参数  %MW206 起 共 {{ recipe.word_count }} 个字（含义随工艺变化）
+// ============================================================
+
+
+// ===== 数据块 DB_Params（速度 / 负载 / 工艺配方，对应 FX5U D200 起）=====
+DATA_BLOCK "DB_Params"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+   STRUCT
+      Speed : Int;    // 机器人速度设定，对应 FX5U D200 / %MW200
+      Payload : Int;  // 负载质量(g)，对应 FX5U D201 / %MW202
+      ActionCode : Int; // 工艺号，对应 FX5U D202 / {{ recipe_code_addr }}
+{% for row in recipe_rows %}      R_{{ row.name }} : Int;  // {{ row.note }} → FX5U D{{ 203 + loop.index0 }} / {{ row.addr }}
+{% endfor %}   END_STRUCT;
+BEGIN
+   Speed := 0;
+   Payload := 0;
+   ActionCode := 0;
+{% for row in recipe_rows %}   R_{{ row.name }} := 0;
+{% endfor %}END_DATA_BLOCK
+
+
+// ===== FC1 "RobotHandshake"（对应 FX5U 六要素主体逻辑）=====
+FUNCTION "RobotHandshake" : Void
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      StartPB AT %I0.0 : Bool;           // 启动按钮（对应 FX5U X000）
+      StopPB AT %I0.1 : Bool;            // 停止按钮常闭（对应 FX5U X001）
+      SafetyDoorClosed AT %I0.2 : Bool;  // 安全门常闭（对应 FX5U X002）
+      PartPresent AT %I0.3 : Bool;       // 工件到位传感器（对应 FX5U X003）
+      RobotDone AT %I0.4 : Bool;         // 机器人完成反馈（对应 FX5U X010）
+{% for addr, note in extra_interlocks %}      Interlock{{ loop.index }} AT {{ addr }} : Bool;  // {{ note }}（本工艺专属联锁）
+{% endfor %}   END_VAR
+
+   VAR_OUTPUT
+      StartReq AT %Q0.0 : Bool;          // 机器人启动请求（对应 FX5U Y010）
+      Alarm AT %Q0.1 : Bool;             // 超时报警（对应 FX5U Y013）
+   END_VAR
+
+   VAR_IN_OUT
+      SystemReady AT %M0.0 : Bool;       // 系统就绪自锁（对应 FX5U M100）
+      ProcessDone AT %M0.1 : Bool;       // 工序完成标志（对应 FX5U M102）
+   END_VAR
+
+   VAR_TEMP
+      r_trig_first : R_TRIG;             // 首次扫描沿（对应 FX5U M8002 初始化脉冲）
+      r_trig_part : R_TRIG;              // 工件到位上升沿（对应 FX5U PLS M110）
+      IEC_Timer_0 : TON;                 // 10s 超时定时器（对应 FX5U T0 K100）
+   END_VAR
+
+
+BEGIN
+   // === 3. 初始化脉冲（对应 FX5U M8002 + ZRST Y010 M102 / RST Y013）===
+   // 首次扫描 CLK:=TRUE 产生一个扫描周期的高电平，完成上电清零
+   #r_trig_first(CLK := TRUE);
+   IF #r_trig_first.Q THEN
+       #SystemReady := FALSE;   // 复位自锁
+       #StartReq   := FALSE;    // 复位启动请求（对应 ZRST Y010）
+       #ProcessDone := FALSE;   // 复位完成标志（对应 ZRST M102）
+       #Alarm      := FALSE;    // 复位报警（对应 RST Y013）
+       "DB_Params".Speed   := 0;
+       "DB_Params".Payload := 0;
+       "DB_Params".ActionCode := 0;
+{% for row in recipe_rows %}       "DB_Params".R_{{ row.name }} := 0;
+{% endfor %}   END_IF;
+
+   // === 2. 启保停 + 安全门联锁（对应 FX5U 启保停段）===
+   // 本工艺专属联锁：{% if conds %}{% for c in conds %}{{ c.note }}（{{ c.var }}）{% if not loop.last %}、{% endif %}{% endfor %}{% else %}无（纯点位运动，不涉及工件/耗材条件）{% endif %}
+   IF #StartPB AND NOT #StopPB AND #SafetyDoorClosed{% for c in conds %} AND {{ c.var }}{% endfor %} THEN
+       #SystemReady := TRUE;    // 自锁保持（对应 LD X000 / OR M100 / ANI X001 / AND X002 / OUT M100）
+   END_IF;
+   IF #StopPB OR NOT #SafetyDoorClosed THEN
+       #SystemReady := FALSE;   // 停止或安全门开 → 解除自锁（对应 ANI 触发的复位）
+   END_IF;
+
+   // === 4. 工件到位 → 上升沿（对应 FX5U PLS M110 上升沿脉冲）===
+   #r_trig_part(CLK := #PartPresent);
+
+   // === 5 & 6. 参数写入 + 机器人启动请求（对应 FX5U MOV K + SET Y010）===
+   IF #r_trig_part.Q AND #SystemReady THEN
+       #StartReq := TRUE;                       // 置位启动请求（对应 SET Y010，保持至完成）
+       "DB_Params".Speed   := {{ speed_int }};    // D200 等价：写入速度
+       "DB_Params".Payload := {{ payload_int }};  // D201 等价：写入负载
+       // --- 工艺配方下发：本工艺 = {{ action_cn }}（{{ recipe.code }}）---
+       // 工艺号决定机器人选哪套程序，参数含义随工艺变化
+       "DB_Params".ActionCode := {{ recipe.code }};   // {{ recipe_code_addr }}：{{ action_cn }}
+{% for row in recipe_rows %}       "DB_Params".R_{{ row.name }} := {{ row.val }};  // {{ row.note }}
+{% endfor %}   END_IF;
+
+   // === 7. 机器人握手 + 超时保护（对应 FX5U 等待完成 + T0 K100）===
+   #IEC_Timer_0(IN := #StartReq AND NOT #RobotDone, PT := T#10S);
+   IF #RobotDone THEN
+       #ProcessDone := TRUE;   // 完成反馈 → 置位完成标志（对应 SET M102）
+       #StartReq   := FALSE;   // 复位启动请求（对应 RST Y010）
+   END_IF;
+   IF #IEC_Timer_0.Q THEN
+       #Alarm := TRUE;         // 超时（10s 内无完成反馈）→ 报警（对应 OUT Y013）
+   END_IF;
+
+END_FUNCTION
+
+
+// ===== OB1 调用（将以下语句粘贴到 OB1 中；OB1 已由 TIA 默认创建）=====
+// 通过调用把 %I/%Q/%M 硬件地址绑定到 FC1 的接口符号
+"RobotHandshake"(
+    StartPB          := {{ io.start_pb }},
+    StopPB           := {{ io.stop_pb }},
+    SafetyDoorClosed := {{ io.safety_door }},
+    PartPresent      := {{ io.part_present }},
+    RobotDone        := {{ io.robot_done }},
+{% for addr, note in extra_interlocks %}    Interlock{{ loop.index }}       := {{ addr }},   // {{ note }}
+{% endfor %}    StartReq         => {{ io.start_req }},
+    Alarm            => {{ io.alarm }},
+    SystemReady      => {{ io.system_ready }},
+    ProcessDone      => {{ io.process_done }}
+);

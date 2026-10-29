@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -482,8 +483,8 @@ def main():
     # ⚠️ 启动脚本**之前**删掉旧日志 ——
     #    否则读到的是上一轮的残留，会让断言在「脚本根本没跑」时
     #    也看起来通过（假阳性）。日志路径带 tag，两版互不覆盖。
-    logp = Path(r"C:\Users\hmhlo\AppData\Local\Temp\aiplc_test_log_%s.txt"
-                % tag)
+    # ⚠️ 用系统临时目录，别写死 C:\Users\hmhlo\...（队友机上不存在 ⇒ 假失败）
+    logp = Path(tempfile.gettempdir()) / ("aiplc_test_log_%s.txt" % tag)
     if logp.exists():
         try:
             logp.unlink()

@@ -108,16 +108,22 @@ def check(name: str, cond: bool, extra: str = "") -> bool:
 
 def _patch_for_test(src: str, port: int, tag: str = "") -> str:
     """
-    把脚本改成指向测试用的从站端口与临时日志路径。
+    把脚本改成指向测试用的从站端口。
 
     ⚠️ 日志路径**每版必须独立**（带 tag 后缀）。
     两版顺序跑时共用同一个日志文件 ⇒ 后一版覆盖前一版 ⇒
     断言可能读到别人的内容 ⇒ 偶发失败（实测踩过一次 39/40）。
+
+    ⚠️【2026-10-29 已删除一段死代码】原先这里还做了一次
+       `src.replace("OUT = r'D:\\机器人大赛\\pickplace_log.txt'", ...)`，
+       把日志路径改写到本机临时目录。但脚本后来改成
+       `OUT = os.environ.get('AIPLC_LOG_OUT') or r'D:\...'`（跨行赋值），
+       那个搜索串**早已匹配不到任何内容**，替换一直静默不生效。
+       日志路径现在统一由 `_pickplace_runner.py` 注入
+       `AIPLC_LOG_OUT` / `AIPLC_LOG_LATEST` 环境变量（用系统临时目录，
+       不写死任何本机用户路径），所以这里不再重复处理。
     """
     src = src.replace("MODBUS_PORT = 1502", f"MODBUS_PORT = {port}")
-    log_name = "aiplc_test_log_%s.txt" % (_ASCII_TAG.get(tag, tag) or "x")
-    src = src.replace(r"OUT = r'D:\机器人大赛\pickplace_log.txt'",
-                      r"OUT = r'C:\Users\hmhlo\AppData\Local\Temp\%s'" % log_name)
     return src
 
 

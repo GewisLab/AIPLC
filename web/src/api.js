@@ -46,7 +46,12 @@ async function request(path, options = {}) {
   }
   // 后端业务层失败：统一抛成带中文说明的异常
   if (data && typeof data === "object" && data.ok === false) {
-    throw new Error(data.error ?? "后端返回失败");
+    const err = new Error(data.error ?? "后端返回失败");
+    // 把原始响应挂到异常上 —— 调用方需要区分「识别不到」与「真失败」，
+    // 例如 render-validate 返回 recognized:false 时判语应是「识别不到」
+    // 而不是「生成失败」。只挂数据，不改变原有的抛错行为。
+    err.payload = data;
+    throw err;
   }
   return data;
 }
@@ -128,6 +133,23 @@ export const api = {
     request("/api/agent/run", {
       method: "POST",
       body: { text, plc, robot, use_llm: "auto" },
+    }),
+
+  // ---- 多品牌程序生成 + 证据化校验 ----
+  // /api/models            品牌矩阵（下拉框自动同步 + 各品牌指令覆盖数）
+  // /api/agent/render-validate  渲染某 (PLC, 机器人) 组合并做结构化校验
+  models: () => request("/api/models"),
+  agentRenderValidate: (plcBrand, robotBrand, text, payloadG = 500, liftMm = 15, speed = 200) =>
+    request("/api/agent/render-validate", {
+      method: "POST",
+      body: {
+        plc_brand: plcBrand,
+        robot_brand: robotBrand,
+        text,
+        payload_g: payloadG,
+        lift_mm: liftMm,
+        speed,
+      },
     }),
   connect: (body) => request("/api/connection/connect", { method: "POST", body }),
   disconnect: (all = false) =>

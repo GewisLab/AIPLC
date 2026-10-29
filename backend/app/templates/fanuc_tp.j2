@@ -1,0 +1,6 @@
+{% for no, line in numbered %}{{ no }}:{{ line }}
+{% endfor %}{% for no, line in tail %}{{ no }}:{{ line }}
+{% endfor %}! ===== 位置寄存器参考表（实际数值需现场示教覆盖）=====
+{% for name, key in points %}{% if key.startswith('above_') %}! P[{{ loop.index }}:{{ name }}]  Z = 工作点.Z + {{ lift }} mm
+{% else %}! P[{{ loop.index }}:{{ name }}]  现场示教确定
+{% endif %}{% endfor %}! ===== {{ tail_note }} =====

@@ -45,6 +45,10 @@ data/
 # 连续运行测试的结果文件（每次跑都会覆盖，不入库）
 backend/tests/soak_result.json
 
+# 测试运行期生成的临时脚本与输出（由 test_pickplace_logic.py 等生成，
+# 曾误入库一个 backend/tests/_tmp_lite.py 过期副本，2026-10-29 清理）
+backend/tests/_tmp_*
+
 # 孪生/展演软件生成的临时包，不入库
 *.hemz
 

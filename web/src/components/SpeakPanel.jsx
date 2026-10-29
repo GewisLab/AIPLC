@@ -24,6 +24,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { Empty, Panel, Pill } from "./Panel.jsx";
+import { MicButton } from "./MicButton.jsx";
 
 export function SpeakPanel() {
   const [text, setText] = useState("");
@@ -50,22 +51,45 @@ export function SpeakPanel() {
     try {
       setReply(await api.post("/api/speak", { text: t }));
     } catch (e) {
-      setError(e.message);
+      // 【未识别 ≠ 发送失败】
+      // 后端对「没听懂」返回 ok:false + action:"unknown"，
+      // 而 api.js 会把 ok:false 统一抛成异常。
+      // 原来这里直接显示「口令发送失败：没听懂。可说：…」——
+      // 把「语义没认出」说成「接口/网络故障」，现场会误导排查方向
+      // （评委看到会以为通讯有问题，实际设备根本没被碰）。
+      // 这里把它还原成一条正常的识别结果，由下面的「未识别」分支如实展示。
+      if (e.payload?.action === "unknown") {
+        setReply(e.payload);
+      } else {
+        setError(e.message);
+      }
     } finally {
       setBusy(false);
     }
   }
 
   const isLlm = reply?.source === "llm";
+  // 【未识别要说成未识别】后端对没听懂返回 action:"unknown"、ok:false。
+  // 原先前端无论识别成败都按 source 显示「AI 识别 / 关键词兜底」，
+  // 于是「没听懂」被贴上「关键词兜底」的徽章，还放出「识别动作：unknown」——
+  // 看起来像系统识别成功、只是名字奇怪。这里单独立一个未识别口径。
+  // ⚠️ 只认 action==="unknown"，不能拿 ok===false 当判据：
+  //    设备执行失败（Modbus 超时等）也会返回 ok:false 但 action 是真实动作名，
+  //    那种情况该显示「识别对了、执行失败」，不是「没听懂」。
+  const notUnderstood = reply?.action === "unknown";
 
   return (
     <Panel
       title="中文口令解析"
       right={
         reply ? (
-          <Pill tone={isLlm ? "ok" : "hint"}>
-            {isLlm ? "AI 识别" : "关键词兜底"}
-          </Pill>
+          notUnderstood ? (
+            <Pill tone="warn">未识别</Pill>
+          ) : (
+            <Pill tone={isLlm ? "ok" : "hint"}>
+              {isLlm ? "AI 识别" : "关键词兜底"}
+            </Pill>
+          )
         ) : (
           <Pill tone="plain">待输入</Pill>
         )
@@ -78,9 +102,14 @@ export function SpeakPanel() {
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && send()}
-            placeholder="例如：把机器人停下来 / 夹爪夹紧 / 现在什么情况"
+            placeholder="例如：把机器人停下来 / 夹爪夹紧 / 打开指示灯 / 现在什么情况"
           />
         </div>
+        {/* 语音输入：识别结果直接填进左边输入框，**不自动执行**。
+            现场误识别（把「关风扇」听成「开风扇」）的代价是真实设备动作，
+            所以走"先填后确认"—— 由人看一眼再按「解析并执行」。
+            这是有意不图省事的设计，不要改成识别完立即调接口。 */}
+        <MicButton onText={(t) => setText(t)} />
         <button className="primary" onClick={send} disabled={busy || !text.trim()}>
           {busy ? "解析中…" : "解析并执行"}
         </button>
@@ -91,11 +120,13 @@ export function SpeakPanel() {
       {reply ? (
         <div className="card" style={{ marginTop: 12, background: "var(--bg-card-hi)" }}>
           <div className="btn-row" style={{ justifyContent: "space-between" }}>
-            <b>识别动作：{reply.action ?? "—"}</b>
+            <b>{notUnderstood ? "未识别到可执行动作" : `识别动作：${reply.action ?? "—"}`}</b>
             <span className="muted" style={{ fontSize: 12 }}>
-              {isLlm
-                ? `AI 识别　置信度 ${reply.confidence ?? "—"}　解析 ${reply.parse_ms ?? "—"}ms`
-                : "关键词兜底（大模型未响应）"}
+              {notUnderstood
+                ? "未执行任何设备操作"
+                : isLlm
+                  ? `AI 识别　置信度 ${reply.confidence ?? "—"}　解析 ${reply.parse_ms ?? "—"}ms`
+                  : "关键词兜底（大模型未响应）"}
             </span>
           </div>
           {/* 用 textContent 语义（React 默认转义）——
@@ -103,6 +134,13 @@ export function SpeakPanel() {
           <p style={{ whiteSpace: "pre-wrap", margin: "8px 0 0" }}>
             {reply.reply ?? ""}
           </p>
+          {/* 未识别时把「实际走的是哪条解析路径」也说清楚：
+              否则断网走关键词、和联网但语义没撞上词表，两种情况的处置完全不同。 */}
+          {notUnderstood ? (
+            <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
+              解析路径：{isLlm ? "大模型（已调用，返回未识别）" : "关键词表（未命中，未调用大模型或调用失败）"}
+            </p>
+          ) : null}
           {reply.elapsed_ms != null ? (
             <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
               执行耗时 {reply.elapsed_ms} ms

@@ -1,0 +1,17 @@
+{
+  "brand": "mitsubishi",
+  "model": "FX5U",
+  "env": "GX Works3",
+  "device": {
+    "ip": "192.168.1.100",
+    "port": 502,
+    "unit_id": 1,
+    "protocol": "modbus-tcp"
+  },
+  "modbus_map": {
+    "start_request": {"plc": "Y010", "modbus": 16,  "type": "coil",             "desc": "启动请求"},
+    "done_feedback": {"plc": "X010", "modbus": 10,  "type": "discrete_input",    "desc": "完成反馈"},
+    "speed_set":     {"plc": "D200", "modbus": 200, "type": "holding_register",  "desc": "速度设定"},
+    "payload_set":   {"plc": "D201", "modbus": 201, "type": "holding_register",  "desc": "负载设定"}
+  }
+}
