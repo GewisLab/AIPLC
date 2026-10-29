@@ -43,13 +43,17 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docs" / "twin_scripts" / "aiplc_pickplace.py"
 
-LOG_PATH = Path(r"C:\Users\hmhlo\AppData\Local\Temp\aiplc_enc_test.txt")
+# ⚠️ 别写死本机用户目录（原为 C:\Users\hmhlo\AppData\Local\Temp\...）：
+#    队友机器上没有这个路径 ⇒ 日志写不进去 ⇒ 断言读不到文件 ⇒ 假失败。
+#    用系统临时目录，任何机器都能复现。
+LOG_PATH = Path(tempfile.gettempdir()) / "aiplc_enc_test.txt"
 
 _results = []
 
