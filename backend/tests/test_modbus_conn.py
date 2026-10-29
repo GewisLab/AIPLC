@@ -56,6 +56,25 @@ ADDR_CURRENT = _cfg.ADDR_CURRENT    # 占 2 个寄存器
 HOST = _cfg.HOST
 BYTE_ORDER = _cfg.BYTE_ORDER
 
+# ============ 字节序自测专用区（HR 110~115）============
+# 【2026-10-29 新增 —— 字节序自测不再写平台的读取区】
+#
+# 【原来的问题】
+# 步骤5 把已知值写到 HR 100/102/104（ADDR_TEMP/VOLTAGE/CURRENT），
+# 而这**正是**模拟器波动线程每秒刷新、平台实时读取的那一段
+# （fallback 的 FLUCT_ADDR = 100）。
+# ⇒ 写入的已知值会被波动线程在 0.5s 内覆盖掉，
+#   步骤6 读回的可能根本不是我们写的值 —— 字节序验证自己毁掉了自己。
+#
+# 【为什么是 110】
+# 模拟器已把 HR 110~115 留作「字节序自测备用区」
+# （fallback 的 FLUCT_DEBUG_ADDR = 110，启动横幅里也这么提示），
+# 它不与平台的任何读取地址重叠，写它不会污染实时曲线。
+#
+# 现场真机若没有这段地址，写入会失败 —— 那是**如实反映**真机状态，
+# 不该用平台的读取区去凑合（那会破坏真机的实时数据）。
+BYTE_ORDER_TEST_ADDR = _cfg.ADDR_BYTEORDER_TEST
+
 # 【2026-10-21 修复：PORT / SLAVE_ID 此前是硬编码的，与上面那段注释自相矛盾】
 #   原代码在第 33~35 行写了 PORT = 502 / SLAVE_ID = 1，
 #   紧接着第 40~46 行却用 7 行注释论证「地址一律从 config 导入，禁止硬编码」——
@@ -110,8 +129,16 @@ def main():
     print("=" * 62)
     print(f"目标: {HOST}:{PORT}, 从站ID={SLAVE_ID}, 字节序={BYTE_ORDER}")
     print()
-    print("提示：自研模拟器（scripts\\1_start_slave.bat）的波动线程只写空闲区HR 8~13，")
-    print("      不会影响步骤5 对 HR 0~5 的字节序验证，两者可同时运行。")
+    # 【2026-10-29 修正 —— 这条提示原本与事实不符】
+    #   原文写「波动线程只写空闲区 HR 8~13，不会影响步骤5 对 HR 0~5 的字节序验证」。
+    #   但模拟器的波动线程写的是 **HR 100 起**（FLUCT_ADDR = 100，
+    #   与平台读取区一致，这是 2026-10-19 修过的 bug），
+    #   而步骤5 当时写的也正是 HR 100/102/104 —— **两者是同一段地址**。
+    #   照原文理解会以为「两者可同时运行」，实际上是在自测区互相覆盖。
+    #   现在步骤5 改写自测专用区 HR 110~115，与波动区不重叠，才真正成立。
+    print(f"提示：自研模拟器（scripts\\1_start_slave.bat）的波动线程写 HR 100 起")
+    print(f"      （平台实时读取区）；步骤5 的字节序自测写 HR {BYTE_ORDER_TEST_ADDR} 起")
+    print(f"      的专用区，两者不重叠，可同时运行。")
     print()
 
     # ---------- 步骤1：建立连接 ----------
@@ -183,13 +210,19 @@ def main():
     known = (25.5, 220.0, 3.75)      # 温度C / 电压V / 电流A
     labels = ("temp_1", "voltage_1", "current_1")
     units = ("C", "V", "A")
-    addrs = (ADDR_TEMP, ADDR_VOLTAGE, ADDR_CURRENT)
+    # 【2026-10-29】写自测专用区（HR 110~115），不写平台的读取区 ——
+    # 写 HR 100~105 会与波动线程抢同一段地址，读回的可能不是自己写的值。
+    addrs = (BYTE_ORDER_TEST_ADDR, BYTE_ORDER_TEST_ADDR + 2,
+             BYTE_ORDER_TEST_ADDR + 4)
 
     for idx, (label, value, addr) in enumerate(zip(labels, known, addrs)):
         regs = encode_real(value, BYTE_ORDER)
         wr = client.write_registers(addr, regs, device_id=SLAVE_ID)
         if wr.isError():
             print(f"  [失败] 写 {label} {wr}")
+            print(f"        （字节序自测区 HR {BYTE_ORDER_TEST_ADDR}~115 不可写）")
+            print(f"        若真机未分配这段地址，属如实反映真机状态；")
+            print(f"        不要改写平台读取区 HR 100~105 来凑合 —— 那会破坏实时数据。")
             return 5
         print(f"  [成功] 写入 {label} = {value} {units[idx]}"
               f"  编码为寄存器 {regs}")
@@ -197,7 +230,8 @@ def main():
 
     # ---------- 步骤6：读回并对照两种字节序 ----------
     print("[步骤6] 读回并双字节序对照 ...")
-    rr = client.read_holding_registers(ADDR_TEMP, count=6, device_id=SLAVE_ID)
+    rr = client.read_holding_registers(BYTE_ORDER_TEST_ADDR, count=6,
+                                       device_id=SLAVE_ID)
     if rr.isError():
         print(f"  [失败] {rr}")
         return 6
@@ -206,25 +240,45 @@ def main():
     print(f"  原始 6 个寄存器: {regs}")
     print()
 
+    # 【2026-10-29 修正 —— 判据不再硬编码 "ABCD"】
+    #   原判据：`ok = abs(hi_first - expect) < 0.01`，
+    #   而 hi_first 是**硬编码 "ABCD"** 解出来的值。
+    #   ⇒ 配置成 CDAB 时，脚本按 CDAB 写入、按 CDAB 读回本该完全一致，
+    #     却因为判据写死 ABCD 而永远判为「不一致」，
+    #     自测恒失败（exit 7）—— 配置改对反而过不了自己的自测。
+    #
+    #   现在把两件事**分开**，各自独立下结论：
+    #
+    #   ① 往返一致性（exit 7 的判据）：
+    #      用**配置的** BYTE_ORDER 解码读回值，看是否还原成写入的已知值。
+    #      这一条与配置是 ABCD 还是 CDAB 无关 —— 配置什么就该自洽什么。
+    #
+    #   ② 该不该改配置（只是提示，不是判据）：
+    #      另一种字节序能解码出更合理的物理值时，才提示「建议改成 XX」。
+    #      注意这是**建议**不是**判据**：现场从站可能两种字节序都能解出
+    #      合理值（如全 0 或对称值），那时不能硬说该改哪边。
+    other_order = "CDAB" if BYTE_ORDER == "ABCD" else "ABCD"
+
     all_ok = True
-    abcd_hits = 0        # ABCD 解出正确值的点数
-    cdab_hits = 0        # CDAB 解出正确值的点数
+    cfg_hits = 0         # 按**配置**字节序能还原的点数
+    other_hits = 0       # 按另一种字节序能还原的点数
     for idx, (label, unit) in enumerate(zip(labels, units)):
         pair = regs[idx*2: idx*2+2]
-        hi_first = decode_real(pair, "ABCD")
-        lo_first = decode_real(pair, "CDAB")
+        cfg_val = decode_real(pair, BYTE_ORDER)
+        other_val = decode_real(pair, other_order)
         expect = known[idx]
-        ok = abs(hi_first - expect) < 0.01
+        # 判据用配置的字节序（不是硬编码 ABCD）
+        ok = abs(cfg_val - expect) < 0.01
         all_ok = all_ok and ok
         # 统计两种字节序各自「猜对」的点数，用于后面的建议文案
-        if abs(hi_first - expect) < 0.01:
-            abcd_hits += 1
-        if abs(lo_first - expect) < 0.01:
-            cdab_hits += 1
+        if abs(cfg_val - expect) < 0.01:
+            cfg_hits += 1
+        if abs(other_val - expect) < 0.01:
+            other_hits += 1
         flag = "一致" if ok else "不一致"
         print(f"  {label:10} 期望 {expect:>8}{unit}  "
-              f"ABCD(大端)={hi_first:>12.4f}  CDAB(字交换)={lo_first:>12.4f}   "
-              f"[{flag}]")
+              f"{BYTE_ORDER}={cfg_val:>12.4f}  "
+              f"{other_order}={other_val:>12.4f}   [{flag}]")
     print()
 
     if all_ok:
@@ -244,19 +298,19 @@ def main():
         #   `abs(...) >= 0.01` 为真（**不**接近）时，却推荐 'ABCD(大端)'，
         #   逻辑正好拧了。
         #
-        #   修法：用**全部采样点的统计**来判断，且方向纠正为
-        #   「命中更多的那种更可能是正确的」。
-        if cdab_hits > abcd_hits:
-            _suggest = "CDAB(字交换)"
-        elif abcd_hits > cdab_hits:
-            _suggest = "ABCD(大端)"
+        #   【2026-10-29】统计口径同步改为「按配置字节序命中数 vs 另一种」，
+        #   与判据同源（不再有「判据用 ABCD、统计用别的」这种自相矛盾）。
+        if other_hits > cfg_hits:
+            _suggest = f"{other_order}"
+        elif cfg_hits > other_hits:
+            _suggest = f"{BYTE_ORDER}"
         else:
             _suggest = "两者命中数相同，需人工核对上表"
-        print(f"  结论：当前 BYTE_ORDER='{BYTE_ORDER}' 不匹配。")
+        print(f"  结论：当前 BYTE_ORDER='{BYTE_ORDER}' 往返编解码**不一致**。")
         print(f"        字节序定义在 backend/app/device/config.py 的 BYTE_ORDER 常量，")
         print(f"        请把那里的 BYTE_ORDER 改成与实测一致的值后重跑。")
-        print(f"        （按全部采样点统计：ABCD 命中 {abcd_hits} 个、"
-              f"CDAB 命中 {cdab_hits} 个 → {_suggest} 更可能正确）")
+        print(f"        （按全部采样点统计：{BYTE_ORDER} 命中 {cfg_hits} 个、"
+              f"{other_order} 命中 {other_hits} 个 → 建议 {_suggest}）")
     print()
 
     # ---------- 步骤7：采集频率抽测（指标 >=10Hz）----------
