@@ -583,11 +583,26 @@ def parse_command(text: str) -> dict:
     elapsed = round((time.perf_counter() - t0) * 1000, 1)
     action = _keyword_match(text)
     logger.info("降级到关键词匹配: %s -> %s", text, action)
+
+    # 【2026-10-29 补：兜底路径也要认工艺描述】
+    # 原先这里不管输入什么，reason 都是「大模型不可用，已用关键词规则兜底」。
+    # 于是在**没有配 API Key** 的环境里，输入「机器人去取料」只会看到
+    # 「大模型不可用」——用户完全不知道真正的问题是「这是工序描述，
+    # 该去工序面板编排」，反而以为是系统坏了。
+    # （该句在 LLM 路径上本来就会被确定性守卫拦下并给出工艺提示，
+    #   两条路径的行为应当一致，不能因为降级就丢掉最有用的那句提示。）
+    reason = ("大模型不可用，已用关键词规则兜底"
+              if not ok else "大模型输出异常，用关键词规则兜底")
+    if action in ("unknown", "robot_on", "robot_off") \
+            and any(v in text for v in _CRAFT_VERBS):
+        action = "unknown"
+        reason = (f"这句是工艺描述（含{_CRAFT_HINT}），不是启停口令，未执行任何动作。"
+                  f"工序编排请在「工业控制 AI 智能体」面板生成程序。")
+
     return {
         "action": action,
         "confidence": 0.6 if action != "unknown" else 0.0,
-        "reason": ("大模型不可用，已用关键词规则兜底"
-                   if not ok else "大模型输出异常，用关键词规则兜底"),
+        "reason": reason,
         "source": "keyword",
         "cost_ms": elapsed,
     }

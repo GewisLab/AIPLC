@@ -23,6 +23,29 @@ from backend.app.services.industrial_agent import (
 AGENT = IndustrialAgent()
 
 
+def _llm_ready() -> bool:
+    """当前环境有没有可用的真实大模型 Key（有 .env 且填了 Key 才为真）。
+
+    ⚠️【为什么必须判断】.env 是被 .gitignore 排除的（里面是密钥，不能入库）。
+    所以队友 clone 下来必然**没有** .env ⇒ 调用大模型必然失败 ⇒
+    凡是直接断言 `_parse_with_llm` 结果的测试都会红。
+    那不是代码坏了，是「这个用例需要外部凭据」。
+
+    正确处理是 skip 并说明原因，**不是**改成宽松断言假装通过 ——
+    后者会让「大模型真的判断对了」这条守护彻底失效。
+    """
+    from backend.app.services.llm_client import llm_client
+
+    return bool(getattr(llm_client, "available", False))
+
+
+#: 需要真实大模型 Key 的用例统一挂这个标记
+needs_llm = pytest.mark.skipif(
+    not _llm_ready(),
+    reason="需要真实大模型 API Key（.env 不入库；配好后会自动运行）",
+)
+
+
 def _action(text: str) -> str:
     return AGENT._parse_with_keywords(text)["action"]
 
@@ -264,6 +287,7 @@ def test_guard_lets_questions_through(text):
     assert _is_bare_object(text) is None
 
 
+@needs_llm
 @pytest.mark.parametrize("text", [
     "最后机器人。",
     "机器人",
@@ -278,6 +302,7 @@ def test_agent_llm_does_not_invent_craft_for_bare_object(text):
     assert agent._parse_with_llm(text) is None
 
 
+@needs_llm
 @pytest.mark.parametrize("text,expected", [
     ("搬取物料", "pick"),
     ("圆形涂胶", "glue"),
