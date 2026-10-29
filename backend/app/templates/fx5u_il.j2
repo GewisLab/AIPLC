@@ -1,0 +1,57 @@
+; MAIN - {{ process_name }} 工艺（{{ action_cn }} / {{ action }}）
+; 品牌: {{ dialect.brand }}  型号: {{ dialect.model }}  编程环境: {{ dialect.env }}
+; PLC: {{ plc_name }}  Robot: {{ robot_name }}
+; 参数: speed={{ "%.1f"|format(speed) }}mm/s payload={{ payload_g }}g lift={{ "%.1f"|format(lift_mm) }}mm
+; 生成时间: {{ timestamp }}  版本: {{ version }}
+; Modbus映射: {{ mb.start }}启动请求 {{ mb.done }}完成反馈 {{ mb.speed }}速度 {{ mb.payload }}负载
+; 工艺配方: 工艺号({{ recipe_code_reg }})={{ recipe.code }} 参数({{ "D%d"|format(203) }}起)={{ recipe.word_count }} 个
+
+; ===== 2. 启保停 + 安全联锁 =====
+LD  X000        ; 启动按钮
+OR  M100        ; 自锁保持
+ANI X001        ; 停止按钮常闭
+AND X002        ; 安全门常闭，门未关禁止启动
+{% for addr, note in interlocks %}AND {{ addr }}        ; {{ note }}（本工艺必备联锁）
+{% endfor %}OUT M100
+
+; ===== 3. 初始化脉冲 =====
+LD  M8002       ; 上电初始脉冲
+ZRST {{ mb.start }} M102  ; 清零输出与完成标志
+RST Y013
+
+; ===== 4. 工件到位 → 上升沿触发 =====
+LD  M100
+AND X003        ; 工件到位传感器
+PLS M110        ; 上升沿脉冲，防止重复触发
+
+; ===== 5. 参数写入（通用：速度 / 负载）=====
+LD  M110
+MOV K{{ speed_k }} {{ mb.speed }}
+MOV K{{ payload_g }} {{ mb.payload }}
+
+; ===== 6. 工艺配方下发（本工艺专属：{{ action_cn }}）=====
+; 工艺号决定机器人选哪套程序，参数含义随工艺变化（见注释）
+LD  M110
+MOV K{{ recipe.code }} {{ recipe_code_reg }}  ; 工艺号 {{ recipe.code }} = {{ action_cn }}
+{% for row in recipe_rows %}MOV K{{ row.val }} {{ row.reg }}  ; {{ row.note }}
+{% endfor %}
+; ===== 7. 机器人启动请求（置位保持） =====
+LD  M110
+SET {{ mb.start }}
+
+; ===== 8. 等待完成 + 超时保护 =====
+LD  {{ mb.start }}
+ANI {{ mb.done }}        ; 机器人Done反馈
+OUT T0 K100     ; 10秒超时（100ms基准）
+LD  {{ mb.done }}
+SET M102
+LD  T0
+OUT Y013        ; 超时报警
+
+; ===== 9. 完成复位 =====
+LD  M102
+RST {{ mb.start }}
+RST M102
+
+; ===== 10. END =====
+END

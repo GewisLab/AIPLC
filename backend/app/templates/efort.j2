@@ -1,0 +1,10 @@
+; {{ process_name }} | 生成时间{{ timestamp }}
+; 参数: speed={{ speed }}mm/s payload={{ payload_g }}g lift={{ lift }}mm
+; 机器人: {{ robot_display }}
+; 工艺: {{ action_label }}（{{ action }}）
+; ===== 主程序（工序步骤序列）=====
+{% for line in body %}{{ line }}
+{% endfor %}
+; ===== 位置寄存器参考表（实际数值需现场示教覆盖）=====
+{% for line in ref_table %}{{ line }}
+{% endfor %}
