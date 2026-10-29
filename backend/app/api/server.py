@@ -840,6 +840,135 @@ async def agent_stats():
     return agent.get_stats()
 
 
+# ================= 多品牌程序生成 + 校验（validator 包）=================
+class RenderValidateRequest(BaseModel):
+    """多品牌程序生成并校验请求体。"""
+    plc_brand: str = "mitsubishi_fx5u"      # PLC 型号 id（见 renderers/registry）
+    robot_brand: str = "abb_irb2600"        # 机器人型号 id
+    text: str = "搬运500g物料从工位A到工位B，高度提升15mm"
+    payload_g: float = 500
+    lift_mm: float = 15
+    speed: float = 200
+
+
+@app.get("/api/models", summary="品牌矩阵 + 指令覆盖数")
+async def api_models():
+    """
+    返回所有支持的 PLC / 机器人型号，以及各校验器族的「指令覆盖数」。
+
+    前端下拉框直接消费本接口，与 validator 注册表自动同步——
+    新增一款型号只需在 renderers/registry.py 加一行，无需改前端。
+    """
+    from backend.app.renderers.registry import MODELS
+    from backend.app.validator.registry import coverage
+
+    cov = coverage()
+    plc, robot = [], []
+    for mid, m in MODELS.items():
+        entry = {
+            "id": mid,
+            "name": m["name"],
+            "family": m["family"],
+            "coverage": cov.get(m["family"], 0),
+        }
+        (plc if m["category"] == "plc" else robot).append(entry)
+    return {"plc": plc, "robot": robot, "coverage": cov}
+
+
+@app.post("/api/agent/render-validate", summary="生成程序并做证据化校验")
+async def agent_render_validate(req: RenderValidateRequest):
+    """
+    一条接口完成「渲染 + 校验」两件事，返回可直接渲染明细表的报告。
+
+    对 (plc_brand, robot_brand) 这一组合：分别渲染 PLC 程序与机器人程序，
+    各自交给对应品牌的校验器，返回结构化 Report（含 overall 与逐项 items）。
+    前端据此渲染校验明细表，不再只显示「通过」两个字。
+    """
+    from backend.app.renderers.registry import (
+        MODELS, render_model, build_ir_from_text)
+    from backend.app.validator.registry import validate_code
+
+    pm = MODELS.get(req.plc_brand)
+    rm = MODELS.get(req.robot_brand)
+    if not pm or not rm:
+        return {"ok": False, "error": f"未知型号：plc={req.plc_brand} robot={req.robot_brand}"}
+
+    # 【必须用带 action 的构造】原 _build_ir 不解析工艺动作，
+    # IRProgram.action 永远停在默认 pick_place，于是本面板无论输入什么
+    # 都只生成搬运程序 —— 正是「换命令主体不变」的另一个入口。
+    ir = build_ir_from_text(req.text, pm["name"], rm["name"],
+                            req.speed, req.payload_g, req.lift_mm)
+    action = ir.action
+
+    # 【2026-10-29 补：认不出就不要生成】
+    # 原先这里不判 action 就往下渲染 —— 输入「今天天气真好」也会渲染出
+    # 59 行 PLC 程序并报「校验通过 12/12」，等于把「关键词没匹配上」
+    # 包装成「程序已验证」的假证据。与主链路 AgentPanel 的口径保持一致：
+    # 认不出就如实说认不出，不产出任何程序。
+    if not action or action == "unknown":
+        return {
+            "ok": False,
+            "recognized": False,
+            "action": "unknown",
+            "action_name": "识别不到",
+            "error": "未能识别到工艺动作，未生成任何程序。"
+                     "支持：取件 / 放件 / 涂胶 / 点焊 / 移动 / 换刀。",
+            "text": req.text,
+        }
+
+    # ---- PLC 端 ----
+    pr = render_model(req.plc_brand, ir)
+    if pr["family"] == "krl":       # PLC 不会是 KRL，防御性判断
+        plc_rep = validate_code("krl", pr["code"], dat=pr["dat"])
+    elif pr["family"] == "efort":
+        plc_rep = validate_code("efort", pr["code"], lift_mm=int(round(req.lift_mm)))
+    else:
+        plc_rep = validate_code(pr["family"], pr["code"], action=action)
+
+    # ---- 机器人端 ----
+    rr = render_model(req.robot_brand, ir)
+    if rr["family"] == "krl":
+        rob_rep = validate_code("krl", rr["code"], dat=rr["dat"],
+                                action=action, lift_mm=int(round(req.lift_mm)))
+    elif rr["family"] == "efort":
+        rob_rep = validate_code("efort", rr["code"], lift_mm=int(round(req.lift_mm)),
+                                action=action)
+    else:
+        rob_rep = validate_code(rr["family"], rr["code"], action=action)
+
+    from backend.app.renderers.plc_recipe import build_recipe, ACTION_CN
+    recipe = build_recipe(action, params=dict(ir.params), lift_mm=req.lift_mm,
+                          tool_id=ir.tool_id, speed=req.speed,
+                          payload_g=req.payload_g, shape=ir.shape)
+
+    return {
+        "ok": True,
+        # 解析出的工艺：前端据此显示「本次生成的是哪种工艺」
+        "action": action,
+        "action_name": ACTION_CN.get(action, action),
+        "recipe": {
+            "code": recipe.code,
+            "name": recipe.name,
+            "words": [{"name": w.name, "label": w.label,
+                       "value": w.value, "unit": w.unit}
+                      for w in recipe.words],
+        },
+        "plc": {
+            "brand": req.plc_brand,
+            "name": pm["name"],
+            "code": pr["code"],
+            "report": plc_rep.to_dict(),
+        },
+        "robot": {
+            "brand": req.robot_brand,
+            "name": rm["name"],
+            "code": rr["code"],
+            "dat": rr.get("dat"),
+            "report": rob_rep.to_dict(),
+        },
+    }
+
+
 # ================= 知识库与问答接口 =================
 
 @app.get("/api/knowledge", summary="取知识库全部条目")

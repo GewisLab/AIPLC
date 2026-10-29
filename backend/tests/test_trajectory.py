@@ -222,10 +222,19 @@ check("未登记型号返回失败而非崩溃", not r11.ok)
 check("未登记型号给出原因", "未登记" in r11.stats.get("error", ""))
 
 r12 = T.optimize_trajectory([], "abb_irb120")
-check("空轨迹不崩溃", r12.ok)
+# 【2026-10-29 复核】空轨迹原先返回 ok=True + note="空轨迹，无需优化"，
+# 前端于是把它当成功静默放过，界面显示「点数 0 / 行程节省 0°」。
+# 空轨迹不是「无需优化」，是「没数据可优化」，必须显式报错。
+check("空轨迹不崩溃", r12 is not None)
+check("空轨迹明确报错而非伪装成功", not r12.ok and "为空" in r12.stats.get("error", ""))
 
+# 【2026-10-29 复核】[[1,2]] 只有 2 个关节值，不是一条合法的六轴轨迹。
+# 原先它返回 ok=True + issues 空，界面显示「未发现问题，轨迹合法」——
+# 那是假阳性。现在必须报维度错误。
 r13 = T.optimize_trajectory([[1, 2]], "abb_irb120")
-check("单点轨迹不崩溃", r13.ok and len(r13.optimized) == 1)
+check("维度不足的点不崩溃", r13 is not None)
+check("维度不足的点明确报错而非报合法",
+      not r13.ok and "关节值" in r13.stats.get("error", ""))
 
 # 场景级范围注入后，优化应按新范围判定
 K.set_scene_ranges("abb_irb120", [(-10, 10)] * 6)

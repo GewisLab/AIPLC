@@ -13,6 +13,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { Empty, Panel, Pill } from "./Panel.jsx";
+import { MicButton } from "./MicButton.jsx";
 
 export function KnowledgePanel() {
   const [kb, setKb] = useState(null);
@@ -83,8 +84,11 @@ export function KnowledgePanel() {
       const question = q.trim();
       const r = await api.post("/api/knowledge/ask", { text: question, use_llm: true });
       setAnswer(r);
-      // use_llm=true 才会触发后台润色
-      startAiPoll(question);
+      // use_llm=true 才会触发后台润色；
+      // 但**没检索到条目时后端根本不会启动 AI 任务**（ai_pending=False），
+      // 此时再轮询是空转 —— 既浪费 30 次请求，又会让界面显示
+      // 「大模型正在后台润色」这句假话。所以按后端 ai_pending 决定是否轮询。
+      if (r?.ai_pending) startAiPoll(question);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -93,6 +97,10 @@ export function KnowledgePanel() {
   }
 
   const entries = kb?.entries ?? [];
+  // 【未命中 ≠ 本地命中】后端在没检索到条目时返回 source:"none"、grounded:false。
+  // 原先前端把这个也标成「本地命中」，并提示「大模型正在后台润色」——
+  // 事实上那时既没有命中条目、也没有启动任何 AI 任务，两句都是假的。
+  const notFound = answer?.source === "none" || answer?.grounded === false;
 
   return (
     <Panel
@@ -113,6 +121,9 @@ export function KnowledgePanel() {
             placeholder="例如：电机过载报警怎么排查？"
           />
         </div>
+        {/* 语音提问：识别结果填进输入框，不自动提交（与口令面板同策略——
+            语音识别可能把"过载"听成"过路"，先让人看一眼再检索） */}
+        <MicButton onText={(t) => setQ(t)} />
         <button className="primary" onClick={ask} disabled={busy}>
           {busy ? "检索中…" : "提问"}
         </button>
@@ -123,9 +134,9 @@ export function KnowledgePanel() {
       {answer ? (
         <div className="card" style={{ marginTop: 12, background: "var(--bg-card-hi)" }}>
           <div className="btn-row" style={{ justifyContent: "space-between" }}>
-            <b>{answer.title ?? "匹配结果"}</b>
-            <Pill tone={answer.source === "llm" ? "ok" : "hint"}>
-              {answer.source === "llm" ? "AI 增强" : "本地命中"}
+            <b>{notFound ? "未检索到相关知识条目" : (answer.title ?? "匹配结果")}</b>
+            <Pill tone={notFound ? "warn" : answer.source === "llm" ? "ok" : "hint"}>
+              {notFound ? "无命中" : answer.source === "llm" ? "AI 增强" : "本地命中"}
             </Pill>
           </div>
           {/* 正文：AI 润色结果优先（aiAnswer.answer），
@@ -134,7 +145,13 @@ export function KnowledgePanel() {
           <p style={{ whiteSpace: "pre-wrap", marginBottom: 0 }}>
             {aiAnswer?.answer ?? answer.answer ?? answer.content ?? ""}
           </p>
-          {aiAnswer ? (
+          {/* 【状态提示要如实】未命中时既无 AI 任务在跑、也不该暗示会变好，
+              只提示换说法 / 看下方条目列表。命中且未润色完成才说在润色。 */}
+          {notFound ? (
+            <p className="muted" style={{ margin: "8px 0 0", fontSize: 12 }}>
+              知识库未命中，未调用大模型改写。可换个说法再问，或直接查看下方条目表。
+            </p>
+          ) : aiAnswer ? (
             <p className="muted" style={{ margin: "8px 0 0", fontSize: 12 }}>
               AI 润色完成（后台 {aiAnswer.elapsed_ms}ms）
             </p>

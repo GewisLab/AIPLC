@@ -124,6 +124,15 @@ def _disable_highres_timer() -> None:
         pass
 
 
+def _peripheral_display(device: str) -> str:
+    """外设英文键 → 中文名（写进日志/回复给人看）。"""
+    if device in ("indicator_light", "light", "light_on", "light_off"):
+        return "现场指示灯"
+    if device in ("fan", "fan_on", "fan_off"):
+        return "风扇"
+    return str(device)
+
+
 class DataService:
     """
     数据服务：后台采集 + 内存缓存 + WebSocket 广播
@@ -847,6 +856,37 @@ class DataService:
             lambda: device_client.set_gripper_close(closed),
         )
 
+    def set_peripheral(self, device: str, on: bool) -> dict:
+        """
+        业务动作：指示灯开关 / 风扇启停（官方 2.2.2 基础外设控制）。
+
+        参数：
+            device: "indicator_light" 或 "fan"（也接受 light / light_on 这类简写）
+            on:     True 开 / False 关
+        返回：
+            与 set_robot/set_gripper 同构的 {"ok", "action", "elapsed_ms", ...}
+
+        【为什么不复用 /api/connection/peripheral 的代码】
+        那个接口是「给页面按钮用」的，返回结构里带 device_name/target/note，
+        面向展示；这里要的是 _timed_action 的统一结构，
+        这样语音链路和按钮链路的下发耗时都能进同一份统计，
+        不会出现「按钮 0.4ms、语音不知道多久」这种举证缺口。
+        """
+        name = _peripheral_display(device)
+        if device in ("indicator_light", "light", "light_on", "light_off"):
+            return self._timed_action(
+                f"{name}{'点亮' if on else '熄灭'}",
+                lambda: device_client.set_indicator_light(on),
+            )
+        if device in ("fan", "fan_on", "fan_off"):
+            return self._timed_action(
+                f"{name}{'启动' if on else '停止'}",
+                lambda: device_client.set_fan(on),
+            )
+        return {"ok": False, "action": name,
+                "error": f"不支持的外设 {device!r}，可用：indicator_light / fan",
+                "elapsed_ms": 0.0}
+
     def _timed_action(self, name: str, func) -> dict:
         """
         执行一个业务动作并测量端到端耗时。
@@ -922,10 +962,21 @@ class DataService:
             }
 
         if action == "unknown":
+            # 【提示语要具体】原先无论为什么没听懂，一律回「没听懂。可说：…」。
+            # 但「最后机器人。」这种残缺指令的原因很清楚（只说了对象没说动作），
+            # 用户需要知道的是"补上动作"，而不是再背一遍可用清单。
+            # 因此优先用解析器给出的具体原因，只有它没给时才退回通用清单。
+            reason = (parsed.get("reason") or "").strip()
+            if reason and "没听懂" not in reason and "无法识别" not in reason:
+                reply = f"{reason} 也可说：启动机器人 / 停止机器人 / 夹爪闭合 / " \
+                        f"夹爪张开 / 打开指示灯 / 关掉风扇 / 查看状态"
+            else:
+                reply = ("没听懂。可说：启动机器人 / 停止机器人 / "
+                         "夹爪闭合 / 夹爪张开 / 打开指示灯 / 关掉风扇 / "
+                         "查看状态")
             return {
                 "ok": False, "text": text, "action": "unknown",
-                "reply": "没听懂。可说：启动机器人 / 停止机器人 / "
-                         "夹爪闭合 / 夹爪张开 / 查看状态",
+                "reply": reply,
                 "source": parsed["source"], "confidence": parsed["confidence"],
                 "parse_ms": parsed["cost_ms"],
                 "reason": parsed["reason"],
@@ -938,8 +989,27 @@ class DataService:
             r = self.set_robot(False)
         elif action == "gripper_close":
             r = self.set_gripper(True)
-        else:  # gripper_open
+        elif action == "gripper_open":
             r = self.set_gripper(False)
+        elif action in ("light_on", "light_off", "fan_on", "fan_off"):
+            # 外设：官方 2.2.2「语音控制指示灯开关、风扇启停」。
+            # 这一条原先**完全没有**——十个动作里只有 6 个能执行，
+            # 且「打开指示灯」会被解析成 robot_on（启动整台机器人），
+            # 属现场危险误动作。现在 action 由 command_parser 保证是外设类，
+            # 这里只负责按 on/off 落到对应线圈。
+            dev = "indicator_light" if action.startswith("light") else "fan"
+            r = self.set_peripheral(dev, action.endswith("_on"))
+        else:
+            # 兜底：未知 action 不猜着执行，直接如实报错。
+            # 原先这里是 `else: # gripper_open`，任何新动作都会掉进夹爪张开，
+            # 静默做了个没人要的动作 —— 比报错更糟。
+            return {
+                "ok": False, "text": text, "action": action,
+                "reply": f"暂不支持「{action}」这个动作，未执行任何设备操作",
+                "source": parsed["source"], "confidence": parsed["confidence"],
+                "parse_ms": parsed["cost_ms"],
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
 
         return {
             "ok": r.get("ok", False),

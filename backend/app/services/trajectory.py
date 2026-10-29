@@ -131,6 +131,26 @@ def _angle_to_nearest(value: float, targets: Sequence[float]) -> float:
     return best
 
 
+def _validate_points(kin: RobotKinematics, points: List[List[float]]) -> Optional[str]:
+    """
+    校验轨迹点是否构成一条合法轨迹。返回错误说明，合法则返回 None。
+
+    只做「形状」校验，不做限位/奇异判定 —— 后者由后续步骤负责。
+    """
+    axes = kin.axes
+    for idx, point in enumerate(points):
+        if not isinstance(point, (list, tuple)):
+            return f"第 {idx} 个点不是数组，应为 [a1..a{axes}]"
+        # 少于轴数：不是一条完整的关节坐标（如 [[1,2]]）
+        if len(point) < axes:
+            return (f"第 {idx} 个点只有 {len(point)} 个关节值，"
+                    f"{kin.name} 需要 {axes} 个，应为 [a1..a{axes}]")
+        for j, v in enumerate(point):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return f"第 {idx} 个点第 {j + 1} 个关节值不是数字：{v!r}"
+    return None
+
+
 def _joint_map(kin: RobotKinematics) -> Dict[int, Any]:
     """
     按关节序号取**当前生效**的约束（场景级覆盖已应用）。
@@ -432,10 +452,24 @@ def optimize_trajectory(
             stats={"error": f"未登记的机器人型号：{model_key}"},
         )
 
+    # 空轨迹不是「无需优化」，是「没数据可优化」。
+    # 原先返回 ok=True + note="空轨迹，无需优化"，前端把它当成功静默放过；
+    # 用户看到的是「点数 0 / 行程节省 0°」这种既不像成功也不像失败的界面。
+    # 改成显式失败，让「你没给点」这件事被看见。
     if not points:
         return OptimizationResult(
-            True, model_key, stats={"note": "空轨迹，无需优化"},
+            False, model_key,
+            stats={"error": "轨迹点为空，请提供 [[a1..a6], ...] 形式的坐标"},
         )
+
+    # ---- 输入校验：坏数据不能当「优化成功」返回 ----
+    # 原先这里完全不校验点维度：`[[1,2]]`（只有 2 个关节）和 `[[]]`
+    # 都会被逐点过一遍然后返回 ok=True、issues 为空、行程节省 0°——
+    # 界面于是显示「未发现问题，轨迹合法」。可那不是「合法」，
+    # 是「数据根本不构成一条六轴轨迹」。这类假阳性在答辩举证时最致命。
+    bad = _validate_points(kin, points)
+    if bad is not None:
+        return OptimizationResult(False, model_key, stats={"error": bad})
 
     issues: List[PointIssue] = []
 
