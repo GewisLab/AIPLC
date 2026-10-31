@@ -3543,3 +3543,75 @@ PR #33（`fix/async-result-store`）于 2026-10-30 23:23 被 `shhsjd646` **关�
 1. `test_probe_scripts` 的探针缺失属**分支组织问题**（探针在 `explore/probes`），
    应由主仓库决定是否把探针合回主线。
 2. 本地 venv 需与 `requirements.txt` 同步（新 master 引入 jinja2）。
+
+## 【2026-10-31-Step62】五个 PR 全部 rebase 到新 master + 重开 PR #33 为 #34
+
+### 起因
+
+用户要求「通过 ag 命令向主仓库发起 pr」。核查发现两天内情况已变：
+**PR #33 于 2026-10-30 23:23 被 `shhsjd646` 关闭**（非合并），
+且 master 已从 `50e2dbe` 推进到 `f4ed165`（合入渲染器体系等 8 个提交）。
+
+评审对 PR #33 的结论是「**方向正确、0 阻塞、可以合并**」，
+但要求合并前至少补齐「失败终结态 + pending 也受 TTL 约束」两点 ⇒ 见 Step61。
+
+### 一、重开 PR：#33 → #34
+
+补齐评审的 5 条建议后，用 `ag pr create` 发起 **PR #34**
+（`fix/async-result-store` → `master`，标签 `enhancement`）。
+
+### 二、五个分支全部 rebase 到 `f4ed165`
+
+| PR | 分支 | 冲突 | 处理要点 |
+|---|---|---|---|
+| #34 | `fix/async-result-store` | 2 处 | 见 Step61（单参调用点重现 + `ai_pending` 谎报） |
+| #32 | `refactor/break-cycle-and-test-hardening` | 1 处 | **master 上循环依赖仍在**，取本 PR 的断环版本 |
+| #26 | `fix/async-blocking-and-leaks` | 2 处 | 临时连接端点语义合并 + `_do_pick_place` 同步化 |
+| #30 | `feat/multi-device-and-latency-buckets` | 0 | 机械合并，核对核心改动未被覆盖 |
+| #7 | `fix/p0-indicator-integrity` | 0 | 机械合并，逐项核对三处评审修复仍在 |
+
+### 三、rebase 中发现的三类问题
+
+**① 同一类缺陷在新 master 代码里重现（PR #34）**
+新 master 在 `server.py` 又引入了单参 `agent._spawn_parse_task(req.text)`
+⇒ `TypeError` ⇒ 公开端点 `/api/agent/parse` **直接 500**。
+**这说明「签名改了调用点没改」光修一处不够** ——
+新代码随时可能引入新调用点。
+本 PR 的 **AST 静态守卫**在这次 rebase 中直接指出了那个漏改调用点，守卫价值得到验证。
+
+**② master 的修复与本 PR 的修复指向不同结论（PR #26）**
+临时连接端点：master 说「业务客户端要切过去」，本 PR 说「用完即断开」。
+前者治「显示连上了却下发无回」，后者治 socket 泄漏 ⇒ **两者都留**：
+切换业务 + 断开影子客户端，并补齐 master 缺失的**失败路径** `disconnect()`。
+
+**③ 同步端点里出现 await（PR #26）**
+新 master 在 `_do_pick_place` 里新增 await，而本 PR 已把 `/api/command` 改成同步 `def`
+⇒ 语法错误。改为同步函数 + `time.sleep(1.2)`：
+真正的握手本就在后台线程里跑，同步端点跑在 FastAPI 线程池里，不占事件循环。
+同时删掉同步函数里会抛 `RuntimeError` 的 `asyncio.get_running_loop()`。
+
+**④ master 新代码里又写了该消除的写法（PR #32）**
+master 在 `_io_map_for()` / `_generate_spec()` 里新增了两处 `logic_validator` 延迟导入。
+环既已断开，这两处属「该消除的写法」⇒ 改用顶层已导入的符号。
+**架构守卫正是因此报出「全文出现 3 次」** —— 守卫又一次抓到了它该抓的东西。
+
+### 四、测试
+
+- 各分支全量：**#32 31/32、#26 30/31、#30 29/30、#7 31/32、#34 29/30**
+- 唯一失败 `test_probe_scripts` 为**基线即失败**
+  （探针已移至 `explore/probes` 分支），已在 `upstream/master` 上实测确认
+- ⚠️ 新 master 引入渲染器依赖 `jinja2`，本地 venv 落后导致 3 套报 ModuleNotFoundError，
+  安装后即通过 —— **环境没跟上，不是代码问题**
+
+### 五、协作纪律
+
+- 五个分支全部推 **origin（fork）**；rebase 需 force 时一律用 `--force-with-lease`
+- **upstream 未被直接改动**（仍 `f4ed165`）—— 严守「只能 fork → PR」
+- 五个 PR 的描述均已追加「rebase 到新 master」章节，逐条说明冲突判断依据
+
+### 遗留
+
+1. `test_probe_scripts` 的探针缺失属**分支组织问题**（探针在 `explore/probes`），
+   应由主仓库决定是否把探针合回主线。
+2. 本地 venv 需与 `requirements.txt` 同步（新 master 引入 jinja2）。
+3. PR #31 是队友的前端 PR，本次未触碰。
