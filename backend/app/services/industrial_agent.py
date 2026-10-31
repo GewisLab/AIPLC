@@ -1068,6 +1068,15 @@ class IndustrialAgent:
         返回 True 表示任务已启动；False 表示没抢到许可、任务未启动。
         """
         if not self._llm_semaphore.acquire(blocking=False):
+            # 【2026-10-31 修正 —— 抢不到许可时释放刚分配的槽位】
+            #   调用点的顺序是「先 allocate 拿 job_id，再 spawn」，
+            #   所以抢不到时这个槽位已经存在了 ——
+            #   而后台任务**根本没启动**，它既不会有结果也不会失败，
+            #   就是一个「永远不会完成的孤儿槽位」：
+            #     · 前端若拿到这个 job_id，会一直轮询到 TTL 到期；
+            #     · 它还占着容量上限，把真正有用的结果挤掉。
+            #   在这里释放掉，让「本次没有 AI 任务」在存储层也成立。
+            self._parse_store.discard(job_id)
             return False
 
         # 【时序说明】t0 必须在 worker 定义**之前**赋值。
@@ -1088,8 +1097,22 @@ class IndustrialAgent:
                         "ts": time.time(),
                         "job_id": job_id,
                     })
+                else:
+                    # 【2026-10-31 修正 —— 失败也必须写终结态】
+                    #   原来只有「拿到结果」这一条路写槽位。
+                    #   `_parse_with_llm` 返回 None（大模型没给出可用结果）时，
+                    #   槽位就永远停在「生成中」⇒ 前端拿着 job_id 无限轮询，
+                    #   而且它连 TTL 都不参与（pending 槽位不被过期清理）。
+                    #   现在明确写一个失败态，前端能立刻知道「失败了」，
+                    #   而不是干等。
+                    logger.info("后台解析未产出结果，写入失败终结态: %s", job_id)
+                    self._parse_store.fail(job_id, "大模型未返回可用结果")
             except Exception as e:
-                logger.debug("后台解析异常: %s", e)
+                # 【2026-10-31 修正 —— 异常路径同样要写终结态】
+                #   原来只 logger.debug 一下就过去了，
+                #   槽位永远 pending ⇒ 前端无限轮询 + 永久占位。
+                logger.warning("后台解析异常，写入失败终结态: %s", e)
+                self._parse_store.fail(job_id, f"后台解析异常: {e}")
             finally:
                 self._llm_semaphore.release()
 

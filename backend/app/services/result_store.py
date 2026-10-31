@@ -100,7 +100,8 @@ class ResultStore:
                  max_slots: int = DEFAULT_MAX_SLOTS):
         self._ttl = ttl
         self._max_slots = max_slots
-        # key -> {"data": ..., "text": 查询用的原文, "ts": 完成时刻}
+        # key -> {"data": ..., "text": 查询用的原文, "ts": 完成时刻,
+        #         "created_ts": 分配时刻, "seq": 分配序号}
         self._slots: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._seq = 0              # 分配序号（用于「淘汰最老的」）
@@ -110,6 +111,7 @@ class ResultStore:
         self._evicted = 0        # 因超容量被淘汰多少个
         self._hits = 0           # 取到过结果的次数
         self._misses = 0         # 没取到（还没好/已过期）的次数
+        self._failed = 0         # 失败写入终结态的次数
 
     # ================= 任务 ID =================
 
@@ -130,6 +132,14 @@ class ResultStore:
                 "data": None,
                 "text": text,
                 "ts": None,       # None 表示还在生成中
+                # 【2026-10-31 新增 —— 分配时刻】
+                #   「生成中」的槽位 ts 是 None，但它**同样需要过期**：
+                #   后台任务可能永远不结束（网络挂住、线程被杀、
+                #   异常路径没写终结态），此时槽位会永久停留，
+                #   前端拿着 job_id 一直轮询到天荒地老。
+                #   用分配时刻作为 pending 槽位的过期基准，
+                #   就能保证「再长寿的任务，超过 TTL 也会被回收」。
+                "created_ts": time.time(),
                 "seq": self._seq,  # 分配序号 —— 用于「淘汰最老的」
             }
             # 【顺序很重要】必须**先登记再清理**：
@@ -157,6 +167,54 @@ class ResultStore:
             slot["ts"] = time.time()
             self._purge_locked()
             return True
+
+    def fail(self, job_id: str, error: str = "") -> bool:
+        """
+        写入**失败终结态** —— 后台任务出错时调用。
+
+        【为什么必须有这个方法】
+        原来只有 `put()` 一个出口写结果 ⇒ **任务失败时没有任何东西写进槽位**，
+        槽位就一直停在「生成中」：
+          · 前端拿着 job_id 轮询，`is_pending` 恒为 True ⇒ 无限轮询；
+          · 槽位也永远不会完成，只能等 TTL —— 而修复前 pending 槽位
+            连 TTL 都不参与（见 _purge_locked），于是**永久占位**。
+        写进一个带 error 的终结态后：
+          · 前端立刻能判断「失败了」而不是「还在生成」；
+          · 槽位进入正常 TTL 流程，到期自动回收。
+
+        返回 False 表示该 job_id 已不存在（已过期或被淘汰），忽略即可。
+        """
+        with self._lock:
+            slot = self._slots.get(job_id)
+            if slot is None:
+                return False
+            slot["data"] = {"error": error or "生成失败"}
+            slot["ts"] = time.time()
+            self._failed += 1
+            self._purge_locked()
+            return True
+
+    def discard(self, job_id: str) -> bool:
+        """
+        丢弃一个**尚未开始执行**的槽位（不写结果，也不写失败态）。
+
+        【什么时候用】
+        「先 allocate 拿 job_id，再抢信号量起后台线程」这个顺序里，
+        抢不到信号量时后台任务**根本没启动** ——
+        此时槽位是一个「永远不会完成的孤儿」：
+        它不会产出结果，也不会失败，
+        前端若拿到它就会一直轮询到 TTL 到期。
+
+        所以抢不到时必须**主动释放**这个槽位，
+        让「本次没有 AI 任务」这件事在存储层也成立。
+
+        返回 True 表示确实删掉了一个槽位。
+        """
+        with self._lock:
+            if job_id in self._slots:
+                del self._slots[job_id]
+                return True
+            return False
 
     # ================= 读取 =================
 
@@ -230,8 +288,23 @@ class ResultStore:
         now = time.time()
 
         # 1) 过期清理
+        #
+        # 【2026-10-31 修正 —— 「生成中」的槽位也必须参与 TTL】
+        #   原来只有 `s["ts"] is not None`（已完成的槽位）才检查过期，
+        #   而「生成中」的槽位 ts 是 None ⇒ **永远不过期**。
+        #   后果：后台任务若没走到写结果那一步（异常、网络挂住、
+        #   进程被杀），槽位就永久停留 ⇒ 内存缓慢泄漏，
+        #   且前端拿着 job_id 永远轮询得到 pending。
+        #
+        #   现在按「结果完成时刻」与「分配时刻」二者中**更早的那个**算存活时长：
+        #     · 已完成 → 用 ts（结果生成后 TTL 才开始算，语义不变）
+        #     · 生成中 → 用 created_ts（从分配起算，保证不会永久占位）
+        def _age_of(s: dict) -> float:
+            base = s["ts"] if s["ts"] is not None else s["created_ts"]
+            return now - base
+
         expired = [k for k, s in self._slots.items()
-                   if s["ts"] is not None and now - s["ts"] > self._ttl]
+                   if _age_of(s) > self._ttl]
         for k in expired:
             del self._slots[k]
             self._expired += 1
@@ -274,6 +347,14 @@ class ResultStore:
             now = time.time()
             pending = sum(1 for s in self._slots.values() if s["data"] is None)
             done = len(self._slots) - pending
+            # 【2026-10-31】oldest_age_s 也要算上「生成中」的槽位 ——
+            #   原来只取已完成槽位的 ts，若全是 pending 则这个值恒为 0，
+            #   看起来「没有陈旧槽位」，掩盖了「有槽位卡了很久」的事实。
+            #   现在按与 _purge_locked 相同的口径（完成时刻 / 分配时刻取早者）算。
+            _ages = []
+            for _s in self._slots.values():
+                _base = _s["ts"] if _s["ts"] is not None else _s["created_ts"]
+                _ages.append(now - _base)
             return {
                 "slots": len(self._slots),
                 "pending": pending,
@@ -283,11 +364,10 @@ class ResultStore:
                 "evicted": self._evicted,
                 "hits": self._hits,
                 "misses": self._misses,
+                "failed": self._failed,
                 "ttl_seconds": self._ttl,
                 "max_slots": self._max_slots,
-                "oldest_age_s": (round(now - min(
-                    (s["ts"] for s in self._slots.values() if s["ts"] is not None),
-                    default=now), 1)),
+                "oldest_age_s": (round(max(_ages), 1) if _ages else 0.0),
             }
 
     def clear(self) -> None:

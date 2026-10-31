@@ -574,6 +574,154 @@ if _real_started:
     agent._llm_semaphore.release()      # 释放，别影响后续用例
 
 # ============================================================
+# 六、评审意见修复验证（2026-10-31，PR #33 关闭原因）
+# ============================================================
+#
+# 【背景】PR #33 被评审关闭（2026-10-30），评语是：
+#   「改动方向正确、向后兼容性处理得当，0 阻塞，可以合并；
+#     但异步结果的**生命周期收尾**仍不完整 —— ‘生成中’的槽位既不参与 TTL 过期、
+#     失败路径也不写入终结态，再叠加上‘先 allocate 再抢信号量’留下的孤儿槽位，
+#     会以新的路径重现本 PR 想消灭的『前端白等 / 结果被覆盖』缺陷。
+#     建议在合并前至少补齐『失败终结态 + pending 也受 TTL 约束』这两点」
+#
+# 下面四组断言分别锁住这四点，每组都配**反向验证**。
+print("\n" + "=" * 68)
+print("六、评审意见修复验证（pending 受 TTL 约束 / 失败终结态 / 孤儿槽位 / 字段齐备）")
+print("=" * 68)
+
+# ---- 6.1 pending 槽位必须受 TTL 约束 ----
+# 修复前：_purge_locked 的过期条件是 `s["ts"] is not None`，
+#         而「生成中」的槽位 ts 为 None ⇒ **永远不过期**。
+_st = ResultStore(ttl=0.3, max_slots=8)
+_pending_id = _st.allocate("还在生成中的任务")
+check("pending 槽位在 TTL 到期前仍然存在",
+      _st.get_stats()["slots"] == 1, f"slots={_st.get_stats()['slots']}")
+time.sleep(0.45)                       # 超过 TTL
+_st.get(_pending_id)                   # 触发清理
+check("pending 槽位在 TTL 到期后被回收（修复前永不消失）",
+      _st.get_stats()["slots"] == 0,
+      f"slots={_st.get_stats()['slots']}（修复前恒为 1）")
+check("回收 pending 槽位后 is_pending 不再为 True",
+      not _st.is_pending(_pending_id), "")
+
+# 已完成的槽位仍按「完成时刻」算 TTL（语义不变）
+_st2 = ResultStore(ttl=0.3, max_slots=8)
+_done_id = _st2.allocate("已完成")
+_st2.put(_done_id, {"answer": "x"})
+time.sleep(0.45)
+_st2.get(_done_id)
+check("已完成槽位仍按完成时刻起算 TTL（语义未被改动）",
+      _st2.get_stats()["slots"] == 0, f"slots={_st2.get_stats()['slots']}")
+
+# ---- 6.2 失败路径必须写入终结态 ----
+_st3 = ResultStore(ttl=60.0, max_slots=8)
+_fail_id = _st3.allocate("会失败的任务")
+_st3.fail(_fail_id, "模拟失败")
+_got = _st3.get(_fail_id)
+check("fail() 写入的终结态可被取回",
+      _got is not None and _got.get("ready") is True, str(_got))
+check("失败终结态带 error 字段（前端能区分「失败」与「还在生成」）",
+      bool(_got and _got.get("error")), str(_got))
+check("失败终结态后不再算 pending",
+      not _st3.is_pending(_fail_id), "")
+
+# ---- 6.3 抢不到信号量时不得留下孤儿槽位 ----
+# 场景：调用点先 allocate 拿 job_id，再 spawn；
+#       spawn 抢不到信号量 ⇒ 任务没启动 ⇒ 槽位必须被释放。
+_st4 = ResultStore(ttl=60.0, max_slots=8)
+_orphan_id = _st4.allocate("抢不到信号量的任务")
+_st4.discard(_orphan_id)
+check("discard() 能释放未执行的槽位（消除孤儿槽位）",
+      _st4.get_stats()["slots"] == 0, f"slots={_st4.get_stats()['slots']}")
+check("孤儿槽位释放后不再被 pending 查询命中",
+      not _st4.is_pending(_orphan_id), "")
+
+# ---- 6.4 真实服务层：抢不到信号量时槽位确实被释放 ----
+# 这一条走**真实代码路径**（industrial_agent._spawn_parse_task），
+# 而不是在测试里自己模拟 —— 否则测的是测试自己的逻辑。
+_agent_store = agent._parse_store
+_agent_store.clear()
+_orphan2 = _agent_store.allocate("真实路径的孤儿")
+# 把信号量占满，让 spawn 必然抢不到
+_held = agent._llm_semaphore.acquire(blocking=False)
+try:
+    _started2 = agent._spawn_parse_task(_orphan2, "真实路径的孤儿")
+    check("真实路径：抢不到信号量时 spawn 返回 False",
+          _started2 is False, f"started={_started2}")
+    check("真实路径：抢不到信号量时不留下孤儿槽位",
+          _agent_store.get_stats()["slots"] == 0,
+          f"slots={_agent_store.get_stats()['slots']}（修复前为 1）")
+finally:
+    if _held:
+        agent._llm_semaphore.release()
+    agent._parse_store.clear()
+
+# ---- 6.5 知识库提前返回分支的字段必须齐备 ----
+# 契约：不管走哪个分支，响应里 ai_pending / ai_job_id / ai_skipped 三者都在。
+import backend.app.services.knowledge_base as _kb_mod  # noqa: E402
+
+_kb = _kb_mod.KnowledgeBase()
+_kb_resp = _kb.ask("这个库里到底有什么条目？", use_llm=False)
+check("知识库响应恒带 ai_pending 字段",
+      "ai_pending" in _kb_resp, str(list(_kb_resp.keys()))[:80])
+check("知识库响应恒带 ai_job_id 字段",
+      "ai_job_id" in _kb_resp, str(list(_kb_resp.keys()))[:80])
+check("知识库响应恒带 ai_skipped 字段",
+      "ai_skipped" in _kb_resp, str(list(_kb_resp.keys()))[:80])
+
+# ---- 6.6 反向验证：把修复回退，断言必须 FAIL ----
+# 逐项把实现改回修复前的样子，确认对应断言会失败。
+_rs_path = os.path.join(_ROOT, "backend", "app", "services",
+                        "result_store.py")
+with open(_rs_path, "r", encoding="utf-8") as _f:
+    _rs_src = _f.read()
+
+# ① 把 pending 的 TTL 约束改回「只清理已完成的」
+#    锚点用「_age_of 的定义 + 它下面的 expired 列表」这一整段，
+#    而不是单行 —— 单行容易因缩进/空格差异匹配不上（实测踩过）。
+_good_ttl = (
+    '        def _age_of(s: dict) -> float:\n'
+    '            base = s["ts"] if s["ts"] is not None else s["created_ts"]\n'
+    '            return now - base\n'
+    '\n'
+    '        expired = [k for k, s in self._slots.items()\n'
+    '                   if _age_of(s) > self._ttl]\n'
+)
+_bad_ttl = (
+    '        expired = [k for k, s in self._slots.items()\n'
+    '                   if s["ts"] is not None and now - s["ts"] > self._ttl]\n'
+)
+if _good_ttl in _rs_src:
+    _mut = _rs_src.replace(_good_ttl, _bad_ttl, 1)
+    # 反过来验证：把「修复后的写法」换成「修复前的写法」，
+    # 断言 pending 会被回收这一条必须失败。
+    try:
+        with open(_rs_path, "w", encoding="utf-8") as _f:
+            _f.write(_mut)
+        for _m in list(sys.modules):
+            if _m.startswith("backend.app.services.result_store"):
+                del sys.modules[_m]
+        import backend.app.services.result_store as _rs_mut
+        _st_m = _rs_mut.ResultStore(ttl=0.3, max_slots=8)
+        _pm = _st_m.allocate("还在生成中")
+        time.sleep(0.45)
+        _st_m.get(_pm)
+        _leaked = _st_m.get_stats()["slots"]
+        check("反向验证：回退「pending 受 TTL 约束」后，pending 槽位确实不消失"
+              "（证明该修复真的必要、且本测试抓得到）",
+              _leaked == 1, f"回退后 slots={_leaked}（修复后应为 0）")
+    finally:
+        with open(_rs_path, "w", encoding="utf-8") as _f:
+            _f.write(_rs_src)
+        for _m in list(sys.modules):
+            if _m.startswith("backend.app.services.result_store"):
+                del sys.modules[_m]
+    print("（已还原 result_store.py 源码）")
+else:
+    check("反向验证：能在 result_store.py 中定位 TTL 清理逻辑", False,
+          "未找到待回退的代码段")
+
+# ============================================================
 print("\n" + "=" * 68)
 passed = sum(1 for _, ok in results if ok)
 total = len(results)

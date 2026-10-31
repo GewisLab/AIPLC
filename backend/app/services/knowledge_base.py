@@ -884,6 +884,15 @@ class KnowledgeBase:
                 "cost_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "search_ms": round(search_ms, 2),
                 "ai_pending": False,
+                # 【2026-10-31 修正 —— 补齐字段，保持响应契约一致】
+                #   这个提前返回分支在 use_llm 处理**之前**就返回了，
+                #   AI 任务根本没启动 ⇒ 没有 job_id、也不该轮询。
+                #   但原来这两个字段整个缺失 ⇒ 前端拿到的响应形状
+                #   与其它分支不同（有的有、有的没有），
+                #   前端只能靠「字段不存在」来判断，等于把契约的不一致
+                #   推给了调用方。这里显式写清楚。
+                "ai_job_id": None,
+                "ai_skipped": False,
             }
 
         # 检索到条目 → 这才叫命中
@@ -957,6 +966,12 @@ class KnowledgeBase:
         # 用户早就拿到答案了，AI 只是锦上添花
         if not self._ai_semaphore.acquire(blocking=False):
             logger.debug("AI 生成任务忙，本次跳过")
+            # 【2026-10-31 修正 —— 抢不到许可时释放刚分配的槽位】
+            #   调用点先 allocate 拿 job_id 再 spawn，
+            #   抢不到时后台任务根本没启动 ⇒ 槽位永远不会有结果，
+            #   是个「永不完成的孤儿」：占着容量上限，
+            #   前端若拿到它还会一直轮询到 TTL 到期。
+            self._ai_store.discard(job_id)
             return False
 
         def worker():
@@ -966,6 +981,11 @@ class KnowledgeBase:
                     ok, text = self._call_llm(question, refs)
                 except Exception as e:
                     logger.error("AI 问答后台任务异常: %s", e)
+                    # 【2026-10-31 修正 —— 异常路径必须写终结态】
+                    #   原来只 logger.error 然后 return，
+                    #   槽位永远停在「生成中」⇒ 前端拿着 job_id 无限轮询，
+                    #   且 pending 槽位不参与 TTL 过期 ⇒ 永久占位。
+                    self._ai_store.fail(job_id, f"AI 问答异常: {e}")
                     return
                 if ok and text:
                     self._llm_count += 1
@@ -981,7 +1001,11 @@ class KnowledgeBase:
                     logger.info("AI 答案已就绪，job=%s，耗时 %.0fms",
                                 job_id, (time.perf_counter() - t0) * 1000)
                 else:
-                    logger.warning("AI 问答失败，保留知识库答案")
+                    # 【2026-10-31 修正 —— 失败也要写终结态】
+                    #   大模型没给出可用答案时，原来只 logger.warning，
+                    #   槽位永远 pending ⇒ 前端无限轮询到 TTL 到期。
+                    logger.warning("AI 问答失败，保留知识库答案，写入失败终结态")
+                    self._ai_store.fail(job_id, "大模型未返回可用答案")
             finally:
                 # 无论如何都要释放许可，否则信号量会永久耗尽
                 self._ai_semaphore.release()
