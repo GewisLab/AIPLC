@@ -168,7 +168,12 @@ def _io_map_for(plc_id: str, action: str) -> dict:
     这里复用与逻辑校验同一份 `standard_io_map`，保证两侧地址一致。
     """
     try:
-        from backend.app.services.logic_validator import standard_io_map
+        # 【2026-10-31 rebase 修正 —— 延迟导入已无必要】
+        #   原来这里是函数内 `from ... import standard_io_map`，
+        #   但顶层（见文件头）已经导入了同一个符号 ——
+        #   重复的延迟导入会让「依赖关系一眼可见」这件事失效，
+        #   也是本 PR 打破循环依赖时要消除的写法。
+        #   环已断开（型号数据统一在 agent_catalog.py），顶层导入安全。
         return standard_io_map(plc=plc_id, action=action).to_dict()
     except Exception:      # 地址表不可用时不应拖垮整条生成链路
         return {}
@@ -716,7 +721,8 @@ class IndustrialAgent:
         from backend.app.renderers.fx5u_il import IRProgram
         from backend.app.renderers.plc_recipe import build_recipe, ACTION_CN
         from backend.app.validator.registry import validate_code
-        from backend.app.services.logic_validator import standard_io_map
+        # 【2026-10-31 rebase 修正】standard_io_map 已在文件头顶层导入，
+        #   这里不再重复延迟导入（环已断开，延迟导入已无必要）。
 
         pm = MODELS[plc_id]
         rm = MODELS[robot_id]
