@@ -3457,3 +3457,89 @@ Step57 做的「脚本可预存进场景」（`20311c8`）被实测推翻：
 3. `pre-contest-locked` tag 尚未打（代码定稿后打，见 `docs/合规说明.md`）。
 4. 尚未推送远端（本地 `master` 领先 `upstream/master` 多个提交）。
 5. 审计遗留未动：H2 锁未用（协作前必修）、H3 停机锁存、M3/M7~M11/M13~M16。
+
+## 【2026-10-31-Step61】补齐 PR #33 评审要求的「生命周期收尾」+ 重开 PR
+
+### 背景
+
+PR #33（`fix/async-result-store`）于 2026-10-30 23:23 被 `shhsjd646` **关闭**（非合并）。
+评审结论是「**方向正确、0 阻塞、可以合并**」，但要求合并前至少补齐两点：
+
+> 「异步结果的**生命周期收尾**仍不完整 ——『生成中』的槽位既不参与 TTL 过期、
+> 失败路径也不写入终结态，再叠加上『先 allocate 再抢信号量』留下的孤儿槽位，
+> 会以新的路径重现本 PR 想消灭的『前端白等 / 结果被覆盖』缺陷。
+> 建议在合并前至少补齐『失败终结态 + pending 也受 TTL 约束』这两点，
+> 其余为可选清理项，不阻塞合并。」
+
+⇒ 本次按此结论补齐全部 5 条建议（2 条关键点 + 3 条 P2），并 rebase 到新 master 后重开 PR。
+
+### 一、四处修复（`f2d2efa`）
+
+| # | 位置 | 问题 | 修法 |
+|---|---|---|---|
+| ① | `result_store.py:232` | pending 槽位**永不参与 TTL 过期**（过期条件是 `ts is not None`，而生成中的 ts 为 None） | 新增 `created_ts`，过期基准取「完成时刻 / 分配时刻」中**更早者** |
+| ② | `result_store.py` | 只有 `put()` 一个出口写结果 ⇒ **失败路径没有任何东西写进槽位**，永远停在 pending | 新增 `fail()`：写入带 `error` 的终结态 |
+| ③ | `result_store.py` | 「先 allocate 再抢信号量」抢不到时留下**永不完成的孤儿槽位** | 新增 `discard()`：抢不到时主动释放 |
+| ④ | `industrial_agent.py` / `knowledge_base.py` | 失败路径（返回 None / 抛异常 / 失败）只记日志 ⇒ 槽位永远 pending | 两条路径都调 `fail()` |
+| ⑤ | `knowledge_base.py:929` | 「没检索到条目」的提前返回分支缺 `ai_job_id` / `ai_skipped` ⇒ **响应形状不一致** | 显式写清楚（本次没有 AI 任务） |
+
+另修 `get_stats` 的 `oldest_age_s`：原来只统计已完成槽位，
+全是 pending 时恒为 0，会掩盖「有槽位卡了很久」的事实。
+
+> ①②④ 是评审要求的**必须补齐**项，③⑤ 是同一批 P2 建议，一并做掉。
+
+### 二、rebase 到新 master（`50e2dbe` → `f4ed165`）的语义冲突
+
+新 master 期间合入了渲染器体系（`backend/app/renderers/`、`backend/app/validator/`）
+与「认不出就如实说认不出」等改动，与本 PR 在 `industrial_agent.py` / `server.py` 有重叠。
+**不是简单 rebase，两处需要人工判断**：
+
+**① 新 master 在 `server.py` 重新引入了单参调用 `agent._spawn_parse_task(req.text)`**
+—— 正是本 PR 修过的「签名改了调用点没改」在新代码里重现。
+单参调用会抛 `TypeError: missing 1 required positional argument: 'text'`
+⇒ **公开端点 `/api/agent/parse` 直接 500**（确定性回归）。
+已按多槽位写法对齐（先 allocate → 再 spawn → 按 started 决定返回）。
+
+> **教训**：这类缺陷**光修一处不够** —— 签名一改，所有调用点都得跟着改，
+> 而新代码随时可能引入新调用点。
+> 本 PR 的 AST 静态守卫（全仓扫描所有调用点、逐一核对实参个数）正是为此存在，
+> 它在这次 rebase 中直接指出了新 master 引入的那个漏改调用点。
+
+**② 新 master 的 `parsed["ai_pending"] = (use_llm == "auto")` 是「谎报」**
+—— 只要模式是 auto 就宣称「正在生成」，哪怕后台任务根本没启动（信号量抢不到）。
+前端于是拿着永远不会出结果的 job_id 白等到 TTL 过期 ——
+**正是本 PR 想消灭的缺陷**，不能在 rebase 时带回来。
+已改为以**任务是否真的启动**为准（`started` 决定 `ai_pending`）。
+
+同时补齐新 master 的 `_unknown_result()`：
+它原先缺 `parse_job_id` 字段 ⇒ 前端在「识别不到」这条路径上拿不到 job_id，
+就无法继续轮询后台 LLM 的纠正结果（而这条路径恰恰最需要轮询）。
+已加参数并传入。
+
+### 三、测试
+
+- `test_async_result` **62/62 通过**（新增 6 组断言，每组配反向验证）：
+  - pending 槽位 TTL 到期后被回收（已完成槽位语义不变）
+  - `fail()` 终结态可取回、带 error、不再算 pending
+  - `discard()` 释放孤儿槽位；**真实服务路径**下抢不到信号量不留孤儿
+  - 知识库响应恒带 `ai_pending` / `ai_job_id` / `ai_skipped`
+  - 反向验证：回退「pending 受 TTL 约束」后 pending 确实不消失（slots=1）
+- 全量 30 套：**29 通过**
+- 失败 1 套（`test_probe_scripts`）为**基线即失败**
+  （探针已移至 `explore/probes` 分支，本分支无探针可验），
+  已在 `upstream/master` 上实测确认同样失败，与本次改动无关。
+
+> ⚠️ 另注：新 master 引入了渲染器体系，依赖 `jinja2`（`requirements.txt` 已补）。
+> 本地 venv 落后导致 3 个套件报 `ModuleNotFoundError: No module named 'jinja2'`，
+> 安装后即通过 —— **不是代码问题，是环境没跟上**。
+
+### 提交
+
+`f2d2efa` —— rebase 后 4 个提交，push 到 fork（origin），
+并用 `ag` 命令重开 PR（原 PR #33 已被关闭）。
+
+### 遗留
+
+1. `test_probe_scripts` 的探针缺失属**分支组织问题**（探针在 `explore/probes`），
+   应由主仓库决定是否把探针合回主线。
+2. 本地 venv 需与 `requirements.txt` 同步（新 master 引入 jinja2）。
