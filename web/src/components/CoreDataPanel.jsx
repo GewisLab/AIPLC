@@ -36,10 +36,7 @@ export function CoreDataPanel({ addressMap }) {
   const groups = addressMap?.core_data_groups ?? [];
 
   return (
-    <Panel
-      title="三类核心数据 · 数据性质说明"
-      right={<Pill tone="plain">官方要求 vs 我们的实现方式</Pill>}
-    >
+    <Panel title="三类核心数据 · 数据性质说明">
       <div className="btn-row" style={{ marginBottom: 12 }}>
         <span className="tag">
           <Pill tone="ok">实测回传</Pill> 孪生软件真实写入从站，平台按契约读回
@@ -72,7 +69,7 @@ export function CoreDataPanel({ addressMap }) {
                     <Pill tone={meta.tone}>{meta.label}</Pill>
                   </div>
                   <p className="muted" style={{ margin: "6px 0 0", fontSize: 12.5 }}>
-                    官方要求：{g.official ?? "—"}
+                    {g.official ?? "—"}
                   </p>
                   <p className="muted" style={{ margin: "6px 0 0", fontSize: 12 }}>
                     {g.source_desc ?? ""}
