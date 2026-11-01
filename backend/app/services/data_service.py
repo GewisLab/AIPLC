@@ -549,10 +549,28 @@ class DataService:
         #
         # 注意必须在 send_json **之前**判：满了就立刻拒绝，
         # 别让新连接白等一次发送。
+        #
+        # 【2026-10-22 修订 —— 被拒连接必须发 close 帧】
+        # 原来满员时直接 `raise RuntimeError`，ASGI 收到未捕获异常后
+        # **直接断开连接、不发 close 帧**。客户端只能看到
+        # `ConnectionClosedError: no close frame received or sent`，
+        # 无法区分「服务端出错了」和「稍后重试就行」，
+        # 于是前端的重连逻辑只能无条件按固定间隔重试 —— 撞上同一个上限，
+        # 形成**重连风暴**（每 3 秒一次，永远失败）。
+        #
+        # 现在按 WebSocket 协议发 close 帧：
+        #   1013 = Try Again Later —— 语义正是「稍后重试」，
+        #   客户端可据此退避，而不必当成致命错误。
         if len(self._subscribers) >= self._MAX_SUBSCRIBERS:
             logger.warning(
                 "订阅者已达上限 %d，拒绝新连接（内存护栏）",
                 self._MAX_SUBSCRIBERS)
+            # 先发 close 帧再抛 —— 顺序不能反：
+            # 抛出去后连接会被 ASGI 收走，close 帧就发不出去了。
+            try:
+                await websocket.close(code=1013, reason="订阅者已达上限，请稍后重试")
+            except Exception as e:  # pragma: no cover - 客户端可能已断开
+                logger.debug("拒绝订阅时发送 close 帧失败（客户端可能已断开）: %s", e)
             raise RuntimeError(
                 f"订阅者数量已达上限 {self._MAX_SUBSCRIBERS}")
         await websocket.send_json(self.get_latest())

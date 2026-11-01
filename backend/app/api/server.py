@@ -1426,9 +1426,35 @@ async def websocket_endpoint(websocket: WebSocket):
 
     前端连上后，后端按 10Hz 把最新一帧推过来，
     前端直接刷新图表即可，不需要轮询。
+
+    【2026-10-22 修订 —— 订阅失败的清理路径】
+    原来 `await data_service.subscribe(websocket)` 在 try 块**外面**：
+    订阅失败（如订阅者达上限）时异常直接穿出，
+    后面那两个 `data_service.unsubscribe(websocket)` 永远走不到。
+
+    虽然实测「被拒连接从未进入 _subscribers ⇒ 不会泄漏」，
+    但这条路径语义上不干净：连接已经 accept 过，异常穿出会让
+    ASGI 直接断开（且拿不到 unsubscribe 的清理机会）。
+
+    现在把 subscribe 收进 try，并按异常类型分开处理：
+      - 订阅者满（RuntimeError）→ 已由 subscribe 发过 close 帧(1013)，
+        这里只需记日志、正常收尾，**不再重复 unsubscribe**
+      - 其他异常 → 记 warning 并 unsubscribe
     """
     await websocket.accept()
-    await data_service.subscribe(websocket)
+    try:
+        await data_service.subscribe(websocket)
+    except RuntimeError as e:
+        # 订阅者达上限 —— subscribe 已发 close 帧(1013)，
+        # 客户端会按「稍后重试」处理。不要再调 unsubscribe：
+        # 该连接从未进入 _subscribers，调用它只是空操作。
+        logger.info("WebSocket 订阅被拒: %s", e)
+        return
+    except Exception as e:
+        logger.warning("WebSocket 订阅异常: %s", e)
+        data_service.unsubscribe(websocket)
+        return
+
     try:
         while True:
             # 这里只是挂着等断开，真正的数据由后台采集线程推送

@@ -164,10 +164,38 @@ export function openSocket(onMessage, onStatus) {
   const token = AUTH_TOKEN ? `?token=${encodeURIComponent(AUTH_TOKEN)}` : "";
   let ws;
   let retry;
+  let retryCount = 0;
+  let closed = false;
+
+  /* 【2026-10-22 修订 —— 重连风暴】
+     原来固定 3 秒重连、且不识别服务端信号：
+       ① 撞上服务端订阅者上限（32）后**永远失败** —— 每 3 秒撞一次，
+          形成重连风暴；
+       ② 服务端短暂抖动也会被放大成高频重试。
+
+     现在改成指数退避 3s → 6s → 12s → 24s → 30s（封顶），
+     连接成功即重置；并识别 close code 1013（Try Again Later），
+     服务端说「稍后重试」时按退避间隔重连。 */
+  const RETRY_BASE_MS = 3000;
+  const RETRY_MAX_MS = 30000;
+
+  const scheduleReconnect = (reason) => {
+    if (closed) return;
+    if (retry) clearTimeout(retry);
+    const delay = Math.min(RETRY_BASE_MS * 2 ** retryCount, RETRY_MAX_MS);
+    retryCount += 1;
+    console.warn(
+      `WebSocket 断开（${reason}），${Math.round(delay / 1000)} 秒后重连（第 ${retryCount} 次）`
+    );
+    retry = setTimeout(connect, delay);
+  };
 
   const connect = () => {
     ws = new WebSocket(`${proto}://${location.host}/ws${token}`);
-    ws.onopen = () => onStatus?.(true);
+    ws.onopen = () => {
+      retryCount = 0; // 连上了就重置退避
+      onStatus?.(true);
+    };
     ws.onmessage = (e) => {
       try {
         onMessage?.(JSON.parse(e.data));
@@ -175,9 +203,13 @@ export function openSocket(onMessage, onStatus) {
         /* 忽略非 JSON 帧 */
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       onStatus?.(false);
-      retry = setTimeout(connect, 3000);
+      if (closed) return; // 组件卸载导致的关闭，不再重连
+      // 1013 = Try Again Later —— 服务端说「稍后重试」，属正常背压
+      const reason =
+        ev && ev.code === 1013 ? "服务端忙（1013，稍后重试）" : `code=${ev ? ev.code : "未知"}`;
+      scheduleReconnect(reason);
     };
     ws.onerror = () => ws.close();
   };
@@ -185,7 +217,8 @@ export function openSocket(onMessage, onStatus) {
   connect();
   // 返回清理函数：组件卸载时调用，避免重连定时器泄漏
   return () => {
-    clearTimeout(retry);
-    ws?.close();
+    closed = true;
+    if (retry) clearTimeout(retry);
+    ws?.close(1000);
   };
 }
