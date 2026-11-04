@@ -114,18 +114,35 @@ def send_command(
                              error="尚未配置设备客户端")
 
     try:
-        # ---- 步骤 0：清触发位（防卡沿）----
+        # ---- 步骤 0：清触发位 + 清反馈寄存器（防卡沿 + 防秒过）----
         #
         # ★【2026-11-04 v31 常驻守护配套】守护线程按「Coil5 0→1 上升沿」
         #   判定新命令。若上一次握手异常中断（如后端重启导致步骤6没跑），
         #   Coil5 会残留 1 ⇒ 下一次握手没有上升沿 ⇒ 命令被吞。
         #   ⇒ 每次握手前先显式拉低触发位，保证「每点一次按钮 =
         #     恰好一个上升沿」。0.2s 间隔让守护轮询（0.2s）必然看到 0。
+        #
+        # ★★【2026-11-04 晚 补丁：HR204 残留导致「第二次同类命令被吞」】
+        #   【现象】装刀成功后第二次点换刀/闭环，时好时坏，平台显示成功
+        #           但机器人没动。
+        #   【根因】孪生执行完写 HR204=命令码后**从不清零**。第二次点
+        #           同类命令时，步骤5 第一次轮询立即读到**残留的旧反馈**
+        #           ⇒ 秒判成功 ⇒ 步骤6 立刻清 Coil5 ⇒ 上升沿窗口从
+        #           「几十秒」塌缩到 <100ms，守护轮询（0.2s）大概率
+        #           整段错过 ⇒ 命令被吞，而平台已经认为命令成功了。
+        #   【修复】拉高触发位**之前**必须清 HR204=0 ⇒ 步骤5 只能等到
+        #           **本次执行**的真实反馈 ⇒ Coil5=1 自然保持到动作完成。
         try:
             client.write_coil_named(contract.CMD_SIGNAL_EXECUTING, False)
             record(0, "clear_channel", True, f"{contract.CMD_SIGNAL_EXECUTING}=0")
         except Exception as exc:  # noqa: BLE001 - 清失败不阻断握手（守护有兜底）
             record(0, "clear_channel", False, f"{type(exc).__name__}: {exc}")
+        try:
+            client.write_register_named(contract.CMD_SIGNAL_FEEDBACK, 0)
+            record(0.5, "clear_feedback", True,
+                   f"{contract.CMD_SIGNAL_FEEDBACK}=0（清残留反馈防秒过）")
+        except Exception as exc:  # noqa: BLE001 - 清失败下次仍可能秒过，但不阻断
+            record(0.5, "clear_feedback", False, f"{type(exc).__name__}: {exc}")
         time.sleep(0.2)
 
         # ---- 步骤 1：下发命令码 ----
