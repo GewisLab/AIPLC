@@ -114,6 +114,20 @@ def send_command(
                              error="尚未配置设备客户端")
 
     try:
+        # ---- 步骤 0：清触发位（防卡沿）----
+        #
+        # ★【2026-11-04 v31 常驻守护配套】守护线程按「Coil5 0→1 上升沿」
+        #   判定新命令。若上一次握手异常中断（如后端重启导致步骤6没跑），
+        #   Coil5 会残留 1 ⇒ 下一次握手没有上升沿 ⇒ 命令被吞。
+        #   ⇒ 每次握手前先显式拉低触发位，保证「每点一次按钮 =
+        #     恰好一个上升沿」。0.2s 间隔让守护轮询（0.2s）必然看到 0。
+        try:
+            client.write_coil_named(contract.CMD_SIGNAL_EXECUTING, False)
+            record(0, "clear_channel", True, f"{contract.CMD_SIGNAL_EXECUTING}=0")
+        except Exception as exc:  # noqa: BLE001 - 清失败不阻断握手（守护有兜底）
+            record(0, "clear_channel", False, f"{type(exc).__name__}: {exc}")
+        time.sleep(0.2)
+
         # ---- 步骤 1：下发命令码 ----
         client.write_register_named(contract.CMD_SIGNAL_CODE, command_code)
         record(1, "set_command_code", True, f"{contract.CMD_SIGNAL_CODE}={command_code}")

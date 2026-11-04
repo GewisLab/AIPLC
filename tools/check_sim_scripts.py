@@ -115,6 +115,23 @@ def _real_while_true(tree: ast.Module) -> list:
     return hits
 
 
+def _has_daemon_marker(src: str, lineno: int) -> bool:
+    """
+    该行（或其上一行）是否带 `daemon-thread-ok` 标记。
+
+    ★【2026-11-04 v31 常驻守护】后台线程里的 `while True` 是**合法**的
+      （堵 GUI 的是「主线程死循环」，守护/心跳线程死循环反而正是设计）。
+      ⇒ 写在后台线程函数里的 while True 请**显式**加标记注释：
+         `while True:  # daemon-thread-ok: 守护线程，不在 GUI 主线程`
+      没标记的仍然照报 —— GUI 主线程的死循环照样拦。
+    """
+    lines = src.splitlines()
+    for ln in (lineno, lineno - 1):
+        if 1 <= ln <= len(lines) and "daemon-thread-ok" in lines[ln - 1]:
+            return True
+    return False
+
+
 def _imports_local_modules(src: str, path: Path) -> bool:
     """
     这个文件是不是「被 import 的库模块」。
@@ -201,9 +218,13 @@ def check_file(path: Path) -> list:
 
     # ---- 死循环 ----
     for ln in _real_while_true(tree):
+        if _has_daemon_marker(src, ln):
+            continue    # 显式标记的后台线程死循环（v31 守护架构）—— 合法
         problems.append(
             ("ERR", "第 %d 行有 `while True:` 死循环 —— 会把 Sim IPT 的 "
-                    "GUI 主线程堵死（界面直接卡住）" % ln, ln))
+                    "GUI 主线程堵死（界面直接卡住）；"
+                    "若确在后台线程里，请在该行加标记 `daemon-thread-ok`"
+                    % ln, ln))
 
     # ---- 顶层 import clr ----
     for node in tree.body:
@@ -258,7 +279,11 @@ def check_file(path: Path) -> list:
             ("ERR", "缺少 TCP_HOME_Z（TCP 原位高度 1460mm）", None))
 
     # 命令码必须**不清零**（清了就没命令了 ⇒ 只有第一次能执行）
-    if _is_pick and "write_hr(HR_CMD_CODE, 0)" in _src:
+    # ★【2026-11-04 v31 豁免】常驻守护架构（含 HR_DAEMON_HEARTBEAT）按
+    #   「触发沿 + 命令码」执行，命令消费后清零是正确语义
+    #   （平台每次点按钮都会重新写 HR200 + 拉触发位）。
+    if (_is_pick and "write_hr(HR_CMD_CODE, 0)" in _src
+            and "HR_DAEMON_HEARTBEAT" not in _src):
         problems.append(
             ("ERR", "命令码 HR200 被清零了 ⇒ 执行完就没命令 ⇒ "
                     "第二次点【启动】空转（v12 的坑，v13 已改用完成码）", None))

@@ -48,6 +48,7 @@ from backend.app.api.auth import (
     is_auth_disabled,
 )
 from backend.app.integration import contract
+from backend.app.integration import twin_autostart
 from backend.app.services.data_service import data_service
 
 # 配置日志格式，便于排查现场问题
@@ -1261,13 +1262,62 @@ async def _do_pick_place(payload: int = 0,
     if not device_client.connected:
         return {"ok": False, "error": "设备未连接，无法下发命令"}
 
+    # ★★★【2026-10-30 12:50】**孪生命令守卫** —— 治「一键闭环点了没反应」
+    #   【12:31 现场实测，两个叠加 bug 之一】后端当时连的是 502（PLC 档案），
+    #     页面的换刀/闭环命令全写进了 502 从站；而 Sim IPT 脚本连 1502，
+    #     永远读不到命令 ⇒ 页面显示「成功」、机器人却只做
+    #     「无命令自动切换」（换刀）。这是 Step46「连错从站」老坑的换装重现。
+    #   ⇒ 搬运/换刀/闭环命令的语义目标就是**孪生从站(1502)** ⇒
+    #     下发前检查：连的不是 1502 就**自动切到孪生档案**（含落盘，重启不丢），
+    #     不让用户再多点一次「连接孪生设备」。
+    #   只拦孪生命令，PLC 控制类（robot_on 等）不受影响 ⇒ 多设备协同演示无碍。
+    _tgt = str(device_client.target or "")
+    if ":1502" not in _tgt:
+        try:
+            from backend.app.device.device_profile import enable_twin_profile
+            _twin = enable_twin_profile()
+            _sw = device_client.switch_profile(_twin)
+            _tgt = str(device_client.target or "")
+            if ":1502" not in _tgt:
+                return {"ok": False,
+                        "error": ("孪生从站 1502 切换失败（当前 %s）——"
+                                  "请确认 3_start_twin_slave.bat 已启动"
+                                  % _tgt)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False,
+                    "error": f"自动切换孪生设备失败：{exc}"}
+
     loop = asyncio.get_running_loop()
     result_holder: Dict[str, Any] = {}
+
+    # ★★★【2026-11-04 方案B：自动代点启动】★★★
+    #   孪生侧 v31 起是「常驻守护」架构：点一次 Sim IPT【启动】= 武装，
+    #   之后平台按钮直接驱动机器人。若守护未武装（HR214 心跳不动），
+    #   这里自动代点一次【启动】，让「平台一键直驱」真正做到零干预。
+    #   代点失败不阻断命令 —— 命令照常下发（武装后守护会接住；
+    #   且提示用户手动点一次【启动】）。
+    _arm_note = ""
+    if twin_autostart.autoarm_enabled():
+        try:
+            _arm = await loop.run_in_executor(
+                None, twin_autostart.ensure_armed, device_client)
+            if _arm.get("ok"):
+                _arm_note = ("已自动代点【启动】" if _arm.get("clicked")
+                             else "孪生守护待命中")
+            else:
+                _arm_note = ("自动代点未成功：%s —— 请在 Sim IPT 里"
+                             "点一次【启动】" % _arm.get("error", "未知"))
+        except Exception as exc:  # noqa: BLE001 - 代点失败绝不阻断命令
+            logger.warning("自动代点异常: %s: %s", type(exc).__name__, exc)
+            _arm_note = "自动代点异常：%s —— 请手动点一次【启动】" % exc
 
     def _run():
         try:
             res = command_channel.send_command(
-                device_client, command_code, int(payload or 0))
+                device_client, command_code, int(payload or 0),
+                # ★ 反馈轮询上限 420s：4020 一键闭环全程 3~5 分钟，
+                #   旧值 5s 会在机器人还在动时就判「失败」（实际只是没跑完）。
+                timeout=420.0)
             result_holder["res"] = res.to_dict()
         except Exception as exc:  # noqa: BLE001
             result_holder["res"] = {
@@ -1285,8 +1335,9 @@ async def _do_pick_place(payload: int = 0,
         "accepted": True,
         "command_code": command_code,
         "payload": int(payload or 0),
-        "note": ("命令已下发；孪生侧需在 Sim IPT 里点【启动】执行。"
-                 "反馈码 HR204 会在执行完成后写入。"),
+        "note": ("命令已下发；%s反馈码 HR204 会在执行完成后写入。"
+                 % (_arm_note + "；" if _arm_note else "")),
+        "armed_note": _arm_note,
         "result": result_holder.get("res"),
     }
 
@@ -1319,6 +1370,15 @@ async def twin_pickplace_status():
     fb = _rd(contract.HR_CMD_FEEDBACK)
     done = _rd(contract.HR_CMD_DONE)
     trig = _coil()
+    # ★【2026-11-04 v31 常驻守护】守护心跳判活：
+    #   HR214 每秒 +1；quick_armed 与上次观测比对（顺带刷新内部缓存，
+    #   命令路径的自动代点判活复用同一份缓存）。
+    #   True=守护待命（平台按钮直接驱动机器人）；
+    #   False=离线（代点/提示点启动）；None=读不到（设备未连）。
+    try:
+        armed = twin_autostart.quick_armed(device_client)
+    except Exception:
+        armed = None
     return {
         "ok": True,
         "connected": bool(device_client.connected),
@@ -1326,6 +1386,8 @@ async def twin_pickplace_status():
         "feedback": fb,
         "done": done,
         "executing": trig,
+        "armed": armed,
+        "heartbeat": _rd(contract.HR_DAEMON_HEARTBEAT),
         # 有命令但还没反馈 ⇒ 孪生侧尚未执行（需要在 Sim IPT 点【启动】）
         "pending": bool(code) and (fb != code),
         "matched": bool(code) and (fb == code),
@@ -1343,6 +1405,11 @@ async def command(req: CommandRequest):
         gripper_close  夹爪闭合
         gripper_open   夹爪张开
         pick_place     **下发搬运命令**（走孪生命令握手协议）
+        grasp_only     只抓取（4003）
+        release_only   只放下（4004）
+        go_home        回原点（4002）
+        tool_change    换刀（4019，两态自动：装/取）
+        full_cycle     一键全流程闭环（4020：装刀→搬运→取刀→回原点）
 
     返回里带 elapsed_ms，用于向评委证明「指令下发 <=100ms」。
     """
@@ -1370,6 +1437,19 @@ async def command(req: CommandRequest):
         if req.action == "go_home":
             # ★ 回原点
             return await _do_pick_place(req.value, command_code=4002)
+        if req.action == "tool_change":
+            # ★★【2026-10-30 12:30】换刀（4019，两态自动）
+            #   末端光杆 ⇒ 装默认工具头；末端已装 ⇒ 取下放回工具台。
+            #   ⚠ payload **强制 0**（自动）：前端按钮的 value 默认 true，
+            #     若透传会变成 HR202=1 ⇒ 被孪生侧当成「工具序号 1」⇒
+            #     绕过按名字兜底（DEFAULT_TOOLHEAD_HINT='夹爪'）选错工具。
+            return await _do_pick_place(0, command_code=4019)
+        if req.action == "full_cycle":
+            # ★★【2026-10-30 12:30】一键全流程闭环（4020）
+            #   确保装刀 → 抓取搬运放置 → 取下夹爪 → 回原点，一条命令跑完。
+            #   全程约 3~5 分钟 ⇒ HTTP 仍立即返回「已受理」，
+            #   进度用 GET /api/twin/pickplace/status 看 HR206 变化。
+            return await _do_pick_place(0, command_code=4020)
         return {"ok": False, "error": f"未知指令: {req.action}"}
     except ModbusError as e:
         return {"ok": False, "error": str(e)}

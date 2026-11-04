@@ -18,7 +18,7 @@
  * ⚠️ 第一版移植时漏了它 —— 现场演示链条会缺一环。
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { Panel, Pill } from "./Panel.jsx";
 
@@ -27,6 +27,15 @@ const COMMANDS = [
   { key: "robot_off", label: "停止机器人", cls: "danger" },
   { key: "gripper_close", label: "夹爪闭合", cls: "primary" },
   { key: "gripper_open", label: "夹爪张开", cls: "primary" },
+  // ★★【2026-10-30 12:30】换刀与一键闭环（孪生侧 v30-20261030-1230 对齐）
+  //   · tool_change（4019）：两态自动 —— 末端光杆 ⇒ 装；已装 ⇒ 取下放回
+  //   · full_cycle（4020）：一键闭环 装刀→搬运→取刀→回原点，全程约 3~5 分钟
+  //     （HTTP 立即返回受理；进度看「孪生状态」面板 HR206 变化）
+  // ★★【2026-11-04 v31 常驻守护】这两个按钮**直接驱动机器人**：
+  //   Sim IPT 里点一次【启动】武装后，无需再碰 Sim IPT；
+  //   未武装时后端会自动代点【启动】（方案B），失败才提示手动。
+  { key: "tool_change", label: "换刀(装/取)", cls: "primary" },
+  { key: "full_cycle", label: "一键闭环", cls: "ok" },
 ];
 
 const PERIPHERALS = [
@@ -38,6 +47,25 @@ export function ControlPanel({ latest, onCmdMs }) {
   const [busy, setBusy] = useState("");
   const [log, setLog] = useState([]);
   const [peri, setPeri] = useState({});
+  // ★【2026-11-04 v31 常驻守护】孪生守护状态（HR214 心跳判活）
+  //   armed: true=待命（按钮直驱） / false=离线（将自动代点） / null=未知
+  const [twin, setTwin] = useState(null);
+
+  // 每 2s 轮询孪生命令通道状态（armed 由后端按心跳前后比对得出）
+  useEffect(() => {
+    let stop = false;
+    async function poll() {
+      try {
+        const r = await api.get("/api/twin/pickplace/status");
+        if (!stop) setTwin(r);
+      } catch {
+        /* 后端未连设备时静默，保留上次状态 */
+      }
+    }
+    poll();
+    const t = setInterval(poll, 2000);
+    return () => { stop = true; clearInterval(t); };
+  }, []);
 
   function append(text, ok = true) {
     const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -82,6 +110,21 @@ export function ControlPanel({ latest, onCmdMs }) {
 
   return (
     <Panel title="控制面板">
+      {/* ★ 孪生守护状态（v31）：待命 ⇒ 下方按钮直接驱动机器人 */}
+      <div className="btn-row" style={{ alignItems: "center", marginBottom: 8 }}>
+        <Pill tone={twin?.armed ? "ok" : twin?.armed === false ? "bad" : "plain"}>
+          {twin?.armed
+            ? "孪生守护：待命"
+            : twin?.armed === false
+              ? "孪生守护：离线（下发时自动代点）"
+              : "孪生守护：状态未知"}
+        </Pill>
+        <span className="muted" style={{ fontSize: 12 }}>
+          {twin?.armed
+            ? "点下方按钮机器人直接动，无需打开 Sim IPT"
+            : "首次使用：在 Sim IPT 点一次【启动】，或直接点按钮（自动代点）"}
+        </span>
+      </div>
       <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>机器人控制</p>
       <div className="btn-row">
         {COMMANDS.map((c) => (
